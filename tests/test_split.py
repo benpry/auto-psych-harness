@@ -18,6 +18,14 @@ def test_every_group_gets_one_split_at_about_the_right_fractions():
         assert abs(shares(assignment)[split] - target) < 0.03
 
 
+@pytest.mark.parametrize("seed", [0, 1, 7])
+def test_fractions_hold_when_the_run_seed_equals_the_lockbox_seed(seed):
+    many = [f"g{i}" for i in range(4000)]
+    assignment = split_groups(many, fractions=(0.6, 0.2, 0.2), seed=seed, lockbox_seed=seed)
+    for split, target in zip(("visible", "hidden", "lockbox"), (0.6, 0.2, 0.2)):
+        assert abs(shares(assignment)[split] - target) < 0.03
+
+
 def test_adding_groups_never_moves_existing_ones():
     before = split_groups(GROUPS, (0.6, 0.2, 0.2), seed=1, lockbox_seed=0)
     after = split_groups(GROUPS + [f"new{i}" for i in range(50)], (0.6, 0.2, 0.2), seed=1, lockbox_seed=0)
