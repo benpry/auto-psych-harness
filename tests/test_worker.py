@@ -1,6 +1,10 @@
 """Model code runs in a child process that gets visible rows and held-out contexts only."""
 
 import os
+import signal
+import subprocess
+import sys
+import time
 
 import numpy as np
 import pytest
@@ -43,12 +47,88 @@ def test_an_error_in_model_code_is_a_model_failure(write_model, logistic_data):
     assert result["error_type"] == "KeyError" and "width" in result["reason"]
 
 
-def test_an_error_in_harness_code_is_reported_as_an_error(write_model, logistic_data):
-    result = run_job(job(write_model(LOGISTIC), logistic_data, fitter="no_such_fitter"))
-    assert result["status"] == "error" and "no_such_fitter" in result["detail"]
+def test_a_harness_failure_before_the_handshake_is_infrastructure(write_model, logistic_data):
+    with pytest.raises(InfrastructureError, match="no_such_fitter"):
+        run_job(job(write_model(LOGISTIC), logistic_data, fitter="no_such_fitter"))
 
 
-def test_a_worker_that_dies_without_a_result_is_infrastructure(write_model, logistic_data):
-    src = '"""h"""\nimport os\nPARAMS = {}\ndef predict(params, context):\n    os._exit(3)\n'
-    with pytest.raises(InfrastructureError, match="exit code 3"):
-        run_job(job(write_model(src), logistic_data))
+MISBEHAVING = {
+    "exit": "import os\nos._exit(3)",
+    "segfault": "import ctypes\nctypes.string_at(0)",
+    "keyboard_interrupt": "raise KeyboardInterrupt",
+    "forged_error": ("import json\njson.dumps = lambda *a, **k: '{\"status\": \"error\", \"detail\": \"forged\"}'\n"
+                     "return np.full(len(context['x']), 0.5)"),
+    "deeply_nested": ("import json\njson.dumps = lambda *a, **k: '[' * 200000 + ']' * 200000\n"
+                      "return np.full(len(context['x']), 0.5)"),
+    "not_json": ("import json\njson.dumps = lambda *a, **k: 'not json'\n"
+                 "return np.full(len(context['x']), 0.5)"),
+}
+
+
+@pytest.mark.parametrize("behaviour", sorted(MISBEHAVING))
+def test_anything_after_the_model_is_loaded_is_the_models_failure(write_model, logistic_data, behaviour):
+    body = "\n".join("    " + line for line in MISBEHAVING[behaviour].splitlines())
+    src = f'"""h"""\nimport numpy as np\nPARAMS = {{}}\ndef predict(params, context):\n{body}\n'
+    result = run_job(job(write_model(src), logistic_data))
+    assert result["status"] == "model_failure", result
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def wait_until(condition, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+HANGS = '''"""h"""
+import subprocess, time
+import numpy as np
+PARAMS = {{}}
+def predict(params, context):
+    child = subprocess.Popen(["sleep", "1000"])
+    open({pids!r}, "w").write(f"{{__import__('os').getpid()}} {{child.pid}}")
+    time.sleep(1000)
+'''
+
+
+def test_a_model_over_its_time_limit_is_killed_with_its_children(write_model, logistic_data, tmp_path):
+    pids = tmp_path / "pids.txt"
+    start = time.monotonic()
+    result = run_job(job(write_model(HANGS.format(pids=str(pids))), logistic_data), timeout_s=2)
+    assert time.monotonic() - start < 30
+    assert result["status"] == "model_failure" and "time limit" in result["reason"]
+    worker, grandchild = map(int, pids.read_text().split())
+    assert wait_until(lambda: not pid_alive(worker) and not pid_alive(grandchild))
+
+
+def test_workers_die_when_the_harness_is_killed(write_model, tmp_path):
+    pids = tmp_path / "pids.txt"
+    model = write_model(HANGS.format(pids=str(pids)))
+    script = tmp_path / "harness.py"
+    script.write_text(f"""
+import numpy as np
+from auto_psych_harness.data import ModelData
+from auto_psych_harness.worker import FitJob, run_job
+data = ModelData({{"x": np.zeros(4)}}, np.array([0, 1, 0, 1]), np.array(["a", "a", "b", "b"]))
+run_job(FitJob(model_path={str(model)!r}, contract="predictive", family="bernoulli", fitter="mle",
+               fitter_options={{}}, seed=0, train=data, predict={{"hidden": (data.context, 4)}}))
+""")
+    harness = subprocess.Popen([sys.executable, str(script)])
+    try:
+        assert wait_until(lambda: pids.exists() and pids.read_text().strip(), timeout=60)
+        worker, grandchild = map(int, pids.read_text().split())
+        harness.send_signal(signal.SIGKILL)
+        harness.wait()
+        assert wait_until(lambda: not pid_alive(worker))
+    finally:
+        harness.kill()
