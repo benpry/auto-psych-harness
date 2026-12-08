@@ -229,6 +229,26 @@ def test_an_account_limit_is_infrastructure_not_the_candidates_failure(cfg):
     assert DUPLICATE not in ledger_by_call(cfg)
 
 
+def test_a_task_whose_context_breaks_every_seed_is_infrastructure(cfg, tmp_path):
+    task = tmp_path / "task.py"
+    task.write_text(f"""
+import importlib.util
+spec = importlib.util.spec_from_file_location("toy_base", {str(TOY / "task.py")!r})
+base = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(base)
+
+
+class NoX(base.ToyBinaryTask):
+    def context(self, rows):
+        return {{"z": rows["z"].to_numpy(float)}}
+
+
+TASK = NoX()
+""")
+    with pytest.raises(InfrastructureError, match="every seed failed with KeyError"):
+        run(replace(cfg, task=task))
+
+
 def test_a_run_refuses_to_resume_under_a_changed_config(cfg):
     run(cfg)
     with pytest.raises(ValueError, match="config"):
