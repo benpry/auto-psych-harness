@@ -52,23 +52,28 @@ def test_a_harness_failure_before_the_handshake_is_infrastructure(write_model, l
         run_job(job(write_model(LOGISTIC), logistic_data, fitter="no_such_fitter"))
 
 
+# Replace whatever the worker sends next with ``payload``.
+FORGE = """
+def forge(payload):
+    import multiprocessing.connection as connection
+    send = connection.Connection.send_bytes
+    connection.Connection.send_bytes = lambda self, buf, *a, **k: send(self, payload)
+"""
+
 MISBEHAVING = {
     "exit": "import os\nos._exit(3)",
     "segfault": "import ctypes\nctypes.string_at(0)",
     "keyboard_interrupt": "raise KeyboardInterrupt",
-    "forged_error": ("import json\njson.dumps = lambda *a, **k: '{\"status\": \"error\", \"detail\": \"forged\"}'\n"
-                     "return np.full(len(context['x']), 0.5)"),
-    "deeply_nested": ("import json\njson.dumps = lambda *a, **k: '[' * 200000 + ']' * 200000\n"
-                      "return np.full(len(context['x']), 0.5)"),
-    "not_json": ("import json\njson.dumps = lambda *a, **k: 'not json'\n"
-                 "return np.full(len(context['x']), 0.5)"),
+    "forged_error": """forge(b'{"status": "error", "detail": "forged"}')""",
+    "deeply_nested": "forge(b'[' * 200000 + b']' * 200000)",
+    "not_json": "forge(b'not json')",
 }
 
 
 @pytest.mark.parametrize("behaviour", sorted(MISBEHAVING))
 def test_anything_after_the_model_is_loaded_is_the_models_failure(write_model, logistic_data, behaviour):
     body = "\n".join("    " + line for line in MISBEHAVING[behaviour].splitlines())
-    src = f'"""h"""\nimport numpy as np\nPARAMS = {{}}\ndef predict(params, context):\n{body}\n'
+    src = f'"""h"""\nimport numpy as np\nPARAMS = {{}}\n{FORGE}\ndef predict(params, context):\n{body}\n    return np.full(len(context["x"]), 0.5)\n'
     result = run_job(job(write_model(src), logistic_data))
     assert result["status"] == "model_failure", result
 
@@ -119,9 +124,10 @@ def test_workers_die_when_the_harness_is_killed(write_model, tmp_path):
 import numpy as np
 from auto_psych_harness.data import ModelData
 from auto_psych_harness.worker import FitJob, run_job
-data = ModelData({{"x": np.zeros(4)}}, np.array([0, 1, 0, 1]), np.array(["a", "a", "b", "b"]))
-run_job(FitJob(model_path={str(model)!r}, contract="predictive", family="bernoulli", fitter="mle",
-               fitter_options={{}}, seed=0, train=data, predict={{"hidden": (data.context, 4)}}))
+if __name__ == "__main__":
+    data = ModelData({{"x": np.zeros(4)}}, np.array([0, 1, 0, 1]), np.array(["a", "a", "b", "b"]))
+    run_job(FitJob(model_path={str(model)!r}, contract="predictive", family="bernoulli", fitter="mle",
+                   fitter_options={{}}, seed=0, train=data, predict={{"hidden": (data.context, 4)}}))
 """)
     harness = subprocess.Popen([sys.executable, str(script)])
     try:
@@ -129,6 +135,6 @@ run_job(FitJob(model_path={str(model)!r}, contract="predictive", family="bernoul
         worker, grandchild = map(int, pids.read_text().split())
         harness.send_signal(signal.SIGKILL)
         harness.wait()
-        assert wait_until(lambda: not pid_alive(worker))
+        assert wait_until(lambda: not pid_alive(worker) and not pid_alive(grandchild))
     finally:
         harness.kill()

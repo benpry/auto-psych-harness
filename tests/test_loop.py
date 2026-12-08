@@ -155,6 +155,14 @@ def test_rejection_reasons_shown_to_agents_say_nothing_about_held_out_rows(cfg):
         assert line["detail"] not in call.prompt
 
 
+def test_a_hanging_candidate_is_rejected_and_the_run_goes_on(cfg):
+    proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/hangs.py")}
+    summary = run(replace(cfg, model_timeout_s=2), backend=StubAgentBackend(proposals))
+    line = ledger_by_call(cfg)["round_002/slot_0"]
+    assert line["outcome"] == "rejected" and "time limit" in line["reason"]
+    assert summary["selected"] == "round_001__slot_0"
+
+
 def test_model_code_cannot_reach_held_out_responses(cfg):
     """An adversarial model that searches the stack, gc objects and module globals
     for the responses of the trials it predicts gains nothing on held-out data."""
@@ -197,10 +205,10 @@ def test_the_lockbox_is_scored_exactly_once(cfg, monkeypatch):
     lockbox_jobs = []
     original = loop.run_job
 
-    def counting(job):
+    def counting(job, timeout_s=None):
         if "lockbox" in job.predict:
             lockbox_jobs.append(job.model_path)
-        return original(job)
+        return original(job, timeout_s)
 
     monkeypatch.setattr(loop, "run_job", counting)
     with pytest.raises(KeyboardInterrupt):
@@ -220,10 +228,10 @@ def test_the_lockbox_is_scored_exactly_once(cfg, monkeypatch):
 def test_an_infrastructure_failure_raises_and_leaves_the_round_unrecorded(cfg, monkeypatch):
     original = loop.run_job
 
-    def flaky(job):
+    def flaky(job, timeout_s=None):
         if "workspace" in job.model_path:
-            return {"status": "error", "detail": "OSError: disk full"}
-        return original(job)
+            raise InfrastructureError("the model worker failed before loading the model: OSError: disk full")
+        return original(job, timeout_s)
 
     monkeypatch.setattr(loop, "run_job", flaky)
     with pytest.raises(InfrastructureError, match="disk full"):

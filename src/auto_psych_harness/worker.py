@@ -11,21 +11,32 @@ predictions. The parent scores those predictions against the held-out
 responses with the family's ``log_prob``.
 
 The child is started by a fork server, which is itself a fresh interpreter, so
-it inherits none of the parent's memory. Its result is read as JSON, never
-unpickled: the model controls the child and could otherwise send objects that
-run code in the parent. Outcomes:
+it inherits none of the parent's memory.
 
-- ``ok``: params, ``train_loglik``, ``converged``, ``note``, ``predictions``
-  (one list per requested split), ``wall_time_s``;
-- ``model_failure``: ``reason``, ``detail``, ``error_type``. An error while
-  predicting held-out trials gets a generic ``reason``, because the exception
-  text can describe held-out rows; ``detail`` keeps the full text for the
-  harness only;
-- ``error``: harness code failed in the child (``detail`` is the traceback).
+**Attribution follows a handshake.** Before any model code is imported, the
+child starts its own process group, starts a thread that kills it if the
+harness dies, builds the contract, family and fitter, and sends ``ready``.
+Model code cannot forge that message, because it has not been loaded yet.
 
-A child that dies without a result raises ``InfrastructureError``. A result
-that is not valid JSON of the expected shape is the model's failure, since
-only model code could have tampered with it.
+- A worker that fails to start or to hand-shake is ``InfrastructureError``.
+- After the handshake, anything that goes wrong is the model's failure:
+  dying (an exit, a signal, running out of memory), exceeding ``timeout_s``,
+  sending a result that is not JSON of the expected shape (or nests so deeply
+  that parsing it overflows), or reporting ``error``, which the model could
+  forge. The candidate is rejected with a generic reason and an
+  ``error_type`` naming the kind of failure. If a harness bug makes every
+  model fail this way, the seeds all fail alike, and the loop's seed rule
+  turns that into an infrastructure error.
+
+The result is read as JSON, never unpickled: the model controls the child and
+could otherwise send objects that run code in the parent. A successful result
+has ``status: ok`` and ``params``, ``train_loglik``, ``converged``, ``note``,
+``predictions`` (one list per requested split) and ``wall_time_s``. A model
+failure has ``reason`` (which may reach agents and never describes held-out
+rows), ``detail`` (harness only) and ``error_type``.
+
+On timeout, or whenever ``run_job`` returns or raises, the child's whole
+process group is killed, so subprocesses the model started die too.
 
 The step-2 sandbox adds filesystem and network isolation around this child.
 """
@@ -34,6 +45,9 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+import os
+import signal
+import threading
 import time
 import traceback
 from dataclasses import dataclass
@@ -52,6 +66,7 @@ _CONTEXT.set_forkserver_preload(PRELOAD)
 
 HELD_OUT_FAILURE = "the model failed while predicting held-out trials ({})"
 INVALID_RESULT = "the model's worker returned an invalid result"
+HANDSHAKE_TIMEOUT_S = 120.0
 
 
 @dataclass(frozen=True)
@@ -71,18 +86,22 @@ def _failure(reason: str, detail: str, error_type: str | None) -> dict:
     return {"status": "model_failure", "reason": reason, "detail": detail, "error_type": error_type}
 
 
-def execute(job: FitJob) -> dict:
-    """Do the job (in the child). See the module docstring for the result."""
+def _plugins(job: FitJob) -> tuple:
     from auto_psych_harness.contracts import get_contract
     from auto_psych_harness.families import get_family
-    from auto_psych_harness.fitting import Fit, get_fitter
+    from auto_psych_harness.fitting import get_fitter
+
+    return get_contract(job.contract), get_family(job.family), get_fitter(job.fitter, **job.fitter_options)
+
+
+def execute(job: FitJob, contract: Any, family: Any, fitter: Any) -> dict:
+    """Load and run the model (in the child, after the handshake)."""
+    from auto_psych_harness.fitting import Fit
 
     start = time.perf_counter()
     path = Path(job.model_path)
     split = None
     try:
-        contract, family = get_contract(job.contract), get_family(job.family)
-        fitter = get_fitter(job.fitter, **job.fitter_options)
         model = contract.validate(path, job.train, family)
         if job.params is None:
             fit = fitter.fit(model, job.train, seed=job.seed)
@@ -91,9 +110,7 @@ def execute(job: FitJob) -> dict:
         predictions = {}
         for split, (context, n) in job.predict.items():
             predictions[split] = fitter.predict(model, fit.params, context, n)
-    except BaseException as exc:  # noqa: BLE001  (model code may raise anything, SystemExit included)
-        if isinstance(exc, KeyboardInterrupt):
-            raise
+    except BaseException as exc:  # noqa: BLE001  (model code may raise anything)
         reason = model_failure_reason(exc, path)
         if reason is None:
             return {"status": "error", "detail": traceback.format_exc()}
@@ -117,9 +134,28 @@ def _plain(value: Any) -> Any:
     raise TypeError(f"cannot send {type(value).__name__} from the worker")
 
 
-def _child_main(job: FitJob, conn) -> None:
+def _die_with_harness(alive) -> None:
+    """Block until the harness's end of the liveness pipe closes (the harness
+    returned or was killed), then kill this worker's whole process group."""
     try:
-        payload = json.dumps(execute(job), default=_plain)
+        alive.recv_bytes()
+    except (EOFError, OSError):
+        pass
+    os.killpg(0, signal.SIGKILL)
+
+
+def _child_main(job: FitJob, conn, alive) -> None:
+    try:
+        os.setsid()
+        threading.Thread(target=_die_with_harness, args=(alive,), daemon=True).start()
+        plugins = _plugins(job)
+    except BaseException:  # noqa: BLE001
+        conn.send_bytes(json.dumps({"handshake": "failed", "detail": traceback.format_exc()}).encode())
+        return
+    conn.send_bytes(json.dumps({"handshake": "ready"}).encode())
+    # Model code runs from here on.
+    try:
+        payload = json.dumps(execute(job, *plugins), default=_plain)
     except BaseException:  # noqa: BLE001
         payload = json.dumps({"status": "error", "detail": traceback.format_exc()})
     conn.send_bytes(payload.encode("utf-8"))
@@ -149,26 +185,66 @@ def _well_formed(result: Any, job: FitJob) -> bool:
     )
 
 
-def run_job(job: FitJob) -> dict:
-    """Run ``job`` in a fresh child process and return its JSON result."""
-    receiver, sender = _CONTEXT.Pipe(duplex=False)
-    process = _CONTEXT.Process(target=_child_main, args=(job, sender), daemon=True)
-    process.start()
-    sender.close()
+def _kill_group(process) -> None:
+    """Kill the child's process group (it called setsid, so the group id is its pid)."""
+    if process.pid is None:
+        return
     try:
-        payload = receiver.recv_bytes()
-    except EOFError:
-        process.join()
-        raise InfrastructureError(
-            f"the model worker for {Path(job.model_path).name} died without a result "
-            f"(exit code {process.exitcode})") from None
-    finally:
-        receiver.close()
-    process.join()
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _decode(payload: bytes, job: FitJob) -> dict:
+    """A post-handshake result; anything malformed is the model's failure."""
     try:
         result = json.loads(payload)
-    except (ValueError, UnicodeDecodeError):
-        return _failure(INVALID_RESULT, "the result was not JSON", None)
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        return _failure(INVALID_RESULT, f"the result could not be parsed: {type(exc).__name__}", "InvalidResult")
     if not _well_formed(result, job):
-        return _failure(INVALID_RESULT, f"unexpected result shape: {str(result)[:200]}", None)
+        return _failure(INVALID_RESULT, f"unexpected result shape: {str(result)[:200]}", "InvalidResult")
+    if result["status"] == "error":
+        return _failure("the model's worker reported an error", result["detail"], "WorkerError")
     return result
+
+
+def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
+    """Run ``job`` in a fresh child process and return its result (see the
+    module docstring). ``timeout_s`` limits the time after the handshake;
+    ``None`` means no limit. Raises ``InfrastructureError`` only if the
+    worker fails before model code is loaded."""
+    receiver, sender = _CONTEXT.Pipe(duplex=False)
+    alive_receiver, alive_sender = _CONTEXT.Pipe(duplex=False)
+    process = _CONTEXT.Process(target=_child_main, args=(job, sender, alive_receiver), daemon=True)
+    name = Path(job.model_path).name
+    try:
+        try:
+            process.start()
+        except Exception as exc:
+            raise InfrastructureError(f"could not start a model worker for {name}: {exc}") from exc
+        sender.close()
+        alive_receiver.close()
+        hello = None
+        if receiver.poll(HANDSHAKE_TIMEOUT_S):
+            try:
+                hello = json.loads(receiver.recv_bytes())
+            except (EOFError, ValueError):
+                hello = None
+        if not isinstance(hello, dict) or hello.get("handshake") != "ready":
+            detail = hello.get("detail") if isinstance(hello, dict) else "no handshake"
+            raise InfrastructureError(f"the model worker for {name} failed before loading the model: {detail}")
+        if not receiver.poll(timeout_s):
+            _kill_group(process)
+            return _failure(f"the model exceeded its time limit of {timeout_s:g} s",
+                            f"no result after {timeout_s:g} s", "Timeout")
+        try:
+            payload = receiver.recv_bytes()
+        except EOFError:
+            process.join(5)
+            return _failure("the model's worker process died", f"exit code {process.exitcode}", "WorkerDied")
+        return _decode(payload, job)
+    finally:
+        _kill_group(process)
+        alive_sender.close()
+        receiver.close()
+        process.join(5)

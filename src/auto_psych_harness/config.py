@@ -60,6 +60,7 @@ class RunConfig:
     slots: int
     split: SplitConfig = field(default_factory=SplitConfig)
     duplicate_tolerance: float = 1e-3
+    model_timeout_s: float = 600.0   # wall-clock limit per candidate worker job (seeds have none)
     config_hash: str = ""
     schema_version: int = SCHEMA_VERSION
 
@@ -78,7 +79,7 @@ class RunConfig:
 
 
 TOP_LEVEL_KEYS = {"schema_version", "label", "run_dir", "task", "contract", "fitter", "agent",
-                  "rounds", "slots", "split", "duplicate_tolerance"}
+                  "rounds", "slots", "split", "duplicate_tolerance", "model_timeout_s"}
 
 
 def load_config(path: Path) -> RunConfig:
@@ -119,5 +120,6 @@ def load_config(path: Path) -> RunConfig:
         slots=raw["slots"],
         split=SplitConfig(**(raw.get("split") or {})),
         duplicate_tolerance=float(raw.get("duplicate_tolerance", 1e-3)),
+        model_timeout_s=float(raw.get("model_timeout_s", 600.0)),
         config_hash=hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest(),
     )

@@ -268,6 +268,7 @@ rounds: 2
 slots: 3
 split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
 duplicate_tolerance: 0.001  # nats, mean absolute pointwise held-out log-prob difference
+model_timeout_s: 600        # wall-clock limit per candidate worker job; seeds have none
 ```
 
 The family is not in the config: it is a property of the task's response. `run.json` records
@@ -341,16 +342,24 @@ deterministically.
 
 | | Example | Result |
 |---|---|---|
-| Model failure | `ContractViolation`, any exception whose traceback passes through the model file (including errors raised inside numpy called from it), invalid held-out predictions, a worker result that is not well-formed JSON, untrusted fit, duplicate, no file written, agent timeout | the candidate is rejected with its reason |
-| Infrastructure failure | an exception from harness or fitter code with no model frame (the worker reports it as `error`), a worker that dies without a result, `AgentOutcome.status` of `limit` or `error` | `InfrastructureError` is raised; the round is not recorded and reruns on resume |
+| Model failure | anything that goes wrong in the model worker after its handshake: an exception (including `ContractViolation`, `KeyboardInterrupt`, errors inside numpy called from the model), the worker dying (exit, signal, out of memory), exceeding `model_timeout_s`, a result that is not well-formed JSON (or nests too deeply to parse), a reported `error` (which the model could forge); also invalid held-out predictions, an untrusted fit, a duplicate, no file written, agent timeout | the candidate is rejected with a generic reason |
+| Infrastructure failure | a model worker that fails to start or to hand-shake (before model code is loaded), every seed failing with the same exception type, `AgentOutcome.status` of `limit` or `error` | `InfrastructureError` is raised; the round is not recorded and reruns on resume |
 
 Seeds are trusted code, so if every seed fails with the same exception type (a `KeyError` from
 a context that lacks a column, say), the harness blames the task and raises
 `InfrastructureError` rather than starting a run with an empty zoo.
 
-The worker classifies exceptions where the traceback is, and sends the class back in its JSON
-result. A worker that dies without a result (a segfault, `os._exit`) counts as infrastructure for
-now, since nothing shows it was the model; the step-2 sandbox may refine this with exit codes.
+**The handshake.** Before importing model code, the worker starts its own process group, starts
+a thread that kills that group when the harness goes away, builds the contract, family and
+fitter, and sends `ready`. Model code cannot forge that message because it has not been loaded.
+So a failure before `ready` is the harness's, and any failure after it is attributed to the model.
+A harness bug that strikes after the handshake would reject every model alike; the seed rule
+above is the backstop that turns that into an infrastructure error.
+
+**Limits.** Candidates get `model_timeout_s` of wall-clock time after the handshake (default 600).
+Seeds are never time-limited, since their time is the baseline. On timeout, and whenever the
+harness finishes with a worker, it kills the worker's whole process group, so subprocesses the
+model started die too. If the harness itself is killed, the worker's watchdog kills the group.
 
 Step 1 evaluates candidates in the model worker, and agent workspaces are ordinary
 directories. `workspace.json` gives `check-model` the task file's path, so the step-2 sandbox

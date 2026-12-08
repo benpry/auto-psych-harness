@@ -66,6 +66,7 @@ from auto_psych_harness.task import load_task, model_data
 from auto_psych_harness.worker import FitJob, run_job
 from auto_psych_harness.zoo import Zoo
 
+SEED_PREFIX = "seed__"
 SELECTION_RULE = "highest summed log-likelihood on the hidden split"
 
 
@@ -162,17 +163,17 @@ class Run:
 
     def _run_job(self, model_path: Path, entry_id: str, split: str, params: dict | None = None) -> dict:
         """Run the model in a worker that gets the visible rows and the
-        ``split``'s context, never its responses. ``error`` results raise."""
+        ``split``'s context, never its responses. Candidates get
+        ``model_timeout_s``; seeds are never time-limited. Raises
+        ``InfrastructureError`` only if the worker fails before loading the
+        model; anything later comes back as a model failure."""
         held_out = self.data[split]
-        result = run_job(FitJob(
+        return run_job(FitJob(
             model_path=str(model_path), contract=self.contract.name, family=self.family.name,
             fitter=self.cfg.fitter.name, fitter_options=dict(self.cfg.fitter.options),
             seed=derived_seed(self.cfg.split.seed, entry_id), train=self.data["visible"],
             predict={split: (held_out.context, len(held_out))}, params=params,
-        ))
-        if result["status"] == "error":
-            raise InfrastructureError(f"evaluating {entry_id}: {result['detail']}")
-        return result
+        ), timeout_s=None if entry_id.startswith(SEED_PREFIX) else self.cfg.model_timeout_s)
 
     def _held_out_loglik(self, result: dict, split: str) -> np.ndarray:
         """Score the worker's predictions for ``split`` here, where the responses are."""
@@ -248,7 +249,7 @@ class Run:
         seeds = self.task.seed_models(self.contract.name)
         error_types = []
         for name, path in sorted(seeds.items()):
-            entry_id = f"seed__{name}"
+            entry_id = f"{SEED_PREFIX}{name}"
             ev = self.evaluate(Path(path).resolve(), entry_id)
             self._settle(ev, Path(path), entry_id, {"round": 0, "call_id": entry_id, "role": "seed", "lens": None})
             error_types.append(None if ev.admitted else ev.error_type)
