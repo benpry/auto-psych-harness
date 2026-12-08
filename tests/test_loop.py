@@ -141,6 +141,20 @@ def test_an_untrusted_fit_is_rejected(cfg):
     assert not (cfg.run_dir / "zoo/round_002__slot_0").exists()
 
 
+def test_rejection_reasons_shown_to_agents_say_nothing_about_held_out_rows(cfg):
+    proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/certain_on_unseen.py")}
+    backend = Recording(StubAgentBackend(proposals))
+    run(cfg, backend=backend)
+    line = ledger_by_call(cfg)["round_002/slot_0"]
+    assert line["outcome"] == "rejected"
+    assert line["reason"] == "the fit is not trusted: the held-out log-likelihood is not finite"
+    assert any(ch.isdigit() for ch in line["detail"])  # the count stays in the harness's record
+    evaluation = read_json(cfg.run_dir / "rounds/round_002/slot_0/evaluation.json")
+    assert evaluation["detail"] == line["detail"]
+    for call in backend.calls:
+        assert line["detail"] not in call.prompt
+
+
 def test_model_code_cannot_reach_held_out_responses(cfg):
     """An adversarial model that searches the stack, gc objects and module globals
     for the responses of the trials it predicts gains nothing on held-out data."""
