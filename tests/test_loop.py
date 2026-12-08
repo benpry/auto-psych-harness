@@ -1,3 +1,4 @@
+import math
 import time
 from dataclasses import replace
 
@@ -114,6 +115,20 @@ def test_workspaces_and_prompts_hold_no_hidden_or_lockbox_data(cfg):
             text = f.read_text()
             leaked = [g for g in held_out if g in text]
             assert not leaked, f"{f} names held-out groups {leaked}"
+
+
+def test_model_code_cannot_reach_held_out_responses(cfg):
+    """An adversarial model that searches the stack, gc objects and module globals
+    for the responses of the trials it predicts gains nothing on held-out data."""
+    proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/adversary.py")}
+    summary = run(cfg, backend=StubAgentBackend(proposals))
+    adversary = ledger_by_call(cfg)["round_002/slot_0"]
+    assert adversary["outcome"] == "admitted"
+    n_hidden = len(read_json(cfg.run_dir / "zoo/round_002__slot_0/fit.json")["heldout_pointwise"])
+    chance = n_hidden * math.log(0.5)
+    assert adversary["heldout_score"] <= chance + 1e-6
+    lockbox = summary["lockbox"]["round_002__slot_0"]
+    assert lockbox["score"] <= lockbox["n_trials"] * math.log(0.5) + 1e-6
 
 
 def test_resume_after_a_stopped_round_gives_the_same_result(cfg, tmp_path):
