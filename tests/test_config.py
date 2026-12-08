@@ -52,6 +52,20 @@ def test_the_hash_ignores_where_the_config_lives(tmp_path):
     assert c.config_hash != a.config_hash
 
 
+def test_the_hash_ignores_comments_and_formatting(tmp_path):
+    path = write(tmp_path)
+    plain = load_config(path).config_hash
+    path.write_text("# a comment\n" + path.read_text())
+    assert load_config(path).config_hash == plain
+
+
+def test_the_resolved_config_serializes_to_plain_json(tmp_path):
+    record = load_config(write(tmp_path)).to_record()
+    assert record["run_dir"] == str((tmp_path / "cfg/runs/r").resolve())
+    assert record["agent"]["options"]["proposals"]["round_001/slot_0"].endswith("proposals/a.py")
+    assert "config_hash" not in record
+
+
 @pytest.mark.parametrize(
     "changes, match",
     [

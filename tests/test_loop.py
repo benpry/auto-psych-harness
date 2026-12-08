@@ -86,6 +86,10 @@ def test_the_toy_loop_runs_end_to_end_in_under_a_minute(cfg):
     manifest = read_json(cfg.run_dir / "run.json")
     assert manifest["label"] == "exploratory"
     assert manifest["harness_version"] == "0.1.0"
+    assert manifest["config"]["rounds"] == 2 and manifest["config"]["slots"] == 3
+    assert manifest["config"]["task"] == str(TOY / "task.py")
+    assert manifest["config"]["fitter"] == {"name": "mle", "options": {"n_starts": 4}}
+    assert manifest["config"]["split"]["lockbox_seed"] == 0
 
 
 def test_every_agent_call_saves_its_full_prompt(cfg):
