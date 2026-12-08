@@ -1,19 +1,32 @@
 """Split a dataset's groups into visible, hidden and lockbox.
 
 The split is by group (the task's grouping unit: a stimulus, a game, a
-problem), never by trial, because trials of one group move together. The
-lockbox is drawn first from ``lockbox_seed``, so runs that differ only in
-``seed`` share one lockbox and reshuffle only visible vs. hidden.
+problem), never by trial, because trials of one group move together.
+
+Each group's split depends only on its own id and the seeds, so adding groups
+(a dataset that grows, like RefBank) never moves an existing one:
+
+- the group goes to the lockbox if ``hash(lockbox_seed, id)`` falls below the
+  lockbox fraction, so runs that differ only in ``seed`` share one lockbox;
+- otherwise it goes to hidden if ``hash(seed, id)`` falls below the hidden
+  share of the rest, and to visible if not.
+
+The fractions are therefore met on average, not exactly.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
 from typing import Hashable, Iterable
 
-import numpy as np
-
 SPLITS = ("visible", "hidden", "lockbox")
+
+
+def _uniform(seed: int, group: Hashable) -> float:
+    """A number in [0, 1) fixed by the seed and the group's id."""
+    digest = hashlib.sha256(f"{seed}\0{group}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") / 2**64
 
 
 def split_groups(
@@ -24,23 +37,22 @@ def split_groups(
 ) -> dict[Hashable, str]:
     """Assign every distinct group to ``visible``, ``hidden`` or ``lockbox``.
 
-    ``fractions`` are (visible, hidden, lockbox) shares of the groups; the
-    hidden and lockbox counts are rounded and visible takes the rest. Raises
-    if the fractions do not sum to 1 or any split would be empty.
+    ``fractions`` are the (visible, hidden, lockbox) shares of groups, met on
+    average. Raises if they do not sum to 1 or a split comes out empty.
     """
     if not math.isclose(sum(fractions), 1.0):
         raise ValueError(f"split fractions must sum to 1; got {fractions}")
-    unique = sorted(set(groups), key=str)
-    n = len(unique)
-    n_lockbox = round(n * fractions[2])
-    n_hidden = round(n * fractions[1])
-    if min(n - n_lockbox - n_hidden, n_hidden, n_lockbox) <= 0:
-        raise ValueError(f"{n} groups at fractions {fractions} leave a split empty")
-    order = np.random.default_rng(lockbox_seed).permutation(n)
-    lockbox = [unique[i] for i in order[:n_lockbox]]
-    rest = [unique[i] for i in sorted(order[n_lockbox:])]
-    order = np.random.default_rng(seed).permutation(len(rest))
-    hidden = {rest[i] for i in order[:n_hidden]}
-    assignment = {g: "lockbox" for g in lockbox}
-    assignment.update({g: "hidden" if g in hidden else "visible" for g in rest})
+    _, hidden, lockbox = fractions
+    hidden_share_of_rest = hidden / (1 - lockbox)
+    assignment = {}
+    for group in set(groups):
+        if _uniform(lockbox_seed, group) < lockbox:
+            assignment[group] = "lockbox"
+        elif _uniform(seed, group) < hidden_share_of_rest:
+            assignment[group] = "hidden"
+        else:
+            assignment[group] = "visible"
+    empty = [s for s in SPLITS if s not in assignment.values()]
+    if empty:
+        raise ValueError(f"{len(assignment)} groups at fractions {fractions} leave {empty} empty")
     return assignment

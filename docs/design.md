@@ -68,10 +68,13 @@ class Task(Protocol):
 - **The data table** is one row per trial. The harness hashes it into the run manifest and
   refuses to resume a run whose data changed.
 - **The split** is by `group_column`, never by trial: `split_groups` assigns every group to
-  `visible`, `hidden` or `lockbox` (default 60/20/20). The lockbox is drawn first with a fixed
-  `lockbox_seed` (default 0), so replicate runs that differ only in `seed` share one lockbox
-  and reshuffle only visible vs. hidden (think-aloud's rule). Grouping by trial would leak:
-  trials of one stimulus or game move together.
+  `visible`, `hidden` or `lockbox` (default 60/20/20, met on average). Grouping by trial would
+  leak: trials of one stimulus or game move together.
+  - Each group's split is a hash of its own id with a seed, so adding groups (RefBank's data
+    grow) never moves an existing group between splits.
+  - The lockbox test hashes with a fixed `lockbox_seed` (default 0), so replicate runs that
+    differ only in `seed` share one lockbox and reshuffle only visible vs. hidden
+    (think-aloud's rule).
 - **`context(rows)`** gives models everything they may read about those trials. It must not
   contain the response of any trial it is asked to predict. It may contain earlier responses
   within the same group (a game's history), because a group is never split.
