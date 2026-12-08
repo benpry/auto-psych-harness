@@ -1,0 +1,327 @@
+# auto-psych-harness: interfaces (step 1)
+
+The harness runs the inner loop of agent-driven cognitive modeling on a fixed dataset. Coding
+agents propose models as Python files; the harness validates, fits and scores each one on
+held-out data, admits or rejects it through gates, ranks the zoo, and repeats for a set number
+of rounds. At the end it scores a lockbox once.
+
+Five plug-ins vary between runs, each chosen by name in the run config: the `Task`, the
+`Contract`, the `ResponseFamily` (named by the task), the `Fitter` and the `AgentBackend`.
+Everything else (split, gates, ledger, zoo, ranking, resume, lockbox) is harness code and is
+the same for every run. Step 1 implements one of each plug-in: the `predictive` contract, the
+`bernoulli` family, the `mle` fitter and the `stub` agent backend. Sections marked *planned*
+are designs only.
+
+## Data passed between plug-ins
+
+```python
+@dataclass(frozen=True)
+class ModelData:          # one split, as models and fitters see it
+    context: Any          # Task.context(rows): whatever the task's models read
+    y: np.ndarray         # the response column, one entry per trial
+    groups: np.ndarray    # the grouping unit of each trial, as strings
+```
+
+The harness builds a `ModelData` for each split. A fitter never sees the data table, only these.
+
+## Task
+
+```python
+class Task(Protocol):
+    name: str
+    group_column: str      # the unit for splits and clustered SEs (stimulus, game, problem)
+    response_column: str   # what the models predict
+    family: str            # the ResponseFamily of response_column
+    lenses: Sequence[str]  # optional exploration prompts for explore slots
+    def load_data(self) -> pd.DataFrame: ...
+    def context(self, rows: pd.DataFrame) -> Any: ...
+    def description(self) -> str: ...                     # markdown: the task as participants saw it
+    def seed_models(self, contract: str) -> dict[str, Path]: ...
+    def simulate(self, model: LoadedModel, params: Mapping[str, float],
+                 rng: np.random.Generator) -> pd.DataFrame: ...
+```
+
+- **The data table** is one row per trial. The harness hashes it into the run manifest and
+  refuses to resume a run whose data changed.
+- **The split** is by `group_column`, never by trial: `split_groups` assigns every group to
+  `visible`, `hidden` or `lockbox` (default 60/20/20). The lockbox is drawn first with a fixed
+  `lockbox_seed` (default 0), so replicate runs that differ only in `seed` share one lockbox
+  and reshuffle only visible vs. hidden (think-aloud's rule). Grouping by trial would leak:
+  trials of one stimulus or game move together.
+- **`context(rows)`** gives models everything they may read about those trials. It must not
+  contain the response of any trial it is asked to predict. It may contain earlier responses
+  within the same group (a game's history), because a group is never split.
+  It is called once per split.
+- **`seed_models(contract)`** returns literature models written for the named contract; a
+  task can offer seeds for several contracts.
+- **`simulate`** draws a synthetic dataset with the real data's design from a model at given
+  parameters. It is used to generate the toy data and, later, for recovery studies and
+  simulate-and-refit checks.
+
+Why a protocol and not a config file: what a model reads differs per task (SR features, RSA's
+`Context`, think-aloud's precompiled `History`), so `context` has to be code. The rest of the
+task is plain attributes.
+
+## ResponseFamily
+
+```python
+class ResponseFamily(Protocol):
+    name: str
+    def check_prediction(self, prediction: Any, n: int) -> Any: ...   # raises ContractViolation
+    def log_prob(self, y: np.ndarray, prediction: Any) -> np.ndarray: ... # pointwise, length n
+    def sample(self, prediction: Any, rng: np.random.Generator) -> np.ndarray: ...
+```
+
+The family turns a model's prediction into a likelihood. Under the default contract the agent
+writes the prediction and the harness owns the likelihood, so "likelihood hacking" is not
+possible and no data-contract gate is needed. `check_prediction` is the family's half of the
+contract: `bernoulli` needs a finite array of n probabilities in [0, 1].
+
+*Planned:*
+- `categorical_varying`: a list of n probability vectors, each the length of its trial's
+  option set, with y the chosen option's index in that set.
+- `poisson` and `negative_binomial` for counts.
+- `sequential_action`: see `sequential_step` below.
+
+Families with nuisance parameters (negative-binomial dispersion, a lapse) will declare them as
+`nuisance_params: dict[str, tuple[float, float]]`, fitted alongside the model's own. Step 1 has
+none, so the field does not exist yet. Each new family gets a simulate-and-refit test.
+
+## Contract (decision 2: a plug-in per run)
+
+```python
+class Contract(Protocol):
+    name: str
+    model_filename: str               # what the agent writes in its workspace
+    fitters: tuple[str, ...]          # the Fitters that can fit this contract's models
+    def prompt_fragment(self) -> str: ...   # markdown that explains the contract to agents
+    def validate(self, path: Path, data: ModelData, family: ResponseFamily) -> LoadedModel: ...
+    def check_model(self, path: Path, data: ModelData, family: ResponseFamily,
+                    fitter: Fitter) -> str: ...
+
+class LoadedModel(Protocol):          # what a Fitter consumes; its shape is the contract's
+    path: Path
+    hypothesis: str                   # the model's docstring, for the ledger and briefs
+```
+
+- **`validate`** loads the file and checks it against data (the visible split).
+  - It raises `ContractViolation` with a reason the repair agent can act on.
+  - Any exception raised while executing the model's own code counts as a model failure too
+    (see "Failure attribution").
+- **`check_model`** is the same validation plus a fit on the visible data. It returns a short
+  report: parameters, in-sample log-lik, and parameters at a bound.
+  - Agents run it from their workspace with `auto-psych-harness check-model --workspace .`.
+  - The admission gate runs the same checks, so a model that passes `check_model` fails
+    admission only on its fit or as a duplicate.
+- **`fitters`** is checked against the run config at load time, so a run cannot pair a PyMC
+  contract with an MLE fitter.
+
+The run config names one contract per run (`contract: predictive`). Different runs, even on one
+task, can use different contracts; their zoos are not comparable across runs except through
+held-out log-lik on the same split.
+
+How the three contracts map onto this:
+
+| | `predictive` (default, step 1) | `pymc_full` (*planned*) | `sequential_step` (*planned*) |
+|---|---|---|---|
+| Model file defines | `PARAMS = {name: (low, high)}`, `predict(params, context)`, docstring | `build_model(data) -> pm.Model` with an observed `y`, priors, docstring | `PARAM_NAMES/BOUNDS/INITIAL_PARAMS`, `step_prob(step, values, params, tables)` and optional hooks |
+| Who owns the likelihood | the harness: `family.log_prob(y, predict(...))` | the agent | the harness: lapse mixture over legal actions, latent filter |
+| `validate` checks | bounds finite, `predict` returns a valid prediction at the bound midpoint and at random draws | a data contract: the observed RV is exactly `y`, no `Potential` on responses, finite logp | normalized step probabilities, `checkify` (no NaN or out-of-range index), finite gradient |
+| Context | the task's `context` | the task's `context`, bound as `pm.Data` | the task's precompiled `History` |
+| Family | any | none (the model is the likelihood) | `sequential_action` |
+| Fitters | `mle` (step 1); `numpyro_nuts` later | `nuts` (PyMC; scores with PSIS or the posterior-mean predictive on held-out groups) | `jax_mle` |
+
+## Fitter
+
+```python
+@dataclass(frozen=True)
+class FitResult:
+    params: dict[str, float]
+    train_loglik: float              # in-sample, visible split
+    heldout_pointwise: np.ndarray    # held-out log-lik of each hidden trial
+    heldout_groups: np.ndarray       # each hidden trial's group
+    converged: bool
+    trusted: bool                    # converged, all values finite, pointwise <= 0
+    reason: str                      # why not trusted ("" when trusted)
+    wall_time_s: float
+    fitter: str
+    score = property(lambda self: float(self.heldout_pointwise.sum()))
+
+class Fitter(Protocol):
+    name: str
+    def fit(self, model: LoadedModel, train: ModelData, heldout: ModelData, *,
+            seed: int) -> FitResult: ...
+    def score(self, model: LoadedModel, fit: FitResult, data: ModelData) -> np.ndarray: ...
+```
+
+- `fit` fits on `train` and returns pointwise log-lik on `heldout` with group ids. Pointwise
+  values let the harness compute clustered SEs, duplicate checks and (later) any selection rule
+  without refitting.
+- `score` evaluates a fitted model on new data without refitting. Only the lockbox uses it.
+- `mle` (step 1): scipy L-BFGS-B from `n_starts` uniform starts within the bounds, using
+  finite-difference gradients. A non-finite objective at a point counts as +1e10. The best start
+  must report convergence.
+- An untrusted fit is rejected at admission and never scored. Held-out lpd > 0 counts as
+  untrusted; the open campaign once "scored" +121,409 nats this way.
+- Seeds are derived from the run seed and the entry id, so refits are reproducible.
+
+A task can bring its own fitter (think-aloud needed JAX gradients and shape bucketing). This
+is why the Fitter is a protocol and not a function.
+
+## AgentBackend
+
+```python
+@dataclass(frozen=True)
+class AgentCall:
+    call_id: str            # "round_002/slot_1" or "round_002/slot_1/repair"
+    prompt: str             # the full assembled prompt, already saved to disk by the engine
+    workspace: Path         # the agent's only writable directory
+    model_filename: str
+    model: str | None       # the LLM, e.g. "claude-opus-5-5"
+    timeout_s: float
+
+@dataclass(frozen=True)
+class AgentOutcome:
+    status: Literal["completed", "timeout", "limit", "error"]
+    limit: AccountLimit | None = None    # AccountLimit(waitable: bool, resets_at: str | None)
+    usage: TokenUsage = TokenUsage()     # input, output, cache_read, cache_write tokens
+    detail: str = ""
+
+class AgentBackend(Protocol):
+    name: str
+    def run(self, call: AgentCall) -> AgentOutcome: ...
+
+class CliAgentBackend(AgentBackend, Protocol):     # planned, step 2
+    def argv(self, call: AgentCall) -> list[str]: ...
+    def parse_output(self, stdout: str, stderr: str, returncode: int) -> AgentOutcome: ...
+```
+
+- `run` is all the engine sees. Step 1's `StubAgentBackend` copies a predetermined file (keyed
+  by `call_id`) into the workspace, or writes nothing when none is configured.
+- The CLI backends (step 2) share one `run`: start the process group, enforce the timeout,
+  write the stream to disk, and call `parse_output`.
+- **Limits are read from structured fields.** For example, Claude's result event carries
+  `is_error: true` with `api_error: "usage_limit_reached"`, and its `subtype` still reads
+  `"success"`. Think-aloud's regex over the message text missed the current wording, and
+  43 rounds recorded six failed slots for that reason.
+- Planned backends, each with a choice of model:
+  - `claude_code` (`claude -p --output-format stream-json ...`);
+  - `codex` (`codex exec --json`);
+  - `agy` (Antigravity CLI);
+  - `opencode` (`opencode run --format json`).
+
+## RunConfig
+
+```yaml
+schema_version: 1
+label: exploratory          # or confirmatory (hub rule: every analysis is labelled)
+run_dir: runs/toy           # relative paths resolve against the config file's directory
+task: task.py               # a Python file that defines TASK
+contract: predictive
+fitter: {name: mle, n_starts: 4}
+agent: {backend: stub, model: null, timeout_s: 1800, options: {proposals: {...}}}
+rounds: 2
+slots: 3
+split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
+duplicate_tolerance: 0.001  # nats, mean absolute per-group held-out log-lik difference
+```
+
+The family is not in the config: it is a property of the task's response.
+
+**Slot roles.** One slot gets `[explore]`, two get `[explore, refine_best]`, and three or more
+get `explore × (N−2)`, then `refine_best` and `refine_other`. Explore slots take the task's
+lenses in rotation. A `refine_other` slot targets the ranked zoo's entries after the best, in
+rotation by round.
+
+## Run directory and records
+
+```
+<run_dir>/
+  run.json                  manifest: schema_version, label, resolved config, config_hash,
+                            data_hash, split sizes, harness version
+  split.json                group -> visible | hidden | lockbox (never in a workspace)
+  ledger.jsonl              one line per seed or candidate attempt: admitted or rejected
+  zoo/<entry_id>/           model.py, fit.json, origin.json  (seed__<name>, round_002__slot_1)
+  seeding_complete.json
+  rounds/round_002/
+    slot_1/prompt.md        the full prompt of this agent call
+    slot_1/agent.json       AgentOutcome (boundary: the agent is not rerun)
+    slot_1/evaluation.json  gate outcome
+    slot_1/workspace/       the agent's directory: model.py, data/visible.jsonl,
+                            zoo/<entry_id>.py, TASK.md, workspace.json
+    slot_1/repair/...       the same four for the repair call
+    round_complete.json     admitted, rejected, ranking with clustered SEs (the round is
+                            immutable from here)
+  final/selection.json      the model chosen on the hidden split, written before the lockbox
+  final/lockbox.json        every zoo entry's lockbox score at its visible-split fit (no
+                            refit); written once
+```
+
+- Every JSON record carries `schema_version: 1`. Readers refuse other versions, not unknown
+  keys.
+- Every write is atomic (temporary file, then rename), and zoo entries are renamed into place
+  as whole directories.
+- **Resume.**
+  - A round with `round_complete.json` is never touched.
+  - For an unfinished round, the harness drops that round's zoo entries and ledger lines, then
+    redoes it. A slot whose `agent.json` exists reuses its workspace instead of calling the
+    agent again.
+  - The zoo and ledger are append-only except for an unfinished round's entries.
+- **Lockbox.** It is scored only when `final/lockbox.json` is absent. Selection is written
+  first and never reads lockbox scores. Each entry is scored at the parameters it was ranked
+  with (fit on the visible split), so the lockbox tests exactly the model that was selected.
+  The lockbox data never reach disk.
+- *Planned for step 2:* code commit, a refusal to resume on changed code, and token and spend
+  totals in `run.json`.
+
+## Gates and failure attribution
+
+A candidate is admitted only if all of these hold, in order:
+1. The agent wrote `model_filename`.
+2. `contract.validate` passes.
+3. The fit is trusted and its held-out log-lik is finite.
+4. It is not a duplicate: its mean absolute per-group held-out log-lik difference from every
+   zoo entry, earlier admissions in the same round included, is above `duplicate_tolerance`.
+
+A rejected candidate gets one repair call, whose prompt carries the rejection reason; the repair
+result goes through the same gates. Admission runs in slot order, so duplicates resolve
+deterministically.
+
+**A model's failure is not an infrastructure failure.**
+
+| | Example | Result |
+|---|---|---|
+| Model failure | `ContractViolation`, any exception whose traceback passes through the model file (including errors raised inside numpy called from it), untrusted fit, duplicate, no file written, agent timeout | the candidate is rejected with its reason |
+| Infrastructure failure | an exception from harness or fitter code with no model frame, `AgentOutcome.status` of `limit` or `error` | `InfrastructureError` is raised; the round is not recorded and reruns on resume |
+
+Step 1 evaluates candidates in-process, and agent workspaces are ordinary directories.
+`workspace.json` gives `check-model` the task file's path, so the step-2 sandbox must hide the
+task's data files and `run_dir` from the agent; only `data/visible.jsonl` is meant to be read.
+- The sandbox (step 2) will move evaluation into a subprocess. It will report a model failure
+  as a structured result and any other exit as an infrastructure failure, so this table stays
+  the same.
+- The **critic** stage (planned) slots in before the proposers, and its output enters the
+  prompt like the zoo summary does.
+
+## RefBank, sketched
+
+RefBank's iterated reference games become one Task per modeled response; both share a loader.
+
+- **`refbank_listener`**, which predicts choices:
+  - `group_column = "game_id"`.
+  - Each trial row has `game_id, rep_num, trial_num, option_set` (a list of image ids whose
+    length varies), `target` and `choice_id`.
+  - The free-text messages are joined in as a per-trial `messages` column of speaker text.
+  - `context` gives, per trial, the option set, the messages, `rep_num`, and the game's earlier
+    trials (target, messages, choice). Earlier trials are allowed because games are never split.
+  - The response is the index of `choice_id` in `option_set`.
+  - The family is `categorical_varying`.
+  - Models are `predictive`: `predict` returns one probability vector per trial, and text-based
+    models can compute features from `context["messages"]`.
+- **`refbank_message_length`** predicts counts:
+  - It uses the same groups and context, without the listener's choice on the current trial.
+  - The family is `poisson` or `negative_binomial`, whose dispersion is the first nuisance
+    parameter.
+
+Their loaders read the Redivis export. The token and the CC-BY-NC licence stay with the user.
+The loader accepts either table name, `choices` or `selections`.
