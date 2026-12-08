@@ -8,8 +8,8 @@ from pyprojroot import here
 from auto_psych_harness.agents import AccountLimit, AgentOutcome, StubAgentBackend
 from auto_psych_harness.config import load_config
 from auto_psych_harness.errors import InfrastructureError
-from auto_psych_harness.fitting import MLEFitter
 from auto_psych_harness.ledger import Ledger
+from auto_psych_harness import loop
 from auto_psych_harness.loop import run, slot_roles
 from auto_psych_harness.records import read_json, read_table
 
@@ -153,37 +153,43 @@ def test_resume_after_a_stopped_round_gives_the_same_result(cfg, tmp_path):
 
 
 def test_the_lockbox_is_scored_exactly_once(cfg, monkeypatch):
-    scored = []
-    original = MLEFitter.score
-    monkeypatch.setattr(MLEFitter, "score", lambda self, m, f, d: scored.append(m.path) or original(self, m, f, d))
+    lockbox_jobs = []
+    original = loop.run_job
+
+    def counting(job):
+        if "lockbox" in job.predict:
+            lockbox_jobs.append(job.model_path)
+        return original(job)
+
+    monkeypatch.setattr(loop, "run_job", counting)
     with pytest.raises(KeyboardInterrupt):
         run(cfg, backend=Recording(stub(cfg), stop_at="round_002/slot_0"))
-    assert scored == []
+    assert lockbox_jobs == []
     run(cfg)
-    assert len(scored) == 3
+    assert len(lockbox_jobs) == 3
     lockbox = (cfg.run_dir / "final/lockbox.json").read_text()
     selection = read_json(cfg.run_dir / "final/selection.json")
     assert selection["selected"] == "round_001__slot_0" and "lockbox" not in selection
     again = Recording(stub(cfg))
     run(cfg, backend=again)
-    assert len(scored) == 3 and again.calls == []
+    assert len(lockbox_jobs) == 3 and again.calls == []
     assert (cfg.run_dir / "final/lockbox.json").read_text() == lockbox
 
 
 def test_an_infrastructure_failure_raises_and_leaves_the_round_unrecorded(cfg, monkeypatch):
-    original = MLEFitter.fit
+    original = loop.run_job
 
-    def flaky(self, model, train, heldout, *, seed):
-        if "workspace" in str(model.path):
-            raise OSError("disk full")
-        return original(self, model, train, heldout, seed=seed)
+    def flaky(job):
+        if "workspace" in job.model_path:
+            return {"status": "error", "detail": "OSError: disk full"}
+        return original(job)
 
-    monkeypatch.setattr(MLEFitter, "fit", flaky)
+    monkeypatch.setattr(loop, "run_job", flaky)
     with pytest.raises(InfrastructureError, match="disk full"):
         run(cfg)
     assert not (cfg.run_dir / "rounds/round_001/round_complete.json").exists()
     assert all(e["round"] == 0 for e in Ledger(cfg.run_dir / "ledger.jsonl").entries())
-    monkeypatch.setattr(MLEFitter, "fit", original)
+    monkeypatch.setattr(loop, "run_job", original)
     assert run(cfg)["selected"] == "round_001__slot_0"
 
 

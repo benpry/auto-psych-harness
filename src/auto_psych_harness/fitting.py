@@ -1,22 +1,22 @@
-"""Fitters: fit a loaded model on one split and score it on another.
+"""Fitters, and the record of a scored fit.
 
-A ``Fitter`` has a ``name`` and two methods:
+A ``Fitter`` runs in the model worker (``worker.py``), next to the model's
+code, and never sees held-out responses. It has a ``name`` and two methods:
 
-- ``fit(model, train, heldout, *, seed) -> FitResult``: fit on ``train`` and
-  return the pointwise held-out log-likelihood, with each held-out trial's
-  group, the parameters, and whether the fit can be trusted (and why not);
-- ``score(model, fit, data) -> np.ndarray``: the pointwise log-likelihood of
-  new data at the fitted parameters, without refitting (the lockbox).
+- ``fit(model, train, *, seed) -> Fit``: fit on the visible rows (with their
+  responses) and report the parameters, the in-sample log-likelihood and
+  whether the optimizer converged;
+- ``predict(model, params, context, n)``: the family's prediction for ``n``
+  trials described by ``context`` (held-out trials come without responses).
 
-Errors raised by the model's own code propagate; the caller attributes them
-(``auto_psych_harness.attribution``).
+The harness, which loads no model code, turns held-out predictions into a
+``FitResult`` with ``family.log_prob`` and ``assess``.
 """
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Mapping, Protocol
 
 import numpy as np
 from scipy.optimize import minimize
@@ -29,8 +29,9 @@ NON_FINITE_PENALTY = 1e10
 
 @dataclass(frozen=True)
 class FitResult:
-    """One fit: parameters, in-sample log-lik, pointwise held-out log-lik with
-    group ids, and trust. ``score`` is the summed held-out log-lik."""
+    """A scored fit, assembled by the harness: parameters, in-sample log-lik,
+    pointwise held-out log-lik with group ids, and trust. ``score`` is the
+    summed held-out log-lik."""
 
     params: dict[str, float]
     train_loglik: float
@@ -79,19 +80,30 @@ class FitResult:
         )
 
 
+@dataclass(frozen=True)
+class Fit:
+    """What a fitter reports from the worker: no held-out numbers."""
+
+    params: dict[str, float]
+    train_loglik: float
+    converged: bool
+    note: str  # why it did not converge ("" if it did)
+
+
 class Fitter(Protocol):
     name: str
 
-    def fit(self, model: Any, train: ModelData, heldout: ModelData, *, seed: int) -> FitResult: ...
+    def fit(self, model: Any, train: ModelData, *, seed: int) -> Fit: ...
 
-    def score(self, model: Any, fit: FitResult, data: ModelData) -> np.ndarray: ...
+    def predict(self, model: Any, params: Mapping[str, float], context: Any, n: int) -> Any: ...
 
 
 class MLEFitter:
     """Maximum likelihood by L-BFGS-B (finite-difference gradients) from
     ``n_starts`` uniform starts within the bounds; the best start wins and
-    must report convergence. Fits models with ``param_bounds`` and
-    ``pointwise_loglik(params, data)`` (the ``predictive`` contract)."""
+    must report convergence. Fits models with ``param_bounds``,
+    ``pointwise_loglik(params, data)`` and ``predict(params, context, n)``
+    (the ``predictive`` contract)."""
 
     name = "mle"
 
@@ -99,8 +111,7 @@ class MLEFitter:
         self.n_starts = n_starts
         self.maxiter = maxiter
 
-    def fit(self, model: Any, train: ModelData, heldout: ModelData, *, seed: int) -> FitResult:
-        start = time.perf_counter()
+    def fit(self, model: Any, train: ModelData, *, seed: int) -> Fit:
         names = list(model.param_bounds)
         bounds = [model.param_bounds[n] for n in names]
 
@@ -108,49 +119,34 @@ class MLEFitter:
             ll = float(np.sum(model.pointwise_loglik(dict(zip(names, map(float, theta))), train)))
             return -ll if np.isfinite(ll) else NON_FINITE_PENALTY
 
-        if names:
-            rng = np.random.default_rng(seed)
-            results = [
-                minimize(negloglik, x0=[rng.uniform(lo, hi) for lo, hi in bounds], method="L-BFGS-B",
-                         bounds=bounds, options={"maxiter": self.maxiter})
-                for _ in range(self.n_starts)
-            ]
-            best = min(results, key=lambda r: r.fun)
-            params = dict(zip(names, map(float, best.x)))
-            converged = bool(best.success)
-            convergence_note = "" if converged else f"the optimizer did not converge: {best.message}"
-        else:
-            params, converged, convergence_note = {}, True, ""
-        train_ll = float(np.sum(model.pointwise_loglik(params, train)))
-        pointwise = np.asarray(model.pointwise_loglik(params, heldout), dtype=float)
-        trusted, reason = _trust(train_ll, pointwise, convergence_note)
-        return FitResult(
-            params=params,
-            train_loglik=train_ll,
-            heldout_pointwise=pointwise,
-            heldout_groups=np.asarray([str(g) for g in heldout.groups], dtype=object),
-            converged=converged,
-            trusted=trusted,
-            reason=reason,
-            wall_time_s=time.perf_counter() - start,
-            fitter=self.name,
-        )
+        if not names:
+            return Fit({}, float(np.sum(model.pointwise_loglik({}, train))), True, "")
+        rng = np.random.default_rng(seed)
+        results = [
+            minimize(negloglik, x0=[rng.uniform(lo, hi) for lo, hi in bounds], method="L-BFGS-B",
+                     bounds=bounds, options={"maxiter": self.maxiter})
+            for _ in range(self.n_starts)
+        ]
+        best = min(results, key=lambda r: r.fun)
+        params = dict(zip(names, map(float, best.x)))
+        note = "" if best.success else f"the optimizer did not converge: {best.message}"
+        return Fit(params, float(np.sum(model.pointwise_loglik(params, train))), bool(best.success), note)
 
-    def score(self, model: Any, fit: FitResult, data: ModelData) -> np.ndarray:
-        return np.asarray(model.pointwise_loglik(fit.params, data), dtype=float)
+    def predict(self, model: Any, params: Mapping[str, float], context: Any, n: int) -> Any:
+        return model.predict(params, context, n)
 
 
-def _trust(train_ll: float, heldout_pointwise: np.ndarray, convergence_note: str) -> tuple[bool, str]:
-    """A fit is trusted when it converged and every log-likelihood is finite
-    and (the families being discrete) at most 0."""
-    if not np.isfinite(train_ll):
+def assess(train_loglik: float, converged: bool, note: str, heldout_pointwise: np.ndarray) -> tuple[bool, str]:
+    """Whether a fit can be trusted, and why not: it converged and every
+    log-likelihood is finite and (the families being discrete) at most 0."""
+    if not np.isfinite(train_loglik):
         return False, "the in-sample log-likelihood is not finite at any start"
     if not np.all(np.isfinite(heldout_pointwise)):
         return False, f"{int(np.sum(~np.isfinite(heldout_pointwise)))} held-out log-likelihoods are not finite"
     if np.any(heldout_pointwise > 1e-9):
         return False, "a held-out log-probability is above 0, which is impossible"
-    if convergence_note:
-        return False, convergence_note
+    if not converged:
+        return False, note
     return True, ""
 
 

@@ -14,7 +14,8 @@ A model file defines
 and at random draws within them; every prediction must pass the family's
 ``check_prediction``. Errors raised by the model's own code propagate with
 the model file in their traceback, which is how the harness attributes them
-to the model (``auto_psych_harness.attribution``).
+to the model (``auto_psych_harness.attribution``). Loading and fitting run in
+the model worker (``worker.py``), never in the harness process.
 """
 
 from __future__ import annotations
@@ -129,13 +130,15 @@ class PredictiveContract:
         return model
 
     def check_model(self, path: Path, data: ModelData, family: Any, fitter: Any) -> str:
-        """Validate, then fit on ``data`` (the visible split, also passed as
-        the held-out data, so only in-sample numbers are reported). Returns a
-        short report; raises ``ModelFailure`` if the model fails."""
+        """Validate, then fit on ``data`` (the visible split). Returns a short
+        report; raises ``ModelFailure`` if the model fails. Runs in the
+        agent's own process, which holds visible data only."""
         model = self.validate(path, data, family)
-        fit = fitter.fit(model, data, data, seed=0)
-        if not fit.trusted:
-            raise ModelFailure(f"the fit is not trusted: {fit.reason}")
+        fit = fitter.fit(model, data, seed=0)
+        if not np.isfinite(fit.train_loglik):
+            raise ModelFailure("the fit is not trusted: the in-sample log-likelihood is not finite at any start")
+        if not fit.converged:
+            raise ModelFailure(f"the fit is not trusted: {fit.note}")
         lines = [
             f"check-model passed: {Path(path).name}",
             f"in-sample log-likelihood: {fit.train_loglik:.3f} over {len(data)} trials",

@@ -42,19 +42,21 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from auto_psych_harness.agents import AgentBackend, AgentCall, AgentOutcome, get_backend
-from auto_psych_harness.attribution import model_failure_reason
 from auto_psych_harness.config import RunConfig
 from auto_psych_harness.contracts import get_contract
-from auto_psych_harness.errors import InfrastructureError
+from auto_psych_harness.errors import ContractViolation, InfrastructureError
 from auto_psych_harness.families import get_family
-from auto_psych_harness.fitting import FitResult, get_fitter
+from auto_psych_harness.fitting import FitResult, assess
 from auto_psych_harness.ledger import Ledger
 from auto_psych_harness.prompts import ledger_digest, proposer_prompt, role_brief, zoo_table
 from auto_psych_harness.ranking import duplicate_of, rank
 from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
 from auto_psych_harness.split import split_groups
 from auto_psych_harness.task import load_task, model_data
+from auto_psych_harness.worker import FitJob, run_job
 from auto_psych_harness.zoo import Zoo
 
 SELECTION_RULE = "highest summed log-likelihood on the hidden split"
@@ -83,16 +85,18 @@ def _docstring(path: Path) -> str:
 
 @dataclass(frozen=True)
 class Evaluation:
-    """A candidate's gate outcome. ``fit`` is set when the fit ran."""
+    """A candidate's gate outcome. ``fit`` is set when the fit ran.
+    ``reason`` may reach agents; ``detail`` is for the harness only."""
 
     admitted: bool
     reason: str
     hypothesis: str
     fit: FitResult | None = None
+    detail: str = ""
 
     def to_record(self) -> dict:
-        return {"admitted": self.admitted, "reason": self.reason, "hypothesis": self.hypothesis,
-                "heldout_score": self.fit.score if self.fit else None}
+        return {"admitted": self.admitted, "reason": self.reason, "detail": self.detail,
+                "hypothesis": self.hypothesis, "heldout_score": self.fit.score if self.fit else None}
 
 
 class Run:
@@ -104,7 +108,6 @@ class Run:
         self.task = load_task(cfg.task)
         self.contract = get_contract(cfg.contract)
         self.family = get_family(self.task.family)
-        self.fitter = get_fitter(cfg.fitter.name, **cfg.fitter.options)
         self.backend = backend or get_backend(cfg.agent.backend, **cfg.agent.options)
         self.zoo = Zoo(self.dir / "zoo")
         self.ledger = Ledger(self.dir / "ledger.jsonl")
@@ -135,7 +138,7 @@ class Run:
                 "task": self.task.name,
                 "contract": self.contract.name,
                 "family": self.family.name,
-                "fitter": self.fitter.name,
+                "fitter": self.cfg.fitter.name,
                 "split_sizes": {s: sum(v == s for v in assignment.values()) for s in ("visible", "hidden", "lockbox")},
                 "harness_version": version("auto-psych-harness"),
             })
@@ -146,22 +149,55 @@ class Run:
 
     # -- gates -------------------------------------------------------------
 
+    def _run_job(self, model_path: Path, entry_id: str, split: str, params: dict | None = None) -> dict:
+        """Run the model in a worker that gets the visible rows and the
+        ``split``'s context, never its responses. ``error`` results raise."""
+        held_out = self.data[split]
+        result = run_job(FitJob(
+            model_path=str(model_path), contract=self.contract.name, family=self.family.name,
+            fitter=self.cfg.fitter.name, fitter_options=dict(self.cfg.fitter.options),
+            seed=derived_seed(self.cfg.split.seed, entry_id), train=self.data["visible"],
+            predict={split: (held_out.context, len(held_out))}, params=params,
+        ))
+        if result["status"] == "error":
+            raise InfrastructureError(f"evaluating {entry_id}: {result['detail']}")
+        return result
+
+    def _held_out_loglik(self, result: dict, split: str) -> np.ndarray:
+        """Score the worker's predictions for ``split`` here, where the responses are."""
+        data = self.data[split]
+        prediction = self.family.check_prediction(result["predictions"][split], len(data))
+        return np.asarray(self.family.log_prob(data.y, prediction), dtype=float)
+
     def evaluate(self, model_path: Path, entry_id: str) -> Evaluation:
         """Gate one model file: it exists, meets the contract, fits to a
         trusted and finite held-out log-likelihood, and duplicates no zoo
-        entry. Raises ``InfrastructureError`` for failures not the model's."""
+        entry. Model code runs only in the worker (``worker.py``); the
+        held-out responses never leave this process. Raises
+        ``InfrastructureError`` for failures not the model's."""
         if not model_path.exists():
             return Evaluation(False, f"the agent wrote no {self.contract.model_filename}", "")
         hypothesis = _docstring(model_path)
+        result = self._run_job(model_path, entry_id, "hidden")
+        if result["status"] == "model_failure":
+            return Evaluation(False, result["reason"], hypothesis, detail=result["detail"])
         try:
-            model = self.contract.validate(model_path, self.data["visible"], self.family)
-            fit = self.fitter.fit(model, self.data["visible"], self.data["hidden"],
-                                  seed=derived_seed(self.cfg.split.seed, entry_id))
-        except Exception as exc:
-            reason = model_failure_reason(exc, model_path)
-            if reason is None:
-                raise InfrastructureError(f"evaluating {entry_id}: {type(exc).__name__}: {exc}") from exc
-            return Evaluation(False, reason, hypothesis)
+            pointwise = self._held_out_loglik(result, "hidden")
+        except ContractViolation as exc:
+            return Evaluation(False, "its predictions for held-out trials are invalid", hypothesis, detail=str(exc))
+        trusted, why = assess(result["train_loglik"], result["converged"], result["note"], pointwise)
+        hidden = self.data["hidden"]
+        fit = FitResult(
+            params={k: float(v) for k, v in result["params"].items()},
+            train_loglik=float(result["train_loglik"]),
+            heldout_pointwise=pointwise,
+            heldout_groups=hidden.groups,
+            converged=result["converged"],
+            trusted=trusted,
+            reason=why,
+            wall_time_s=float(result["wall_time_s"]),
+            fitter=self.cfg.fitter.name,
+        )
         if not fit.trusted:
             return Evaluation(False, f"the fit is not trusted: {fit.reason}", hypothesis, fit)
         twin = duplicate_of(fit, self.zoo.fits(), self.cfg.duplicate_tolerance)
@@ -308,7 +344,7 @@ class Run:
         write_json(workspace / "workspace.json", {
             "task": str(Path(self.cfg.task).resolve()),
             "contract": self.contract.name,
-            "fitter": {"name": self.fitter.name, **self.cfg.fitter.options},
+            "fitter": {"name": self.cfg.fitter.name, **self.cfg.fitter.options},
             "data": "data/visible.jsonl",
         })
         if previous is not None and previous.exists():
@@ -333,21 +369,22 @@ class Run:
         return {"selected": selection["selected"], "ranking": selection["ranking"], "lockbox": lockbox["scores"]}
 
     def _score_lockbox(self) -> dict[str, dict]:
-        """Every zoo entry's lockbox log-likelihood at its visible-split fit.
-        A model that fails on lockbox data gets an error, not a score."""
-        lockbox = self.data["lockbox"]
+        """Every zoo entry's lockbox log-likelihood at its visible-split fit:
+        the worker predicts the lockbox contexts at the stored parameters, and
+        the responses are scored here. A model that fails on the lockbox gets
+        an error, not a score."""
+        n = len(self.data["lockbox"])
         scores = {}
         for entry in self.zoo.entries():
-            try:
-                model = self.contract.validate(entry.model_path.resolve(), self.data["visible"], self.family)
-                pointwise = self.fitter.score(model, entry.fit(), lockbox)
-            except Exception as exc:
-                reason = model_failure_reason(exc, entry.model_path)
-                if reason is None:
-                    raise InfrastructureError(f"scoring {entry.entry_id} on the lockbox: {exc}") from exc
-                scores[entry.entry_id] = {"score": None, "n_trials": len(lockbox), "error": reason}
-                continue
-            scores[entry.entry_id] = {"score": float(pointwise.sum()), "n_trials": len(lockbox), "error": None}
+            result = self._run_job(entry.model_path.resolve(), entry.entry_id, "lockbox", params=entry.fit().params)
+            error = result["reason"] if result["status"] == "model_failure" else None
+            score = None
+            if error is None:
+                try:
+                    score = float(self._held_out_loglik(result, "lockbox").sum())
+                except ContractViolation:
+                    error = "its predictions for lockbox trials are invalid"
+            scores[entry.entry_id] = {"score": score, "n_trials": n, "error": error}
         return scores
 
 

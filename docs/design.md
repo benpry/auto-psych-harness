@@ -24,6 +24,30 @@ class ModelData:          # one split, as models and fitters see it
 
 The harness builds a `ModelData` for each split. A fitter never sees the data table, only these.
 
+## The invariant: model code never holds a held-out response
+
+No process that executes model code ever holds a held-out response. Every protocol below is
+shaped by this rule, and every new contract and fitter must keep it.
+
+- The harness process loads no model code. It holds the data, splits it, and scores.
+- For each evaluation it starts a **model worker** (`worker.py`): a child process started by a
+  fork server, so it shares none of the harness's memory. The worker receives a `FitJob`:
+  - the model file and the plug-in names;
+  - the visible `ModelData`, with its responses;
+  - the hidden (or, at the end, lockbox) **context only**, with no `y` and no groups.
+- The worker runs `Contract.validate`, `Fitter.fit` on the visible rows, and `Fitter.predict`
+  on the held-out context. It returns plain JSON: the parameters, the in-sample log-lik,
+  convergence, and the predictions.
+- The harness checks the predictions with `family.check_prediction` and scores them with
+  `family.log_prob` against the held-out responses. It reads the worker's result as JSON and
+  never unpickles it, because the model controls the worker and could send objects that run
+  code when unpickled.
+
+A reviewer's adversarial model walked the stack to the held-out `y` and scored a held-out
+log-lik of −2e-10 before this rule existed. `tests/models/adversary.py`, which searches the
+stack, `gc` objects and module globals, is now held to chance. The rule covers memory only; the
+step-2 sandbox adds filesystem and network isolation around the worker.
+
 ## Task
 
 ```python
@@ -104,13 +128,15 @@ class LoadedModel(Protocol):          # what a Fitter consumes; its shape is the
     hypothesis: str                   # the model's docstring, for the ledger and briefs
 ```
 
-- **`validate`** loads the file and checks it against data (the visible split).
+- **`validate`** loads the file and checks it against data (the visible split). It runs in the
+  model worker, never in the harness process (see the invariant above).
   - It raises `ContractViolation` with a reason the repair agent can act on.
   - Any exception raised while executing the model's own code counts as a model failure too
     (see "Failure attribution").
 - **`check_model`** is the same validation plus a fit on the visible data. It returns a short
   report: parameters, in-sample log-lik, and parameters at a bound.
-  - Agents run it from their workspace with `auto-psych-harness check-model --workspace .`.
+  - Agents run it from their workspace with `auto-psych-harness check-model --workspace .`, in
+    their own process, which holds visible data only.
   - The admission gate runs the same checks, so a model that passes `check_model` fails
     admission only on its fit or as a duplicate.
 - **`fitters`** is checked against the run config at load time, so a run cannot pair a PyMC
@@ -125,20 +151,38 @@ How the three contracts map onto this:
 | | `predictive` (default, step 1) | `pymc_full` (*planned*) | `sequential_step` (*planned*) |
 |---|---|---|---|
 | Model file defines | `PARAMS = {name: (low, high)}`, `predict(params, context)`, docstring | `build_model(data) -> pm.Model` with an observed `y`, priors, docstring | `PARAM_NAMES/BOUNDS/INITIAL_PARAMS`, `step_prob(step, values, params, tables)` and optional hooks |
-| Who owns the likelihood | the harness: `family.log_prob(y, predict(...))` | the agent | the harness: lapse mixture over legal actions, latent filter |
+| Who owns the likelihood | the harness: `family.log_prob(y, predict(...))` | the agent, for fitting on visible rows; held-out scoring is the harness's | the harness: lapse mixture over legal actions, latent filter |
 | `validate` checks | bounds finite, `predict` returns a valid prediction at the bound midpoint and at random draws | a data contract: the observed RV is exactly `y`, no `Potential` on responses, finite logp | normalized step probabilities, `checkify` (no NaN or out-of-range index), finite gradient |
 | Context | the task's `context` | the task's `context`, bound as `pm.Data` | the task's precompiled `History` |
-| Family | any | none (the model is the likelihood) | `sequential_action` |
-| Fitters | `mle` (step 1); `numpyro_nuts` later | `nuts` (PyMC; scores with PSIS or the posterior-mean predictive on held-out groups) | `jax_mle` |
+| Family | any | the task's family, used only to score held-out predictions | `sequential_action` |
+| Fitters | `mle` (step 1); `numpyro_nuts` later | `nuts`: `fit` builds the model on the visible rows and samples; `predict` swaps in the held-out context with `pm.set_data` and returns posterior-mean predictive probabilities of each response | `jax_mle` |
+
+`pymc_full` keeps the invariant even though the agent writes the likelihood: the agent's model is
+built and sampled on visible rows only in the worker, and only its posterior predictive
+probabilities for held-out contexts come back. The harness scores them. PSIS-LOO on visible rows
+remains available as a diagnostic, not as the ranking score.
 
 ## Fitter
 
 ```python
 @dataclass(frozen=True)
-class FitResult:
+class Fit:                           # what a fitter reports from the worker
     params: dict[str, float]
     train_loglik: float              # in-sample, visible split
-    heldout_pointwise: np.ndarray    # held-out log-lik of each hidden trial
+    converged: bool
+    note: str                        # why it did not converge
+
+class Fitter(Protocol):              # runs in the model worker
+    name: str
+    def fit(self, model: LoadedModel, train: ModelData, *, seed: int) -> Fit: ...
+    def predict(self, model: LoadedModel, params: Mapping[str, float], context: Any,
+                n: int) -> Any: ...  # the family's prediction for n trials
+
+@dataclass(frozen=True)
+class FitResult:                     # assembled by the harness from a Fit and the scores
+    params: dict[str, float]
+    train_loglik: float
+    heldout_pointwise: np.ndarray    # log_prob(hidden y, prediction), computed by the harness
     heldout_groups: np.ndarray       # each hidden trial's group
     converged: bool
     trusted: bool                    # converged, all values finite, pointwise <= 0
@@ -146,18 +190,14 @@ class FitResult:
     wall_time_s: float
     fitter: str
     score = property(lambda self: float(self.heldout_pointwise.sum()))
-
-class Fitter(Protocol):
-    name: str
-    def fit(self, model: LoadedModel, train: ModelData, heldout: ModelData, *,
-            seed: int) -> FitResult: ...
-    def score(self, model: LoadedModel, fit: FitResult, data: ModelData) -> np.ndarray: ...
 ```
 
-- `fit` fits on `train` and returns pointwise log-lik on `heldout` with group ids. Pointwise
-  values let the harness compute clustered SEs, duplicate checks and (later) any selection rule
-  without refitting.
-- `score` evaluates a fitted model on new data without refitting. Only the lockbox uses it.
+- `fit` sees only the visible rows. `predict` sees a held-out context without responses, so
+  a fitter cannot score held-out data itself: the harness does it with the family.
+- Pointwise held-out values let the harness compute clustered SEs, duplicate checks and
+  (later) any selection rule without refitting.
+- The lockbox is a second worker job: the stored parameters are passed in, the worker skips
+  fitting, and it predicts the lockbox contexts.
 - `mle` (step 1): scipy L-BFGS-B from `n_starts` uniform starts within the bounds, using
   finite-difference gradients. A non-finite objective at a point counts as +1e10. The best start
   must report convergence.
@@ -291,15 +331,20 @@ deterministically.
 
 | | Example | Result |
 |---|---|---|
-| Model failure | `ContractViolation`, any exception whose traceback passes through the model file (including errors raised inside numpy called from it), untrusted fit, duplicate, no file written, agent timeout | the candidate is rejected with its reason |
-| Infrastructure failure | an exception from harness or fitter code with no model frame, `AgentOutcome.status` of `limit` or `error` | `InfrastructureError` is raised; the round is not recorded and reruns on resume |
+| Model failure | `ContractViolation`, any exception whose traceback passes through the model file (including errors raised inside numpy called from it), invalid held-out predictions, a worker result that is not well-formed JSON, untrusted fit, duplicate, no file written, agent timeout | the candidate is rejected with its reason |
+| Infrastructure failure | an exception from harness or fitter code with no model frame (the worker reports it as `error`), a worker that dies without a result, `AgentOutcome.status` of `limit` or `error` | `InfrastructureError` is raised; the round is not recorded and reruns on resume |
 
-Step 1 evaluates candidates in-process, and agent workspaces are ordinary directories.
-`workspace.json` gives `check-model` the task file's path, so the step-2 sandbox must hide the
-task's data files and `run_dir` from the agent; only `data/visible.jsonl` is meant to be read.
-- The sandbox (step 2) will move evaluation into a subprocess. It will report a model failure
-  as a structured result and any other exit as an infrastructure failure, so this table stays
-  the same.
+The worker classifies exceptions where the traceback is, and sends the class back in its JSON
+result. A worker that dies without a result (a segfault, `os._exit`) counts as infrastructure for
+now, since nothing shows it was the model; the step-2 sandbox may refine this with exit codes.
+
+Step 1 evaluates candidates in the model worker, and agent workspaces are ordinary
+directories. `workspace.json` gives `check-model` the task file's path, so the step-2 sandbox
+must hide the task's data files and `run_dir` from both the agent and the worker; only
+`data/visible.jsonl` is meant to be read.
+- The sandbox (step 2) wraps the worker in filesystem and network isolation. The worker's
+  result protocol already separates model failures from infrastructure failures, so this table
+  stays the same.
 - The **critic** stage (planned) slots in before the proposers, and its output enters the
   prompt like the zoo summary does.
 
