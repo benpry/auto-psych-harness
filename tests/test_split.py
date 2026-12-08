@@ -2,14 +2,26 @@ import pytest
 
 from auto_psych_harness.split import split_groups
 
-GROUPS = [f"g{i:02d}" for i in range(20)] * 3  # each group appears on several trials
+GROUPS = [f"g{i:03d}" for i in range(200)] * 3  # each group appears on several trials
 
 
-def test_every_group_gets_exactly_one_split_with_the_right_sizes():
-    assignment = split_groups(GROUPS, fractions=(0.6, 0.2, 0.2), seed=1, lockbox_seed=0)
-    assert set(assignment) == set(GROUPS)
-    sizes = {s: sum(v == s for v in assignment.values()) for s in ("visible", "hidden", "lockbox")}
-    assert sizes == {"visible": 12, "hidden": 4, "lockbox": 4}
+def shares(assignment):
+    n = len(assignment)
+    return {s: sum(v == s for v in assignment.values()) / n for s in ("visible", "hidden", "lockbox")}
+
+
+def test_every_group_gets_one_split_at_about_the_right_fractions():
+    many = [f"g{i}" for i in range(4000)]
+    assignment = split_groups(many, fractions=(0.6, 0.2, 0.2), seed=1, lockbox_seed=0)
+    assert set(assignment) == set(many)
+    for split, target in zip(("visible", "hidden", "lockbox"), (0.6, 0.2, 0.2)):
+        assert abs(shares(assignment)[split] - target) < 0.03
+
+
+def test_adding_groups_never_moves_existing_ones():
+    before = split_groups(GROUPS, (0.6, 0.2, 0.2), seed=1, lockbox_seed=0)
+    after = split_groups(GROUPS + [f"new{i}" for i in range(50)], (0.6, 0.2, 0.2), seed=1, lockbox_seed=0)
+    assert {g: after[g] for g in before} == before
 
 
 def test_lockbox_is_fixed_by_lockbox_seed_and_shared_across_run_seeds():
@@ -27,7 +39,7 @@ def test_split_is_deterministic():
 
 def test_an_empty_split_is_refused():
     with pytest.raises(ValueError, match="empty"):
-        split_groups(["a", "b"], fractions=(0.6, 0.2, 0.2), seed=1, lockbox_seed=0)
+        split_groups(["a"], fractions=(0.6, 0.2, 0.2), seed=1, lockbox_seed=0)
 
 
 def test_fractions_must_sum_to_one():
