@@ -55,13 +55,12 @@ def rank(fits: Mapping[str, FitResult]) -> list[RankRow]:
 
 
 def duplicate_of(fit: FitResult, zoo: Mapping[str, FitResult], tolerance: float) -> str | None:
-    """The first entry (in sorted order) whose per-group held-out
-    log-likelihoods differ from ``fit``'s by at most ``tolerance`` nats on
-    average: two models that score every group alike make the same
-    predictions, whatever their code says."""
-    mine = group_sums(fit)
+    """The first entry (in sorted order) whose held-out log-probabilities
+    differ from ``fit``'s by at most ``tolerance`` nats per trial on average:
+    two models that score every trial alike make the same predictions,
+    whatever their code says. (Group sums could hide differences that cancel
+    within a group.)"""
     for entry_id in sorted(zoo):
-        theirs = group_sums(zoo[entry_id])
-        if np.mean([abs(mine[g] - theirs[g]) for g in mine]) <= tolerance:
+        if np.mean(np.abs(fit.heldout_pointwise - zoo[entry_id].heldout_pointwise)) <= tolerance:
             return entry_id
     return None

@@ -205,8 +205,8 @@ class Run:
             return Evaluation(False, f"the fit is not trusted: {fit.reason}", hypothesis, fit)
         twin = duplicate_of(fit, self.zoo.fits(), self.cfg.duplicate_tolerance)
         if twin is not None:
-            return Evaluation(False, f"duplicate of {twin}: its per-group held-out log-likelihoods are within "
-                                     f"{self.cfg.duplicate_tolerance} nats on average", hypothesis, fit)
+            return Evaluation(False, f"duplicate of {twin}: its held-out log-probabilities are within "
+                                     f"{self.cfg.duplicate_tolerance} nats per trial on average", hypothesis, fit)
         return Evaluation(True, "", hypothesis, fit)
 
     def _settle(self, ev: Evaluation, model_path: Path, entry_id: str, where: dict) -> None:

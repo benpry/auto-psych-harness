@@ -263,7 +263,7 @@ agent: {backend: stub, model: null, timeout_s: 1800, options: {proposals: {...}}
 rounds: 2
 slots: 3
 split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
-duplicate_tolerance: 0.001  # nats, mean absolute per-group held-out log-lik difference
+duplicate_tolerance: 0.001  # nats, mean absolute pointwise held-out log-prob difference
 ```
 
 The family is not in the config: it is a property of the task's response. `run.json` records
@@ -322,7 +322,7 @@ A candidate is admitted only if all of these hold, in order:
 1. The agent wrote `model_filename`.
 2. `contract.validate` passes.
 3. The fit is trusted and its held-out log-lik is finite.
-4. It is not a duplicate: its mean absolute per-group held-out log-lik difference from every
+4. It is not a duplicate: its mean absolute pointwise held-out log-prob difference from every
    zoo entry, earlier admissions in the same round included, is above `duplicate_tolerance`.
 
 A rejected candidate gets one repair call, whose prompt carries the rejection reason; the repair
