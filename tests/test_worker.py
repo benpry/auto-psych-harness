@@ -1,10 +1,12 @@
 """Model code runs in a child process that gets visible rows and held-out contexts only."""
 
+import json
 import os
 import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -138,3 +140,18 @@ if __name__ == "__main__":
         assert wait_until(lambda: not pid_alive(worker) and not pid_alive(grandchild))
     finally:
         harness.kill()
+
+
+def test_the_worker_runs_in_a_fresh_directory_holding_only_the_model(write_model, logistic_data, tmp_path):
+    marker = tmp_path / "where.json"
+    src = LOGISTIC + f"""
+import json, os
+json.dump({{"cwd": os.getcwd(), "files": sorted(os.listdir()), "file": __file__}}, open({str(marker)!r}, "w"))
+"""
+    path = write_model(src)
+    assert run_job(job(path, logistic_data))["status"] == "ok"
+    where = json.loads(marker.read_text())
+    assert where["files"] == ["model.py"]
+    assert Path(where["file"]).parent == Path(where["cwd"])
+    assert str(path.parent) not in where["cwd"] and str(path.parent) not in where["file"]
+    assert not Path(where["cwd"]).exists()  # removed afterwards

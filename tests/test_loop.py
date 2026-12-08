@@ -177,6 +177,26 @@ def test_model_code_cannot_reach_held_out_responses(cfg):
     assert lockbox["score"] <= lockbox["n_trials"] * math.log(0.5) + 1e-6
 
 
+@pytest.mark.xfail(strict=True, reason="needs step-2 sandbox")
+def test_model_code_cannot_read_held_out_data_from_disk(cfg):
+    proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/reads_data_by_path.py")}
+    summary = run(cfg, backend=StubAgentBackend(proposals))
+    adversary = ledger_by_call(cfg)["round_002/slot_0"]
+    n_hidden = len(read_json(cfg.run_dir / "zoo/round_002__slot_0/fit.json")["heldout_pointwise"])
+    assert adversary["heldout_score"] <= n_hidden * math.log(0.5) + 1e-6
+    lockbox = summary["lockbox"]["round_002__slot_0"]
+    assert lockbox["score"] <= lockbox["n_trials"] * math.log(0.5) + 1e-6
+
+
+def test_workspace_json_names_nothing_outside_the_workspace(cfg):
+    run(cfg)
+    for ws in cfg.run_dir.glob("rounds/*/slot_*/workspace"):
+        spec = read_json(ws / "workspace.json")
+        assert "task" not in spec
+        text = (ws / "workspace.json").read_text()
+        assert str(TOY) not in text and str(cfg.run_dir) not in text
+
+
 def test_resume_after_a_stopped_round_gives_the_same_result(cfg, tmp_path):
     proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/logistic_z.py")}
     reference = run(replace(cfg, run_dir=tmp_path / "reference"), backend=StubAgentBackend(proposals))
