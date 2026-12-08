@@ -2,16 +2,18 @@
 
 Relative paths (``run_dir``, ``task``, and the stub backend's proposal files)
 resolve against the config file's directory, so a config and its task can be
-moved together. ``config_hash`` hashes the file's contents as written, so it
-does not change when the directory moves; the run refuses to resume under a
-different hash. See ``docs/design.md`` for the fields.
+moved together. ``config_hash`` hashes the parsed YAML (before paths are
+resolved), so comments, formatting and moving the directory do not change
+it; the run refuses to resume under a different hash. ``to_record`` gives the
+resolved config as plain JSON, which the run writes into ``run.json``. See
+``docs/design.md`` for the fields.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +62,19 @@ class RunConfig:
     duplicate_tolerance: float = 1e-3
     config_hash: str = ""
     schema_version: int = SCHEMA_VERSION
+
+    def to_record(self) -> dict:
+        """The resolved config as plain JSON (paths as strings, no hash)."""
+        def plain(value):
+            if isinstance(value, Path):
+                return str(value)
+            if isinstance(value, dict):
+                return {k: plain(v) for k, v in value.items()}
+            return value
+
+        record = plain(asdict(self))
+        record.pop("config_hash")
+        return record
 
 
 TOP_LEVEL_KEYS = {"schema_version", "label", "run_dir", "task", "contract", "fitter", "agent",

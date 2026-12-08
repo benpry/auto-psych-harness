@@ -266,7 +266,9 @@ split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
 duplicate_tolerance: 0.001  # nats, mean absolute per-group held-out log-lik difference
 ```
 
-The family is not in the config: it is a property of the task's response.
+The family is not in the config: it is a property of the task's response. `run.json` records
+the resolved config (absolute paths) and `config_hash`, a hash of the parsed YAML before paths
+are resolved, so comments, formatting and moving the directory do not change it.
 
 **Slot roles.** One slot gets `[explore]`, two get `[explore, refine_best]`, and three or more
 get `explore × (N−2)`, then `refine_best` and `refine_other`. Explore slots take the task's

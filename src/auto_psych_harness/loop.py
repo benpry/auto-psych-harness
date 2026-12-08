@@ -133,6 +133,7 @@ class Run:
             write_json(self.dir / "split.json", {"groups": assignment})
             write_json(manifest_path, {
                 "label": self.cfg.label,
+                "config": self.cfg.to_record(),
                 "config_hash": self.cfg.config_hash,
                 "data_hash": data_hash,
                 "task": self.task.name,
