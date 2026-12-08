@@ -1,7 +1,9 @@
+import json
 import math
 import time
 from dataclasses import replace
 
+import pandas as pd
 import pytest
 from pyprojroot import here
 
@@ -12,6 +14,7 @@ from auto_psych_harness.ledger import Ledger
 from auto_psych_harness import loop
 from auto_psych_harness.loop import run, slot_roles
 from auto_psych_harness.records import read_json, read_table
+from auto_psych_harness.task import load_task
 
 TOY = here("examples/toy_binary")
 TRUE, DUPLICATE, BROKEN = "round_001/slot_0", "round_001/slot_1", "round_001/slot_2"
@@ -104,17 +107,34 @@ def test_every_agent_call_saves_its_full_prompt(cfg):
 def test_workspaces_and_prompts_hold_no_hidden_or_lockbox_data(cfg):
     run(cfg)
     split = read_json(cfg.run_dir / "split.json")["groups"]
-    held_out = {g for g, s in split.items() if s != "visible"}
-    visible = {g for g, s in split.items() if s == "visible"}
+    data = load_task(TOY / "task.py").load_data()
+    which = data["stimulus"].map(split)
+    visible, held_out = data[which == "visible"], data[which != "visible"]
+    held_out_lines = held_out.to_json(orient="records", lines=True).splitlines()
+    held_out_csv = held_out.to_csv(index=False, header=False).splitlines()
+    held_out_y = [json.dumps(held_out["choice"].tolist()), "".join(map(str, held_out["choice"])),
+                  ",".join(map(str, held_out["choice"]))]
     workspaces = list(cfg.run_dir.glob("rounds/*/slot_*/workspace")) + list(
         cfg.run_dir.glob("rounds/*/slot_*/repair/workspace"))
     assert len(workspaces) == 11
     for ws in workspaces:
-        assert set(read_table(ws / "data/visible.jsonl")["stimulus"]) == visible
+        shown = read_table(ws / "data/visible.jsonl")
+        pd.testing.assert_frame_equal(shown.reset_index(drop=True), visible.reset_index(drop=True),
+                                      check_dtype=False)
         for f in [p for p in ws.rglob("*") if p.is_file()] + [ws.parent / "prompt.md"]:
             text = f.read_text()
-            leaked = [g for g in held_out if g in text]
+            leaked = [g for g in set(held_out["stimulus"]) if g in text]
             assert not leaked, f"{f} names held-out groups {leaked}"
+            assert not any(line in text for line in held_out_lines + held_out_csv), f"{f} holds a held-out row"
+            assert not any(y in text for y in held_out_y), f"{f} holds the held-out responses"
+
+
+def test_an_untrusted_fit_is_rejected(cfg):
+    proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/always_one.py")}
+    run(cfg, backend=StubAgentBackend(proposals))
+    line = ledger_by_call(cfg)["round_002/slot_0"]
+    assert line["outcome"] == "rejected" and line["reason"].startswith("the fit is not trusted")
+    assert not (cfg.run_dir / "zoo/round_002__slot_0").exists()
 
 
 def test_model_code_cannot_reach_held_out_responses(cfg):
@@ -132,17 +152,20 @@ def test_model_code_cannot_reach_held_out_responses(cfg):
 
 
 def test_resume_after_a_stopped_round_gives_the_same_result(cfg, tmp_path):
-    reference = run(replace(cfg, run_dir=tmp_path / "reference"))
+    proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/logistic_z.py")}
+    reference = run(replace(cfg, run_dir=tmp_path / "reference"), backend=StubAgentBackend(proposals))
     with pytest.raises(KeyboardInterrupt):
-        run(cfg, backend=Recording(stub(cfg), stop_at="round_002/slot_1"))
+        run(cfg, backend=Recording(StubAgentBackend(proposals), stop_at="round_002/slot_1"))
     assert (cfg.run_dir / "rounds/round_001/round_complete.json").exists()
     assert not (cfg.run_dir / "rounds/round_002/round_complete.json").exists()
+    assert (cfg.run_dir / "zoo/round_002__slot_0").exists()  # the stopped round had admitted a model
     assert not (cfg.run_dir / "final").exists()
-    resumed_backend = Recording(stub(cfg))
+    resumed_backend = Recording(StubAgentBackend(proposals))
     resumed = run(cfg, backend=resumed_backend)
     assert not any(c.startswith("round_001") for c in resumed_backend.call_ids)
     assert "round_002/slot_0" not in resumed_backend.call_ids  # its agent had finished
     assert "round_002/slot_1" in resumed_backend.call_ids
+    assert ledger_by_call(cfg)["round_002/slot_0"]["outcome"] == "admitted"
     assert resumed["selected"] == reference["selected"]
     strip = lambda rows: [(r["entry_id"], round(r["score"], 6)) for r in rows]
     assert strip(resumed["ranking"]) == strip(reference["ranking"])
