@@ -62,11 +62,11 @@ def test_a_model_error_during_fitting_propagates(write_model, logistic_data):
 
 def test_assess_trusts_only_converged_finite_fits():
     ok = np.array([-0.5, -0.7])
-    assert assess(-10.0, True, "", ok) == (True, "")
+    assert assess(-10.0, True, "", ok) == (True, "", "")
     assert not assess(float("-inf"), True, "", ok)[0]
     assert not assess(-10.0, True, "", np.array([-0.5, -np.inf]))[0]
     assert not assess(-10.0, True, "", np.array([-0.5, 0.2]))[0]
-    assert assess(-10.0, False, "did not converge", ok) == (False, "did not converge")
+    assert assess(-10.0, False, "did not converge", ok) == (False, "did not converge", "did not converge")
 
 
 def test_fit_results_round_trip_through_json():

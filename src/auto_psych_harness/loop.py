@@ -86,7 +86,9 @@ def _docstring(path: Path) -> str:
 @dataclass(frozen=True)
 class Evaluation:
     """A candidate's gate outcome. ``fit`` is set when the fit ran.
-    ``reason`` may reach agents; ``detail`` is for the harness only."""
+    ``reason`` reaches agents (ledger digest, repair prompt) and never
+    describes held-out rows; ``detail`` is for the harness only (the ledger
+    and ``evaluation.json``, which no agent reads)."""
 
     admitted: bool
     reason: str
@@ -188,7 +190,7 @@ class Run:
             pointwise = self._held_out_loglik(result, "hidden")
         except ContractViolation as exc:
             return Evaluation(False, "its predictions for held-out trials are invalid", hypothesis, detail=str(exc))
-        trusted, why = assess(result["train_loglik"], result["converged"], result["note"], pointwise)
+        trusted, why, detail = assess(result["train_loglik"], result["converged"], result["note"], pointwise)
         hidden = self.data["hidden"]
         fit = FitResult(
             params={k: float(v) for k, v in result["params"].items()},
@@ -202,7 +204,8 @@ class Run:
             fitter=self.cfg.fitter.name,
         )
         if not fit.trusted:
-            return Evaluation(False, f"the fit is not trusted: {fit.reason}", hypothesis, fit)
+            return Evaluation(False, f"the fit is not trusted: {fit.reason}", hypothesis, fit,
+                              detail=f"the fit is not trusted: {detail}")
         twin = duplicate_of(fit, self.zoo.fits(), self.cfg.duplicate_tolerance)
         if twin is not None:
             return Evaluation(False, f"duplicate of {twin}: its held-out log-probabilities are within "
@@ -218,6 +221,7 @@ class Run:
             "outcome": "admitted" if ev.admitted else "rejected",
             "failure": None if ev.admitted else "model",
             "reason": ev.reason,
+            "detail": ev.detail,
             "hypothesis": ev.hypothesis,
             "entry_id": entry_id if ev.admitted else None,
             "heldout_score": ev.fit.score if ev.fit else None,

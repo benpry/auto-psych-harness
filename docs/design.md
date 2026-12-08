@@ -329,7 +329,11 @@ A candidate is admitted only if all of these hold, in order:
    zoo entry, earlier admissions in the same round included, is above `duplicate_tolerance`.
 
 A rejected candidate gets one repair call, whose prompt carries the rejection reason; the repair
-result goes through the same gates. Admission runs in slot order, so duplicates resolve
+result goes through the same gates. A rejection has a `reason`, which reaches agents through the
+ledger digest and repair prompts, and a `detail`, kept in the ledger and `evaluation.json` for
+the harness only. Reasons never describe held-out rows: "the held-out log-likelihood is not
+finite", not how many trials, and an error while predicting held-out trials names only the
+exception class. Admission runs in slot order, so duplicates resolve
 deterministically.
 
 **A model's failure is not an infrastructure failure.**
