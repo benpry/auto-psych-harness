@@ -1,0 +1,19 @@
+# The toy run: two seeds, then stub "agents" that propose the true model,
+# a duplicate of a seed, and a broken model in round 1, and nothing in round 2.
+schema_version: 1
+label: exploratory
+run_dir: runs/toy
+task: task.py
+contract: predictive
+fitter: {name: mle, n_starts: 4}
+agent:
+  backend: stub
+  options:
+    proposals:
+      round_001/slot_0: proposals/true_model.py
+      round_001/slot_1: proposals/duplicate.py
+      round_001/slot_2: proposals/broken.py
+rounds: 2
+slots: 3
+split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
+duplicate_tolerance: 0.001

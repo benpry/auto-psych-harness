@@ -1,0 +1,27 @@
+[project]
+name = "auto-psych-harness"
+version = "0.1.0"
+description = "A harness for agent-driven cognitive-model discovery on a fixed dataset."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "pyprojroot>=0.3",
+    "pyyaml>=6.0",
+    "scipy>=1.13",
+    "tyro>=0.9",
+]
+
+[project.scripts]
+auto-psych-harness = "auto_psych_harness.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

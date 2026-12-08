@@ -1,0 +1,148 @@
+"""The ``predictive`` contract: the agent writes a prediction, the harness owns the likelihood.
+
+A model file defines
+
+- a module docstring stating the hypothesis (recorded in the ledger and shown
+  to later agents);
+- ``PARAMS``: a dict mapping each free parameter's name to finite
+  ``(low, high)`` bounds (it may be empty);
+- ``predict(params, context)``: the response family's prediction for every
+  trial in ``context`` (for ``bernoulli``, P(y = 1) per trial), where
+  ``params`` maps each name in ``PARAMS`` to a float.
+
+``validate`` executes the file and calls ``predict`` at the bounds' midpoint
+and at random draws within them; every prediction must pass the family's
+``check_prediction``. Errors raised by the model's own code propagate with
+the model file in their traceback, which is how the harness attributes them
+to the model (``auto_psych_harness.attribution``).
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import math
+import sys
+import types
+from dataclasses import dataclass
+from importlib.resources import files
+from pathlib import Path
+from typing import Any, Mapping
+
+import numpy as np
+
+from auto_psych_harness.data import ModelData
+from auto_psych_harness.errors import ContractViolation, ModelFailure
+
+N_RANDOM_DRAWS = 3
+
+
+@dataclass
+class PredictiveModel:
+    """A loaded ``predictive`` model file."""
+
+    path: Path
+    hypothesis: str
+    param_bounds: dict[str, tuple[float, float]]
+    module: types.ModuleType
+    family: Any
+
+    def predict(self, params: Mapping[str, float], context: Any, n: int) -> Any:
+        return self.family.check_prediction(self.module.predict(dict(params), context), n)
+
+    def pointwise_loglik(self, params: Mapping[str, float], data: ModelData) -> np.ndarray:
+        return self.family.log_prob(data.y, self.predict(params, data.context, len(data)))
+
+    def sample(self, params: Mapping[str, float], context: Any, rng: np.random.Generator) -> np.ndarray:
+        """Responses drawn from the model; the number of trials is read from
+        the prediction itself."""
+        prediction = self.module.predict(dict(params), context)
+        return self.family.sample(self.family.check_prediction(prediction, len(prediction)), rng)
+
+
+def load_module(path: Path) -> tuple[types.ModuleType, str]:
+    """Execute a model file as a fresh module; return it and its docstring.
+    A file that does not parse is a ``ContractViolation``; errors while
+    executing it propagate (their traceback passes through the file)."""
+    path = Path(path).resolve()
+    source = path.read_text(encoding="utf-8")
+    try:
+        code = compile(source, str(path), "exec")
+        docstring = ast.get_docstring(ast.parse(source)) or ""
+    except SyntaxError as exc:
+        raise ContractViolation(f"SyntaxError in {path.name}, line {exc.lineno}: {exc.msg}") from None
+    name = f"apharness_model_{hashlib.sha256(str(path).encode() + source.encode()).hexdigest()[:16]}"
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    sys.modules[name] = module
+    exec(code, module.__dict__)
+    return module, docstring
+
+
+def _bounds(module: types.ModuleType, filename: str) -> dict[str, tuple[float, float]]:
+    params = getattr(module, "PARAMS", None)
+    if not isinstance(params, Mapping):
+        raise ContractViolation(
+            f"{filename} must define PARAMS, a dict mapping each parameter name to (low, high) bounds"
+        )
+    bounds = {}
+    for name, value in params.items():
+        try:
+            low, high = (float(v) for v in value)
+        except (TypeError, ValueError):
+            raise ContractViolation(f"PARAMS[{name!r}] must be a (low, high) pair of numbers; got {value!r}") from None
+        if not (math.isfinite(low) and math.isfinite(high)):
+            raise ContractViolation(f"PARAMS[{name!r}] bounds must be finite; got {value!r}")
+        if not low < high:
+            raise ContractViolation(f"PARAMS[{name!r}] bounds must satisfy low < high; got {value!r}")
+        bounds[str(name)] = (low, high)
+    return bounds
+
+
+class PredictiveContract:
+    """See the module docstring."""
+
+    name = "predictive"
+    model_filename = "model.py"
+    fitters = ("mle",)
+
+    def prompt_fragment(self) -> str:
+        return files("auto_psych_harness.contracts").joinpath("predictive.md").read_text(encoding="utf-8")
+
+    def validate(self, path: Path, data: ModelData, family: Any) -> PredictiveModel:
+        path = Path(path).resolve()
+        module, docstring = load_module(path)
+        if not docstring.strip():
+            raise ContractViolation(f"{path.name} must start with a docstring stating the hypothesis")
+        bounds = _bounds(module, path.name)
+        if not callable(getattr(module, "predict", None)):
+            raise ContractViolation(f"{path.name} must define predict(params, context)")
+        model = PredictiveModel(path, docstring.strip(), bounds, module, family)
+        rng = np.random.default_rng(0)
+        draws = [{k: (lo + hi) / 2 for k, (lo, hi) in bounds.items()}]
+        draws += [{k: rng.uniform(lo, hi) for k, (lo, hi) in bounds.items()} for _ in range(N_RANDOM_DRAWS)]
+        for params in draws:
+            try:
+                model.predict(params, data.context, len(data))
+            except ContractViolation as exc:
+                raise ContractViolation(f"at params {params}: {exc}") from None
+        return model
+
+    def check_model(self, path: Path, data: ModelData, family: Any, fitter: Any) -> str:
+        """Validate, then fit on ``data`` (the visible split, also passed as
+        the held-out data, so only in-sample numbers are reported). Returns a
+        short report; raises ``ModelFailure`` if the model fails."""
+        model = self.validate(path, data, family)
+        fit = fitter.fit(model, data, data, seed=0)
+        if not fit.trusted:
+            raise ModelFailure(f"the fit is not trusted: {fit.reason}")
+        lines = [
+            f"check-model passed: {Path(path).name}",
+            f"in-sample log-likelihood: {fit.train_loglik:.3f} over {len(data)} trials",
+            "parameters:",
+        ]
+        for name, value in fit.params.items():
+            low, high = model.param_bounds[name]
+            at_bound = " (AT BOUND)" if np.isclose(value, low) or np.isclose(value, high) else ""
+            lines.append(f"  {name} = {value:.4g}  in [{low:g}, {high:g}]{at_bound}")
+        return "\n".join(lines)

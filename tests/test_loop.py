@@ -1,0 +1,187 @@
+import time
+from dataclasses import replace
+
+import pytest
+from pyprojroot import here
+
+from auto_psych_harness.agents import AccountLimit, AgentOutcome, StubAgentBackend
+from auto_psych_harness.config import load_config
+from auto_psych_harness.errors import InfrastructureError
+from auto_psych_harness.fitting import MLEFitter
+from auto_psych_harness.ledger import Ledger
+from auto_psych_harness.loop import run, slot_roles
+from auto_psych_harness.records import read_json, read_table
+
+TOY = here("examples/toy_binary")
+TRUE, DUPLICATE, BROKEN = "round_001/slot_0", "round_001/slot_1", "round_001/slot_2"
+
+
+@pytest.fixture
+def cfg(tmp_path):
+    return replace(load_config(TOY / "config.yaml"), run_dir=tmp_path / "run")
+
+
+def stub(cfg):
+    return StubAgentBackend(cfg.agent.options["proposals"])
+
+
+class Recording:
+    """Wraps a backend, records every call, and can stop at one call id."""
+
+    name = "recording"
+
+    def __init__(self, inner, stop_at=None, outcome_at=None):
+        self.inner, self.stop_at, self.outcome_at = inner, stop_at, outcome_at or {}
+        self.calls = []
+
+    def run(self, call):
+        if call.call_id == self.stop_at:
+            raise KeyboardInterrupt("stopped by the test")
+        self.calls.append(call)
+        if call.call_id in self.outcome_at:
+            return self.outcome_at[call.call_id]
+        return self.inner.run(call)
+
+    @property
+    def call_ids(self):
+        return [c.call_id for c in self.calls]
+
+
+def ledger_by_call(cfg):
+    return {e["call_id"]: e for e in Ledger(cfg.run_dir / "ledger.jsonl").entries()}
+
+
+def test_slot_roles():
+    assert slot_roles(1) == ["explore"]
+    assert slot_roles(2) == ["explore", "refine_best"]
+    assert slot_roles(3) == ["explore", "refine_best", "refine_other"]
+    assert slot_roles(5) == ["explore"] * 3 + ["refine_best", "refine_other"]
+
+
+def test_the_toy_loop_runs_end_to_end_in_under_a_minute(cfg):
+    start = time.perf_counter()
+    summary = run(cfg)
+    assert time.perf_counter() - start < 60
+    assert summary["selected"] == "round_001__slot_0"
+    ledger = ledger_by_call(cfg)
+    assert ledger[TRUE]["outcome"] == "admitted"
+    assert ledger[DUPLICATE]["outcome"] == "rejected"
+    assert ledger[DUPLICATE]["reason"].startswith("duplicate of seed__logistic_x")
+    assert ledger[BROKEN]["outcome"] == "rejected"
+    assert ledger[BROKEN]["failure"] == "model"
+    assert "KeyError" in ledger[BROKEN]["reason"] and "width" in ledger[BROKEN]["reason"]
+    assert ledger["round_001/slot_2/repair"]["outcome"] == "rejected"
+    assert {e.name for e in (cfg.run_dir / "zoo").iterdir()} == {"seed__bias", "seed__logistic_x", "round_001__slot_0"}
+    done = read_json(cfg.run_dir / "rounds/round_002/round_complete.json")
+    ranking = done["ranking"]
+    assert ranking[0]["entry_id"] == "round_001__slot_0" and ranking[0]["gap"] == 0
+    assert all(r["gap"] > 0 and r["gap_se"] > 0 for r in ranking[1:])
+    lockbox = read_json(cfg.run_dir / "final/lockbox.json")
+    assert set(lockbox["scores"]) == {"seed__bias", "seed__logistic_x", "round_001__slot_0"}
+    assert lockbox["fit_on"] == "visible" and lockbox["selected"] == "round_001__slot_0"
+    manifest = read_json(cfg.run_dir / "run.json")
+    assert manifest["label"] == "exploratory"
+    assert manifest["harness_version"] == "0.1.0"
+
+
+def test_every_agent_call_saves_its_full_prompt(cfg):
+    backend = Recording(stub(cfg))
+    run(cfg, backend=backend)
+    # 3 slots x 2 rounds, plus repairs for every rejection: 2 in round 1, 3 in round 2.
+    assert len(backend.calls) == 11
+    for call in backend.calls:
+        assert (cfg.run_dir / "rounds" / call.call_id / "prompt.md").read_text() == call.prompt
+    prompts = {c.call_id: c.prompt for c in backend.calls}
+    task = (TOY / "description.md").read_text().strip()
+    assert all(task in p and "predict(params, context)" in p for p in prompts.values())
+    assert "seed__logistic_x" in prompts["round_001/slot_1"]  # refine_best names its target
+    assert "Consider that more than one feature" in prompts["round_001/slot_0"]  # explore lens
+    repair = prompts["round_001/slot_2/repair"]
+    assert ledger_by_call(cfg)[BROKEN]["reason"] in repair
+
+
+def test_workspaces_and_prompts_hold_no_hidden_or_lockbox_data(cfg):
+    run(cfg)
+    split = read_json(cfg.run_dir / "split.json")["groups"]
+    held_out = {g for g, s in split.items() if s != "visible"}
+    visible = {g for g, s in split.items() if s == "visible"}
+    workspaces = list(cfg.run_dir.glob("rounds/*/slot_*/workspace")) + list(
+        cfg.run_dir.glob("rounds/*/slot_*/repair/workspace"))
+    assert len(workspaces) == 11
+    for ws in workspaces:
+        assert set(read_table(ws / "data/visible.jsonl")["stimulus"]) == visible
+        for f in [p for p in ws.rglob("*") if p.is_file()] + [ws.parent / "prompt.md"]:
+            text = f.read_text()
+            leaked = [g for g in held_out if g in text]
+            assert not leaked, f"{f} names held-out groups {leaked}"
+
+
+def test_resume_after_a_stopped_round_gives_the_same_result(cfg, tmp_path):
+    reference = run(replace(cfg, run_dir=tmp_path / "reference"))
+    with pytest.raises(KeyboardInterrupt):
+        run(cfg, backend=Recording(stub(cfg), stop_at="round_002/slot_1"))
+    assert (cfg.run_dir / "rounds/round_001/round_complete.json").exists()
+    assert not (cfg.run_dir / "rounds/round_002/round_complete.json").exists()
+    assert not (cfg.run_dir / "final").exists()
+    resumed_backend = Recording(stub(cfg))
+    resumed = run(cfg, backend=resumed_backend)
+    assert not any(c.startswith("round_001") for c in resumed_backend.call_ids)
+    assert "round_002/slot_0" not in resumed_backend.call_ids  # its agent had finished
+    assert "round_002/slot_1" in resumed_backend.call_ids
+    assert resumed["selected"] == reference["selected"]
+    strip = lambda rows: [(r["entry_id"], round(r["score"], 6)) for r in rows]
+    assert strip(resumed["ranking"]) == strip(reference["ranking"])
+    assert {k: round(v["score"], 6) for k, v in resumed["lockbox"].items()} == {
+        k: round(v["score"], 6) for k, v in reference["lockbox"].items()}
+    call_ids = [e["call_id"] for e in Ledger(cfg.run_dir / "ledger.jsonl").entries()]
+    assert len(call_ids) == len(set(call_ids))
+
+
+def test_the_lockbox_is_scored_exactly_once(cfg, monkeypatch):
+    scored = []
+    original = MLEFitter.score
+    monkeypatch.setattr(MLEFitter, "score", lambda self, m, f, d: scored.append(m.path) or original(self, m, f, d))
+    with pytest.raises(KeyboardInterrupt):
+        run(cfg, backend=Recording(stub(cfg), stop_at="round_002/slot_0"))
+    assert scored == []
+    run(cfg)
+    assert len(scored) == 3
+    lockbox = (cfg.run_dir / "final/lockbox.json").read_text()
+    selection = read_json(cfg.run_dir / "final/selection.json")
+    assert selection["selected"] == "round_001__slot_0" and "lockbox" not in selection
+    again = Recording(stub(cfg))
+    run(cfg, backend=again)
+    assert len(scored) == 3 and again.calls == []
+    assert (cfg.run_dir / "final/lockbox.json").read_text() == lockbox
+
+
+def test_an_infrastructure_failure_raises_and_leaves_the_round_unrecorded(cfg, monkeypatch):
+    original = MLEFitter.fit
+
+    def flaky(self, model, train, heldout, *, seed):
+        if "workspace" in str(model.path):
+            raise OSError("disk full")
+        return original(self, model, train, heldout, seed=seed)
+
+    monkeypatch.setattr(MLEFitter, "fit", flaky)
+    with pytest.raises(InfrastructureError, match="disk full"):
+        run(cfg)
+    assert not (cfg.run_dir / "rounds/round_001/round_complete.json").exists()
+    assert all(e["round"] == 0 for e in Ledger(cfg.run_dir / "ledger.jsonl").entries())
+    monkeypatch.setattr(MLEFitter, "fit", original)
+    assert run(cfg)["selected"] == "round_001__slot_0"
+
+
+def test_an_account_limit_is_infrastructure_not_the_candidates_failure(cfg):
+    limit = AgentOutcome(status="limit", limit=AccountLimit(waitable=True, resets_at="2026-12-08T22:00:00Z"))
+    with pytest.raises(InfrastructureError, match="limit"):
+        run(cfg, backend=Recording(stub(cfg), outcome_at={DUPLICATE: limit}))
+    assert (cfg.run_dir / "rounds/round_001/slot_0/agent.json").exists()
+    assert not (cfg.run_dir / "rounds/round_001/slot_1/agent.json").exists()
+    assert DUPLICATE not in ledger_by_call(cfg)
+
+
+def test_a_run_refuses_to_resume_under_a_changed_config(cfg):
+    run(cfg)
+    with pytest.raises(ValueError, match="config"):
+        run(replace(cfg, rounds=3, config_hash="changed"))

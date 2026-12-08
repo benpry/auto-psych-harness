@@ -1,0 +1,108 @@
+"""The run config: one YAML file per run.
+
+Relative paths (``run_dir``, ``task``, and the stub backend's proposal files)
+resolve against the config file's directory, so a config and its task can be
+moved together. ``config_hash`` hashes the file's contents as written, so it
+does not change when the directory moves; the run refuses to resume under a
+different hash. See ``docs/design.md`` for the fields.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from auto_psych_harness.contracts import CONTRACTS
+from auto_psych_harness.records import SCHEMA_VERSION
+
+LABELS = ("exploratory", "confirmatory")
+
+
+@dataclass(frozen=True)
+class SplitConfig:
+    visible: float = 0.6
+    hidden: float = 0.2
+    lockbox: float = 0.2
+    seed: int = 1
+    lockbox_seed: int = 0
+
+
+@dataclass(frozen=True)
+class FitterConfig:
+    name: str = "mle"
+    options: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    backend: str
+    model: str | None = None
+    timeout_s: float = 1800.0
+    options: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    label: str
+    run_dir: Path
+    task: Path
+    contract: str
+    fitter: FitterConfig
+    agent: AgentConfig
+    rounds: int
+    slots: int
+    split: SplitConfig = field(default_factory=SplitConfig)
+    duplicate_tolerance: float = 1e-3
+    config_hash: str = ""
+    schema_version: int = SCHEMA_VERSION
+
+
+TOP_LEVEL_KEYS = {"schema_version", "label", "run_dir", "task", "contract", "fitter", "agent",
+                  "rounds", "slots", "split", "duplicate_tolerance"}
+
+
+def load_config(path: Path) -> RunConfig:
+    """Read and check a run config; raises ``ValueError`` naming the problem."""
+    path = Path(path).resolve()
+    text = path.read_text(encoding="utf-8")
+    raw = yaml.safe_load(text)
+    root = path.parent
+    unknown = set(raw) - TOP_LEVEL_KEYS
+    if unknown:
+        raise ValueError(f"{path}: unknown config keys {sorted(unknown)}")
+    if raw.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError(f"{path}: schema_version must be {SCHEMA_VERSION}")
+    if raw.get("label") not in LABELS:
+        raise ValueError(f"{path}: label must be one of {LABELS}; got {raw.get('label')!r}")
+    if raw["contract"] not in CONTRACTS:
+        raise ValueError(f"{path}: unknown contract {raw['contract']!r}; known: {sorted(CONTRACTS)}")
+    fitter_raw = dict(raw.get("fitter") or {})
+    fitter = FitterConfig(name=fitter_raw.pop("name", "mle"), options=fitter_raw)
+    allowed = CONTRACTS[raw["contract"]].fitters
+    if fitter.name not in allowed:
+        raise ValueError(f"{path}: fitter {fitter.name!r} cannot fit {raw['contract']!r} models; use one of {allowed}")
+    agent_raw = dict(raw["agent"])
+    options = dict(agent_raw.pop("options", None) or {})
+    if agent_raw["backend"] == "stub":
+        options["proposals"] = {k: root / v for k, v in (options.get("proposals") or {}).items()}
+    for key in ("rounds", "slots"):
+        if not isinstance(raw.get(key), int) or raw[key] < 1:
+            raise ValueError(f"{path}: {key} must be a positive integer")
+    return RunConfig(
+        label=raw["label"],
+        run_dir=root / raw["run_dir"],
+        task=root / raw["task"],
+        contract=raw["contract"],
+        fitter=fitter,
+        agent=AgentConfig(**agent_raw, options=options),
+        rounds=raw["rounds"],
+        slots=raw["slots"],
+        split=SplitConfig(**(raw.get("split") or {})),
+        duplicate_tolerance=float(raw.get("duplicate_tolerance", 1e-3)),
+        config_hash=hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest(),
+    )

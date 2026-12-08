@@ -1,0 +1,39 @@
+import pytest
+
+from auto_psych_harness.agents import AccountLimit, AgentCall, AgentOutcome, TokenUsage, get_backend
+
+
+def call(tmp_path, call_id):
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    return AgentCall(call_id=call_id, prompt="p", workspace=ws, model_filename="model.py", model=None, timeout_s=10)
+
+
+def test_stub_copies_the_proposal_for_the_call(tmp_path):
+    proposal = tmp_path / "better.py"
+    proposal.write_text('"""better"""\n')
+    backend = get_backend("stub", proposals={"round_001/slot_0": proposal})
+    outcome = backend.run(call(tmp_path, "round_001/slot_0"))
+    assert outcome.status == "completed"
+    assert (tmp_path / "ws" / "model.py").read_text() == '"""better"""\n'
+
+
+def test_stub_writes_nothing_for_a_call_without_a_proposal(tmp_path):
+    backend = get_backend("stub", proposals={})
+    outcome = backend.run(call(tmp_path, "round_001/slot_1/repair"))
+    assert outcome.status == "completed"
+    assert not (tmp_path / "ws" / "model.py").exists()
+
+
+def test_outcomes_serialize_their_limit_and_usage():
+    outcome = AgentOutcome(status="limit", limit=AccountLimit(waitable=True, resets_at="2026-12-08T14:00:00Z"),
+                           usage=TokenUsage(input_tokens=10, output_tokens=5))
+    record = outcome.to_record()
+    assert record["limit"] == {"waitable": True, "resets_at": "2026-12-08T14:00:00Z"}
+    assert record["usage"]["input_tokens"] == 10
+    assert AgentOutcome.from_record(record) == outcome
+
+
+def test_unknown_backend():
+    with pytest.raises(KeyError, match="no agent backend"):
+        get_backend("claude_code")

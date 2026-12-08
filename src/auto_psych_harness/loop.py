@@ -1,0 +1,362 @@
+"""The inner loop: seed the zoo, run rounds of agent proposals, score the lockbox once.
+
+``run(config)`` does, in order:
+
+1. **Open the run.** Load the task, split its groups into visible, hidden and
+   lockbox (``split.py``), and write ``run.json`` (config and data hashes) and
+   ``split.json``. An existing run directory is resumed, and refused if its
+   config or data changed.
+2. **Seed the zoo** with the task's seed models for the run's contract,
+   through the same gates as candidates. ``seeding_complete.json`` ends it.
+3. **Rounds.** Each slot gets a role (``slot_roles``). Its agent is called
+   with a fresh workspace (visible data only) and the full prompt, saved to
+   ``prompt.md`` first. The candidate goes through the gates (``evaluate``);
+   a rejected one gets one repair call with the reason. Admission is in slot
+   order. ``round_complete.json`` (with the ranking) makes a round immutable.
+4. **Finish.** The model with the highest hidden-split log-likelihood is
+   written to ``final/selection.json``; then every zoo entry is scored on the
+   lockbox, once, into ``final/lockbox.json``. Nothing reads those scores to
+   select.
+
+**Resume** reads only boundary files: a completed round is skipped; an
+unfinished round's zoo entries and ledger lines are dropped and the round is
+redone, except that a call whose ``agent.json`` exists is not made again (its
+workspace is gated as it stands).
+
+**Failures.** A model's failure rejects the candidate (``attribution.py``).
+Anything else, including an agent outcome of ``limit`` or ``error``, raises
+``InfrastructureError`` and leaves the round unrecorded.
+
+Seams for later steps: the critic stage runs before the slots of a round;
+slots can run in parallel up to their gates; ``evaluate`` moves into a
+sandboxed subprocess; CLI agent backends replace the stub.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import shutil
+from dataclasses import dataclass
+from importlib.metadata import version
+from pathlib import Path
+from typing import Any
+
+from auto_psych_harness.agents import AgentBackend, AgentCall, AgentOutcome, get_backend
+from auto_psych_harness.attribution import model_failure_reason
+from auto_psych_harness.config import RunConfig
+from auto_psych_harness.contracts import get_contract
+from auto_psych_harness.errors import InfrastructureError
+from auto_psych_harness.families import get_family
+from auto_psych_harness.fitting import FitResult, get_fitter
+from auto_psych_harness.ledger import Ledger
+from auto_psych_harness.prompts import ledger_digest, proposer_prompt, role_brief, zoo_table
+from auto_psych_harness.ranking import duplicate_of, rank
+from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
+from auto_psych_harness.split import split_groups
+from auto_psych_harness.task import load_task, model_data
+from auto_psych_harness.zoo import Zoo
+
+SELECTION_RULE = "highest summed log-likelihood on the hidden split"
+
+
+def slot_roles(n_slots: int) -> list[str]:
+    """Roles for a round's slots, in slot order: ``explore`` for all but the
+    last two, then ``refine_best`` and ``refine_other``; one slot only
+    explores, two explore and refine the best."""
+    if n_slots < 3:
+        return ["explore", "refine_best"][:n_slots]
+    return ["explore"] * (n_slots - 2) + ["refine_best", "refine_other"]
+
+
+def derived_seed(seed: int, entry_id: str) -> int:
+    """A fit's seed, from the run's seed and the entry id."""
+    return int.from_bytes(hashlib.sha256(f"{seed}:{entry_id}".encode()).digest()[:4], "little")
+
+
+def _docstring(path: Path) -> str:
+    try:
+        return ast.get_docstring(ast.parse(path.read_text(encoding="utf-8"))) or ""
+    except (SyntaxError, ValueError):
+        return ""
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    """A candidate's gate outcome. ``fit`` is set when the fit ran."""
+
+    admitted: bool
+    reason: str
+    hypothesis: str
+    fit: FitResult | None = None
+
+    def to_record(self) -> dict:
+        return {"admitted": self.admitted, "reason": self.reason, "hypothesis": self.hypothesis,
+                "heldout_score": self.fit.score if self.fit else None}
+
+
+class Run:
+    """One run directory and everything needed to work in it."""
+
+    def __init__(self, cfg: RunConfig, backend: AgentBackend | None) -> None:
+        self.cfg = cfg
+        self.dir = Path(cfg.run_dir)
+        self.task = load_task(cfg.task)
+        self.contract = get_contract(cfg.contract)
+        self.family = get_family(self.task.family)
+        self.fitter = get_fitter(cfg.fitter.name, **cfg.fitter.options)
+        self.backend = backend or get_backend(cfg.agent.backend, **cfg.agent.options)
+        self.zoo = Zoo(self.dir / "zoo")
+        self.ledger = Ledger(self.dir / "ledger.jsonl")
+        self._open()
+
+    # -- opening -----------------------------------------------------------
+
+    def _open(self) -> None:
+        df = self.task.load_data()
+        data_hash = hashlib.sha256(df.to_json(orient="records").encode()).hexdigest()
+        groups = df[self.task.group_column].astype(str)
+        split = self.cfg.split
+        assignment = split_groups(groups, (split.visible, split.hidden, split.lockbox), split.seed,
+                                  split.lockbox_seed)
+        manifest_path = self.dir / "run.json"
+        if manifest_path.exists():
+            manifest = read_json(manifest_path)
+            if manifest["config_hash"] != self.cfg.config_hash:
+                raise ValueError(f"{self.dir} was started under a different config; use a new run_dir")
+            if manifest["data_hash"] != data_hash:
+                raise ValueError(f"{self.dir} was started on different data; use a new run_dir")
+        else:
+            write_json(self.dir / "split.json", {"groups": assignment})
+            write_json(manifest_path, {
+                "label": self.cfg.label,
+                "config_hash": self.cfg.config_hash,
+                "data_hash": data_hash,
+                "task": self.task.name,
+                "contract": self.contract.name,
+                "family": self.family.name,
+                "fitter": self.fitter.name,
+                "split_sizes": {s: sum(v == s for v in assignment.values()) for s in ("visible", "hidden", "lockbox")},
+                "harness_version": version("auto-psych-harness"),
+            })
+        which = groups.map(assignment)
+        self.visible_rows = df[which == "visible"].reset_index(drop=True)
+        self.data = {s: model_data(self.task, df[which == s].reset_index(drop=True))
+                     for s in ("visible", "hidden", "lockbox")}
+
+    # -- gates -------------------------------------------------------------
+
+    def evaluate(self, model_path: Path, entry_id: str) -> Evaluation:
+        """Gate one model file: it exists, meets the contract, fits to a
+        trusted and finite held-out log-likelihood, and duplicates no zoo
+        entry. Raises ``InfrastructureError`` for failures not the model's."""
+        if not model_path.exists():
+            return Evaluation(False, f"the agent wrote no {self.contract.model_filename}", "")
+        hypothesis = _docstring(model_path)
+        try:
+            model = self.contract.validate(model_path, self.data["visible"], self.family)
+            fit = self.fitter.fit(model, self.data["visible"], self.data["hidden"],
+                                  seed=derived_seed(self.cfg.split.seed, entry_id))
+        except Exception as exc:
+            reason = model_failure_reason(exc, model_path)
+            if reason is None:
+                raise InfrastructureError(f"evaluating {entry_id}: {type(exc).__name__}: {exc}") from exc
+            return Evaluation(False, reason, hypothesis)
+        if not fit.trusted:
+            return Evaluation(False, f"the fit is not trusted: {fit.reason}", hypothesis, fit)
+        twin = duplicate_of(fit, self.zoo.fits(), self.cfg.duplicate_tolerance)
+        if twin is not None:
+            return Evaluation(False, f"duplicate of {twin}: its per-group held-out log-likelihoods are within "
+                                     f"{self.cfg.duplicate_tolerance} nats on average", hypothesis, fit)
+        return Evaluation(True, "", hypothesis, fit)
+
+    def _settle(self, ev: Evaluation, model_path: Path, entry_id: str, where: dict) -> None:
+        """Admit or reject: record the zoo entry (if admitted), then the ledger line."""
+        if ev.admitted:
+            self.zoo.record(entry_id, model_path, ev.fit, {**where, "hypothesis": ev.hypothesis})
+        self.ledger.append({
+            **where,
+            "outcome": "admitted" if ev.admitted else "rejected",
+            "failure": None if ev.admitted else "model",
+            "reason": ev.reason,
+            "hypothesis": ev.hypothesis,
+            "entry_id": entry_id if ev.admitted else None,
+            "heldout_score": ev.fit.score if ev.fit else None,
+        })
+
+    # -- seeding -----------------------------------------------------------
+
+    def seed_zoo(self) -> None:
+        done = self.dir / "seeding_complete.json"
+        if done.exists():
+            return
+        self.zoo.drop_from_round(0)
+        self.ledger.drop_from_round(0)
+        seeds = self.task.seed_models(self.contract.name)
+        for name, path in sorted(seeds.items()):
+            entry_id = f"seed__{name}"
+            ev = self.evaluate(Path(path).resolve(), entry_id)
+            self._settle(ev, Path(path), entry_id, {"round": 0, "call_id": entry_id, "role": "seed", "lens": None})
+        if not self.zoo.entries():
+            raise ValueError(f"no seed model for contract {self.contract.name!r} was admitted; see the ledger")
+        write_json(done, {"admitted": [e.entry_id for e in self.zoo.entries()]})
+
+    # -- rounds ------------------------------------------------------------
+
+    def run_round(self, r: int) -> None:
+        rdir = self.dir / "rounds" / f"round_{r:03d}"
+        if (rdir / "round_complete.json").exists():
+            return
+        self.zoo.drop_from_round(r)
+        self.ledger.drop_from_round(r)
+        ranking = rank(self.zoo.fits())
+        roles = slot_roles(self.cfg.slots)
+        n_explore = roles.count("explore")
+        lenses = list(self.task.lenses)
+        for s, role in enumerate(roles):
+            target = None
+            lens = None
+            if role == "explore" and lenses:
+                lens = lenses[((r - 1) * n_explore + s) % len(lenses)]
+            elif role == "refine_best":
+                target = ranking[0].entry_id
+            elif role == "refine_other":
+                others = ranking[1:] or ranking
+                target = others[(r - 1) % len(others)].entry_id
+            self._run_slot(r, s, role, target, lens)
+        final = rank(self.zoo.fits())
+        round_lines = [e for e in self.ledger.entries() if e["round"] == r]
+        write_json(rdir / "round_complete.json", {
+            "round": r,
+            "incumbent_before": ranking[0].entry_id,
+            "incumbent_after": final[0].entry_id,
+            "admitted": [e["entry_id"] for e in round_lines if e["outcome"] == "admitted"],
+            "rejected": [e["call_id"] for e in round_lines if e["outcome"] == "rejected"],
+            "ranking": [row.to_record() for row in final],
+        })
+
+    def _assignment(self, role: str, target: str | None, lens: str | None) -> str:
+        return role_brief(role, target=target or "", lens=f"Lens: {lens}" if lens else "")
+
+    def _prompt(self, assignment: str) -> str:
+        fits = self.zoo.fits()
+        hypotheses = {e.entry_id: e.origin()["hypothesis"] for e in self.zoo.entries()}
+        return proposer_prompt(
+            assignment=assignment,
+            task_description=self.task.description(),
+            group_column=self.task.group_column,
+            zoo=zoo_table(rank(fits), hypotheses, {k: f.params for k, f in fits.items()}),
+            ledger=ledger_digest(self.ledger.entries()),
+            contract=self.contract.prompt_fragment(),
+        )
+
+    def _run_slot(self, r: int, s: int, role: str, target: str | None, lens: str | None) -> None:
+        call_id = f"round_{r:03d}/slot_{s}"
+        entry_id = f"round_{r:03d}__slot_{s}"
+        sdir = self.dir / "rounds" / call_id
+        where = {"round": r, "slot": s, "role": role, "lens": lens, "target": target}
+        assignment = self._assignment(role, target, lens)
+        ev = self._attempt(sdir, call_id, self._prompt(assignment), entry_id, previous=None)
+        self._settle(ev, sdir / "workspace" / self.contract.model_filename, entry_id,
+                     {**where, "call_id": call_id, "attempt": "initial"})
+        if ev.admitted:
+            return
+        repair_assignment = role_brief("repair", model_filename=self.contract.model_filename,
+                                       reason=ev.reason, original=assignment)
+        repair_id = f"{call_id}/repair"
+        ev = self._attempt(sdir / "repair", repair_id, self._prompt(repair_assignment), entry_id,
+                           previous=sdir / "workspace" / self.contract.model_filename)
+        self._settle(ev, sdir / "repair" / "workspace" / self.contract.model_filename, entry_id,
+                     {**where, "call_id": repair_id, "attempt": "repair"})
+
+    def _attempt(self, adir: Path, call_id: str, prompt: str, entry_id: str, previous: Path | None) -> Evaluation:
+        """One agent call (unless its ``agent.json`` boundary exists) and its gates."""
+        workspace = adir / "workspace"
+        if not (adir / "agent.json").exists():
+            shutil.rmtree(adir, ignore_errors=True)
+            self._prepare_workspace(workspace, previous)
+            write_text_atomic(adir / "prompt.md", prompt)
+            outcome = self.backend.run(AgentCall(
+                call_id=call_id, prompt=prompt, workspace=workspace,
+                model_filename=self.contract.model_filename, model=self.cfg.agent.model,
+                timeout_s=self.cfg.agent.timeout_s,
+            ))
+            self._check_outcome(call_id, outcome)
+            write_json(adir / "agent.json", {"call_id": call_id, **outcome.to_record()})
+        ev = self.evaluate((workspace / self.contract.model_filename).resolve(), entry_id)
+        write_json(adir / "evaluation.json", ev.to_record())
+        return ev
+
+    @staticmethod
+    def _check_outcome(call_id: str, outcome: AgentOutcome) -> None:
+        if outcome.status == "limit":
+            limit = outcome.limit
+            raise InfrastructureError(
+                f"{call_id}: the agent hit an account limit (waitable={limit.waitable if limit else None}, "
+                f"resets_at={limit.resets_at if limit else None})")
+        if outcome.status == "error":
+            raise InfrastructureError(f"{call_id}: the agent CLI failed: {outcome.detail}")
+
+    def _prepare_workspace(self, workspace: Path, previous: Path | None) -> None:
+        """The agent's directory: visible data, the zoo's models, the task
+        description, and what ``check-model`` needs. Nothing held out."""
+        write_table(workspace / "data" / "visible.jsonl", self.visible_rows)
+        (workspace / "zoo").mkdir(parents=True)
+        for entry in self.zoo.entries():
+            shutil.copyfile(entry.model_path, workspace / "zoo" / f"{entry.entry_id}.py")
+        write_text_atomic(workspace / "TASK.md", self.task.description())
+        write_json(workspace / "workspace.json", {
+            "task": str(Path(self.cfg.task).resolve()),
+            "contract": self.contract.name,
+            "fitter": {"name": self.fitter.name, **self.cfg.fitter.options},
+            "data": "data/visible.jsonl",
+        })
+        if previous is not None and previous.exists():
+            shutil.copyfile(previous, workspace / self.contract.model_filename)
+
+    # -- finishing ---------------------------------------------------------
+
+    def finish(self) -> dict[str, Any]:
+        final = self.dir / "final"
+        if not (final / "selection.json").exists():
+            ranking = rank(self.zoo.fits())
+            write_json(final / "selection.json", {
+                "selected": ranking[0].entry_id,
+                "rule": SELECTION_RULE,
+                "ranking": [row.to_record() for row in ranking],
+            })
+        selection = read_json(final / "selection.json")
+        if not (final / "lockbox.json").exists():
+            write_json(final / "lockbox.json", {"selected": selection["selected"], "fit_on": "visible",
+                                                "scores": self._score_lockbox()})
+        lockbox = read_json(final / "lockbox.json")
+        return {"selected": selection["selected"], "ranking": selection["ranking"], "lockbox": lockbox["scores"]}
+
+    def _score_lockbox(self) -> dict[str, dict]:
+        """Every zoo entry's lockbox log-likelihood at its visible-split fit.
+        A model that fails on lockbox data gets an error, not a score."""
+        lockbox = self.data["lockbox"]
+        scores = {}
+        for entry in self.zoo.entries():
+            try:
+                model = self.contract.validate(entry.model_path.resolve(), self.data["visible"], self.family)
+                pointwise = self.fitter.score(model, entry.fit(), lockbox)
+            except Exception as exc:
+                reason = model_failure_reason(exc, entry.model_path)
+                if reason is None:
+                    raise InfrastructureError(f"scoring {entry.entry_id} on the lockbox: {exc}") from exc
+                scores[entry.entry_id] = {"score": None, "n_trials": len(lockbox), "error": reason}
+                continue
+            scores[entry.entry_id] = {"score": float(pointwise.sum()), "n_trials": len(lockbox), "error": None}
+        return scores
+
+
+def run(cfg: RunConfig, backend: AgentBackend | None = None) -> dict[str, Any]:
+    """Run (or resume) the loop described by ``cfg``; return the selected
+    entry, the final hidden-split ranking and the lockbox scores. ``backend``
+    overrides the config's agent backend (tests)."""
+    loop = Run(cfg, backend)
+    loop.seed_zoo()
+    for r in range(1, cfg.rounds + 1):
+        loop.run_round(r)
+    return loop.finish()
