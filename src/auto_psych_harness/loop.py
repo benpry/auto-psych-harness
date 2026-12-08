@@ -3,11 +3,13 @@
 ``run(config)`` does, in order:
 
 1. **Open the run.** Load the task, split its groups into visible, hidden and
-   lockbox (``split.py``), and write ``run.json`` (config and data hashes) and
-   ``split.json``. An existing run directory is resumed, and refused if its
+   lockbox (``split.py``), and write ``run.json`` (the resolved config, config
+   and data hashes) and ``split.json``. An existing run directory is resumed, and refused if its
    config or data changed.
 2. **Seed the zoo** with the task's seed models for the run's contract,
    through the same gates as candidates. ``seeding_complete.json`` ends it.
+   If every seed fails with the same exception type, the task is blamed
+   (``InfrastructureError``).
 3. **Rounds.** Each slot gets a role (``slot_roles``). Its agent is called
    with a fresh workspace (visible data only) and the full prompt, saved to
    ``prompt.md`` first. The candidate goes through the gates (``evaluate``);
@@ -23,13 +25,18 @@ unfinished round's zoo entries and ledger lines are dropped and the round is
 redone, except that a call whose ``agent.json`` exists is not made again (its
 workspace is gated as it stands).
 
+**Model code never runs here.** Validation, fitting and prediction run in a
+model worker (``worker.py``) that receives the visible rows and held-out
+contexts without responses; this process scores the returned predictions.
+
 **Failures.** A model's failure rejects the candidate (``attribution.py``).
 Anything else, including an agent outcome of ``limit`` or ``error``, raises
 ``InfrastructureError`` and leaves the round unrecorded.
 
 Seams for later steps: the critic stage runs before the slots of a round;
-slots can run in parallel up to their gates; ``evaluate`` moves into a
-sandboxed subprocess; CLI agent backends replace the stub.
+slots can run in parallel up to their gates; the step-2 sandbox wraps the
+model worker and agents in filesystem and network isolation; CLI agent
+backends replace the stub.
 """
 
 from __future__ import annotations
