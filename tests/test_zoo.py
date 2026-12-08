@@ -32,13 +32,19 @@ def test_rank_breaks_exact_ties_by_entry_id():
     assert [r.entry_id for r in rows] == ["a", "b"]
 
 
-def test_duplicate_is_within_tolerance_on_mean_per_group_difference():
+def test_duplicate_is_within_tolerance_on_mean_pointwise_difference():
     base = [-0.1, -0.2, -0.3, -0.1, -0.2, -0.2]
     near = [v - 1e-4 for v in base]
     far = [v - 0.01 for v in base]
     zoo = {"seed__x": fit(base)}
     assert duplicate_of(fit(near), zoo, tolerance=1e-3) == "seed__x"
     assert duplicate_of(fit(far), zoo, tolerance=1e-3) is None
+
+
+def test_duplicates_are_judged_trial_by_trial_not_by_group_sums():
+    base = [-0.1, -0.5, -0.3, -0.1, -0.2, -0.2]
+    same_group_sums = [-0.5, -0.1, -0.1, -0.3, -0.2, -0.2]  # trials swapped within groups
+    assert duplicate_of(fit(same_group_sums), {"seed__x": fit(base)}, tolerance=1e-3) is None
 
 
 def test_zoo_records_atomically_and_drops_an_unfinished_round(tmp_path, write_model):
