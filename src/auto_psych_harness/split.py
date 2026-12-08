@@ -6,10 +6,15 @@ problem), never by trial, because trials of one group move together.
 Each group's split depends only on its own id and the seeds, so adding groups
 (a dataset that grows, like RefBank) never moves an existing one:
 
-- the group goes to the lockbox if ``hash(lockbox_seed, id)`` falls below the
-  lockbox fraction, so runs that differ only in ``seed`` share one lockbox;
-- otherwise it goes to hidden if ``hash(seed, id)`` falls below the hidden
-  share of the rest, and to visible if not.
+- the group goes to the lockbox if ``hash("lockbox", lockbox_seed, id)``
+  falls below the lockbox fraction, so runs that differ only in ``seed``
+  share one lockbox;
+- otherwise it goes to hidden if ``hash("split", seed, id)`` falls below the
+  hidden share of the rest, and to visible if not.
+
+The two hashes carry different domain labels, so they are independent even
+when ``seed == lockbox_seed`` (without the labels, a group that missed the
+lockbox would also tend to miss hidden).
 
 The fractions are therefore met on average, not exactly.
 """
@@ -23,9 +28,9 @@ from typing import Hashable, Iterable
 SPLITS = ("visible", "hidden", "lockbox")
 
 
-def _uniform(seed: int, group: Hashable) -> float:
-    """A number in [0, 1) fixed by the seed and the group's id."""
-    digest = hashlib.sha256(f"{seed}\0{group}".encode()).digest()
+def _uniform(domain: str, seed: int, group: Hashable) -> float:
+    """A number in [0, 1) fixed by the domain label, the seed and the group's id."""
+    digest = hashlib.sha256(f"{domain}\0{seed}\0{group}".encode()).digest()
     return int.from_bytes(digest[:8], "big") / 2**64
 
 
@@ -46,9 +51,9 @@ def split_groups(
     hidden_share_of_rest = hidden / (1 - lockbox)
     assignment = {}
     for group in set(groups):
-        if _uniform(lockbox_seed, group) < lockbox:
+        if _uniform("lockbox", lockbox_seed, group) < lockbox:
             assignment[group] = "lockbox"
-        elif _uniform(seed, group) < hidden_share_of_rest:
+        elif _uniform("split", seed, group) < hidden_share_of_rest:
             assignment[group] = "hidden"
         else:
             assignment[group] = "visible"

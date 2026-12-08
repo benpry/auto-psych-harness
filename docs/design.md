@@ -71,7 +71,8 @@ class Task(Protocol):
   `visible`, `hidden` or `lockbox` (default 60/20/20, met on average). Grouping by trial would
   leak: trials of one stimulus or game move together.
   - Each group's split is a hash of its own id with a seed, so adding groups (RefBank's data
-    grow) never moves an existing group between splits.
+    grow) never moves an existing group between splits. The lockbox and hidden hashes carry
+    different domain labels, so they stay independent even when `seed == lockbox_seed`.
   - The lockbox test hashes with a fixed `lockbox_seed` (default 0), so replicate runs that
     differ only in `seed` share one lockbox and reshuffle only visible vs. hidden
     (think-aloud's rule).
