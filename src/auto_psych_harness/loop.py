@@ -93,6 +93,7 @@ class Evaluation:
     hypothesis: str
     fit: FitResult | None = None
     detail: str = ""
+    error_type: str | None = None   # the exception class, when model code raised
 
     def to_record(self) -> dict:
         return {"admitted": self.admitted, "reason": self.reason, "detail": self.detail,
@@ -181,7 +182,8 @@ class Run:
         hypothesis = _docstring(model_path)
         result = self._run_job(model_path, entry_id, "hidden")
         if result["status"] == "model_failure":
-            return Evaluation(False, result["reason"], hypothesis, detail=result["detail"])
+            return Evaluation(False, result["reason"], hypothesis, detail=result["detail"],
+                              error_type=result.get("error_type"))
         try:
             pointwise = self._held_out_loglik(result, "hidden")
         except ContractViolation as exc:
@@ -224,16 +226,25 @@ class Run:
     # -- seeding -----------------------------------------------------------
 
     def seed_zoo(self) -> None:
+        """Admit the task's seeds through the candidates' gates. If every seed
+        fails with the same exception type, the likelier culprit is the task
+        (a context missing a key, say), so that raises ``InfrastructureError``."""
         done = self.dir / "seeding_complete.json"
         if done.exists():
             return
         self.zoo.drop_from_round(0)
         self.ledger.drop_from_round(0)
         seeds = self.task.seed_models(self.contract.name)
+        error_types = []
         for name, path in sorted(seeds.items()):
             entry_id = f"seed__{name}"
             ev = self.evaluate(Path(path).resolve(), entry_id)
             self._settle(ev, Path(path), entry_id, {"round": 0, "call_id": entry_id, "role": "seed", "lens": None})
+            error_types.append(None if ev.admitted else ev.error_type)
+        if error_types and len(set(error_types)) == 1 and error_types[0] is not None:
+            raise InfrastructureError(
+                f"every seed failed with {error_types[0]}; check the task's context and data "
+                f"(reasons in {self.ledger.path})")
         if not self.zoo.entries():
             raise ValueError(f"no seed model for contract {self.contract.name!r} was admitted; see the ledger")
         write_json(done, {"admitted": [e.entry_id for e in self.zoo.entries()]})

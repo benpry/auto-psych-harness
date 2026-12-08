@@ -336,6 +336,10 @@ deterministically.
 | Model failure | `ContractViolation`, any exception whose traceback passes through the model file (including errors raised inside numpy called from it), invalid held-out predictions, a worker result that is not well-formed JSON, untrusted fit, duplicate, no file written, agent timeout | the candidate is rejected with its reason |
 | Infrastructure failure | an exception from harness or fitter code with no model frame (the worker reports it as `error`), a worker that dies without a result, `AgentOutcome.status` of `limit` or `error` | `InfrastructureError` is raised; the round is not recorded and reruns on resume |
 
+Seeds are trusted code, so if every seed fails with the same exception type (a `KeyError` from
+a context that lacks a column, say), the harness blames the task and raises
+`InfrastructureError` rather than starting a run with an empty zoo.
+
 The worker classifies exceptions where the traceback is, and sends the class back in its JSON
 result. A worker that dies without a result (a segfault, `os._exit`) counts as infrastructure for
 now, since nothing shows it was the model; the step-2 sandbox may refine this with exit codes.
