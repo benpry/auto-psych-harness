@@ -866,3 +866,72 @@ def test_agent_sandbox_can_read_a_script_clis_interpreter(tmp_path, monkeypatch)
     argv, _ = bwrap_agent_command([str(cli)], backend="opencode", workspace=workspace, agent_dir=agent_dir,
                                   env=env, bwrap_path="/usr/bin/bwrap")
     assert f"--ro-bind {node_prefix.resolve()} {node_prefix.resolve()}" in " ".join(argv)
+
+
+# ── macOS: Unix-domain sockets and the keychain (live) ─────────────────────
+
+_UNIX_PROBE = r"""
+import os, socket, sys
+for label, path in (("own", sys.argv[1]), ("ssh_agent", os.environ.get("APH_SSH_AUTH_SOCK")),
+                    ("dns", "/private/var/run/mDNSResponder")):
+    if not path:
+        continue
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2)
+    try:
+        s.connect(path)
+        print("CONNECTED:" + label)
+    except OSError:
+        print("DENIED:" + label)
+"""
+
+
+@pytest.mark.slow
+@macos_only
+def test_macos_agent_cannot_connect_to_unix_sockets_but_dns(tmp_path):
+    """An agent's shell must not reach the user's ssh-agent or any other local socket server; the
+    resolver's socket stays reachable so the CLI can look up its API host. Prints no secrets."""
+    import tempfile
+
+    short = Path(tempfile.mkdtemp(prefix="aph", dir="/tmp"))  # Unix socket paths are short
+    try:
+        agent_dir = short / "slot"
+        workspace = agent_dir / "workspace"
+        workspace.mkdir(parents=True)
+        own = workspace / "s.sock"
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(own))
+        server.listen(1)
+        env = {**_host_env(), "APH_SSH_AUTH_SOCK": os.environ.get("SSH_AUTH_SOCK", "")}
+        cmd, sb_env = seatbelt_agent_command([sys.executable, "-c", _UNIX_PROBE, str(own)], backend="codex",
+                                             workspace=workspace, agent_dir=agent_dir, env=env)
+        sb_env["APH_SSH_AUTH_SOCK"] = env["APH_SSH_AUTH_SOCK"]
+        res = subprocess.run(cmd, env=sb_env, cwd=workspace, capture_output=True, text=True, timeout=120)
+        remove_private_home(agent_dir)
+        server.close()
+        assert "DENIED:own" in res.stdout, res.stdout + res.stderr[-1000:]
+        assert "CONNECTED:ssh_agent" not in res.stdout, res.stdout
+        assert "CONNECTED:dns" in res.stdout, res.stdout + res.stderr[-1000:]
+    finally:
+        shutil.rmtree(short, ignore_errors=True)
+
+
+_KEYCHAIN_PROBE = r"""
+import ctypes
+libsys = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+bootstrap = ctypes.c_uint.in_dll(libsys, "bootstrap_port")
+for name in ("com.apple.SecurityServer", "com.apple.security.agent", "com.apple.secd"):
+    port = ctypes.c_uint(0)
+    kr = libsys.bootstrap_look_up(bootstrap, name.encode(), ctypes.byref(port))
+    print(("REACHED:" if kr == 0 else "DENIED:") + name)
+"""
+
+
+@pytest.mark.slow
+@macos_only
+def test_macos_worker_cannot_reach_the_keychain_or_its_dialogs(tmp_path):
+    workdir = tmp_path / "worker"
+    cmd, env = seatbelt_worker_command([sys.executable, "-c", _KEYCHAIN_PROBE], workdir=workdir, env=_host_env())
+    res = subprocess.run(cmd, env=env, cwd=workdir, capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stderr[-1000:]
+    assert "REACHED" not in res.stdout and res.stdout.count("DENIED:") == 3, res.stdout
