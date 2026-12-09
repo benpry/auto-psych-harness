@@ -20,8 +20,10 @@ Model code cannot forge that message, because it has not been loaded yet.
 
 - A worker that fails to start or to hand-shake is ``InfrastructureError``.
 - After the handshake, anything that goes wrong is the model's failure:
-  dying (an exit, a signal, running out of memory), exceeding ``timeout_s``,
-  sending a result that is not JSON of the expected shape (or nests so deeply
+  dying (an exit, a signal, running out of memory), not delivering its whole
+  result within ``timeout_s`` (the deadline bounds the read itself, so a
+  reply that stalls midway is cut off), announcing a result larger than
+  ``MAX_REPLY_BYTES``, sending a result that is not JSON of the expected shape (or nests so deeply
   that parsing it overflows), or reporting ``error``, which the model could
   forge. The candidate is rejected with a generic reason and an
   ``error_type`` naming the kind of failure. If a harness bug makes every
@@ -49,8 +51,10 @@ import json
 import math
 import multiprocessing
 import os
+import select
 import shutil
 import signal
+import struct
 import tempfile
 import threading
 import time
@@ -72,6 +76,7 @@ _CONTEXT.set_forkserver_preload(PRELOAD)
 HELD_OUT_FAILURE = "the model failed while predicting held-out trials ({})"
 INVALID_RESULT = "the model's worker returned an invalid result"
 HANDSHAKE_TIMEOUT_S = 120.0
+MAX_REPLY_BYTES = 256 * 2**20
 
 
 @dataclass(frozen=True)
@@ -218,6 +223,43 @@ def _kill_group(process) -> None:
         pass
 
 
+class _Stalled(Exception):
+    """The deadline passed before a whole message arrived."""
+
+
+class _TooLarge(Exception):
+    """A message announced a size over the cap."""
+
+
+def _read_exact(fd: int, n: int, deadline: float | None) -> bytes:
+    """Exactly ``n`` bytes from ``fd``, waiting no later than ``deadline``
+    (``time.monotonic()``; ``None`` waits forever). ``EOFError`` if the
+    writer closes first, ``_Stalled`` if the deadline passes."""
+    chunks, got = [], 0
+    while got < n:
+        wait = None if deadline is None else max(0.0, deadline - time.monotonic())
+        ready, _, _ = select.select([fd], [], [], wait)
+        if not ready:
+            raise _Stalled(f"{got} of {n} bytes before the deadline")
+        chunk = os.read(fd, min(n - got, 2**20))
+        if not chunk:
+            raise EOFError(f"{got} of {n} bytes before the pipe closed")
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def _recv(conn, deadline: float | None, cap: int = MAX_REPLY_BYTES) -> bytes:
+    """One message sent with ``Connection.send_bytes`` (a 4-byte big-endian
+    length, then the bytes), read from the raw pipe so that the deadline
+    bounds the whole read, and refused if it announces more than ``cap``
+    bytes."""
+    (size,) = struct.unpack("!i", _read_exact(conn.fileno(), 4, deadline))
+    if not 0 <= size <= cap:
+        raise _TooLarge(f"a message of {size} bytes announced (the cap is {cap})")
+    return _read_exact(conn.fileno(), size, deadline)
+
+
 def _decode(payload: bytes, job: FitJob) -> dict:
     """A post-handshake result; anything malformed is the model's failure."""
     try:
@@ -259,21 +301,21 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
             raise InfrastructureError(f"could not start a model worker for {name}: {exc}") from exc
         sender.close()
         alive_receiver.close()
-        hello = None
-        if receiver.poll(HANDSHAKE_TIMEOUT_S):
-            try:
-                hello = json.loads(receiver.recv_bytes())
-            except (EOFError, ValueError):
-                hello = None
+        try:
+            hello = json.loads(_recv(receiver, time.monotonic() + HANDSHAKE_TIMEOUT_S, cap=2**20))
+        except (EOFError, ValueError, _Stalled, _TooLarge):
+            hello = None
         if not isinstance(hello, dict) or hello.get("handshake") != "ready":
             detail = hello.get("detail") if isinstance(hello, dict) else "no handshake"
             raise InfrastructureError(f"the model worker for {name} failed before loading the model: {detail}")
-        if not receiver.poll(timeout_s):
-            _kill_group(process)
-            return _failure(f"the model exceeded its time limit of {timeout_s:g} s",
-                            f"no result after {timeout_s:g} s", "Timeout")
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
         try:
-            payload = receiver.recv_bytes()
+            payload = _recv(receiver, deadline)
+        except _Stalled as exc:
+            return _failure(f"the model exceeded its time limit of {timeout_s:g} s",
+                            f"no complete result after {timeout_s:g} s: {exc}", "Timeout")
+        except _TooLarge as exc:
+            return _failure(INVALID_RESULT, str(exc), "InvalidResult")
         except EOFError:
             process.join(5)
             return _failure("the model's worker process died", f"exit code {process.exitcode}", "WorkerDied")
