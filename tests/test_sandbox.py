@@ -822,3 +822,24 @@ def test_macos_sandboxed_cli_keeps_its_subscription_login(tmp_path, backend):
     res = subprocess.run(cmd, env=sb_env, cwd=workspace, capture_output=True, text=True, timeout=60)
     remove_private_home(agent_dir)
     assert logged_in(res.stdout + res.stderr), res.stderr[-1000:]
+
+
+def test_agent_sandbox_can_read_a_script_clis_interpreter(tmp_path, monkeypatch):
+    """A CLI installed as ``#!/usr/bin/env node`` needs node's install prefix too."""
+    node_prefix = tmp_path / "tools" / "node"
+    (node_prefix / "bin").mkdir(parents=True)
+    node = node_prefix / "bin" / "node"
+    node.write_text("#!/bin/sh\n")
+    node.chmod(0o755)
+    cli = tmp_path / "npm" / "bin" / "mycli"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("#!/usr/bin/env node\n")
+    cli.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{node.parent}:/usr/bin:/bin")
+    agent_dir, workspace = _agent_dirs(tmp_path)
+    env = {"PATH": f"{node.parent}:/usr/bin:/bin", "HOME": str(tmp_path / "user_home")}
+    cmd, _ = seatbelt_agent_command([str(cli)], backend="opencode", workspace=workspace, agent_dir=agent_dir, env=env)
+    assert f'(subpath "{node_prefix.resolve()}")' in cmd[2]
+    argv, _ = bwrap_agent_command([str(cli)], backend="opencode", workspace=workspace, agent_dir=agent_dir,
+                                  env=env, bwrap_path="/usr/bin/bwrap")
+    assert f"--ro-bind {node_prefix.resolve()} {node_prefix.resolve()}" in " ".join(argv)
