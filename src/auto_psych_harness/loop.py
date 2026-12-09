@@ -74,7 +74,7 @@ from auto_psych_harness.records import read_json, write_json, write_table, write
 from auto_psych_harness.runtime.provenance import code_commit
 from auto_psych_harness.runtime.sandbox import agent_network_policy
 from auto_psych_harness.runtime.spend import ModelPrice, SpendTracker, require_priced_model
-from auto_psych_harness.split import split_groups
+from auto_psych_harness.split import assign_splits
 from auto_psych_harness.task import copy_task_code, load_task, model_data, reveal_steps
 from auto_psych_harness.worker import FitJob, run_job
 from auto_psych_harness.zoo import Zoo
@@ -141,7 +141,7 @@ class Run:
         self.task_code = copy_task_code(cfg.task, Path(tempfile.mkdtemp(prefix="aph-task-code-")),
                                         family=self.task.family)
         weakref.finalize(self, shutil.rmtree, self.task_code.dir, True)
-        self.contract = get_contract(cfg.contract)
+        self.contract = get_contract(cfg.contract, **cfg.contract_options)
         self.family = get_family(self.task.family)
         self.predictive_draws = get_fitter(cfg.fitter.name, **cfg.fitter.options).predictive_draws
         if backend is not None:
@@ -162,10 +162,11 @@ class Run:
     def _open(self) -> None:
         df = self.task.load_data()
         data_hash = hashlib.sha256(df.to_json(orient="records").encode()).hexdigest()
+        try:
+            assignment = assign_splits(df, self.task.group_column, self.cfg.split)
+        except ValueError as exc:
+            raise TaskError(f"{self.task.name}: {exc}") from exc
         groups = df[self.task.group_column].astype(str)
-        split = self.cfg.split
-        assignment = split_groups(groups, (split.visible, split.hidden, split.lockbox), split.seed,
-                                  split.lockbox_seed)
         which = groups.map(assignment)
         rows = {s: df[which == s].reset_index(drop=True) for s in ("visible", "hidden", "lockbox")}
         self.visible_rows = rows["visible"]
