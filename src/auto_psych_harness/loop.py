@@ -361,8 +361,9 @@ class Run:
     def _attempt(self, adir: Path, call_id: str, prompt: str, entry_id: str, previous: bytes | None) -> Evaluation:
         """One agent call (unless its ``agent.json`` boundary exists) and its
         gates. ``evaluating.json`` (with the attempt count) is written before
-        the gates and ``evaluation.json`` after them. A resumed run that finds
-        the first without the second gates the model again, once: an
+        the gates and removed once ``evaluation.json`` is written after them.
+        A resumed run that finds the first without the second gates the
+        model again, once: an
         interruption (Ctrl-C, preemption, a time limit) costs one attempt. If
         ``MAX_ATTEMPTS`` evaluations have started and none finished, the model
         may be killing the harness, so the candidate is rejected without
@@ -397,6 +398,7 @@ class Run:
                 marker.unlink()  # the harness's failure: gate this model again on resume
                 raise
         write_json(done, ev.to_record())
+        marker.unlink(missing_ok=True)
         return ev
 
     def _unfinished(self, model_path: Path) -> Evaluation:

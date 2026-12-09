@@ -15,6 +15,7 @@ from auto_psych_harness.config import load_config
 from auto_psych_harness.contracts import get_contract
 from auto_psych_harness.families import get_family
 from auto_psych_harness.fitting import get_fitter
+from auto_psych_harness.modelfile import read_model_file
 from auto_psych_harness.records import read_json
 
 
@@ -33,6 +34,9 @@ def run(config: Path) -> int:
 def check_model(workspace: Path = Path("."), model: str | None = None) -> int:
     """Check a model file against the run's contract and fit it on the visible data.
 
+    The file is first read as the harness's gate reads it (``read_model_file``),
+    so check-model and admission agree on what counts as a model file.
+
     Args:
         workspace: The agent workspace (it holds ``workspace.json``).
         model: The model file, relative to the workspace; defaults to the contract's file name.
@@ -43,11 +47,9 @@ def check_model(workspace: Path = Path("."), model: str | None = None) -> int:
     fitter = get_fitter(fitter_options.pop("name"), **fitter_options)
     with (workspace / spec["model_data"]).open("rb") as f:
         data = pickle.load(f)
-    path = (workspace / (model or contract.model_filename)).resolve()
-    if not path.exists():
-        print(f"check-model FAILED: there is no {path.name} in {workspace}")
-        return 1
+    path = (workspace / (model or contract.model_filename)).absolute()
     try:
+        read_model_file(path, contract)  # the harness's own reading: links, FIFOs, size, PARAMS
         print(contract.check_model(path, data, get_family(spec["family"]), fitter))
     except Exception as exc:
         reason = model_failure_reason(exc, path)
