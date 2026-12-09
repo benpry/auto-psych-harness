@@ -28,8 +28,8 @@ The `pymc_full` and `sequential_step` contracts and the critic stage are designs
 ```sh
 uv sync
 uv run auto-psych-harness run --config examples/toy_binary/config.yaml   # writes examples/toy_binary/runs/toy
-uv run pytest -m "not slow"   # the fast suite: 190 tests in about 4 s
-uv run pytest                 # everything: 141 more tests, about 15 min (model workers, the sandbox, the CLI, the loop and MCMC)
+uv run pytest -m "not slow"   # the fast suite: 211 tests in about 4 s
+uv run pytest                 # everything: 165 more tests, about 15 min (model workers, the sandbox, the CLI, the loop and MCMC)
 ```
 
 The toy task (`examples/toy_binary/`) has synthetic binary choices generated from a known model,
