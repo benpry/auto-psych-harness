@@ -220,3 +220,23 @@ Lessons learned while building the harness. Newest last.
   and pass `nuisance` to both `family.log_prob` and `family.sample`. Worker phase-1 reply validation
   (`worker.py`) still checks `model_file.param_names` only and needs updating in step 4 integration
   for nuisance-bearing families run through the worker.
+
+## 2026-12-09: step 2+3 integration & review notes
+
+- **Validate worker phase-1 parameter names against model params plus family nuisance params, forbidding collisions.**
+  Checking `(*model_file.param_names, *family.nuisance_params)` with a uniqueness guard rejects forged
+  extra keys, missing nuisance params (which otherwise raised `KeyError` in `nuisance()`), and forged
+  `"ok"` replies from models declaring a colliding nuisance parameter name.
+- **Narrow Linux `bwrap` CLI mounts for `~/.local/bin` and `~/bin` binaries.**
+  Mounting `parent.parent` when a CLI lives at `~/.local/bin/<cli>` overlays all of host `~/.local`
+  read-only onto the agent's private home, exposing host files and making `XDG_STATE_HOME` and
+  `XDG_DATA_HOME` read-only.
+- **Resolve top-level package roots for dotted `module:attr` plug-ins.**
+  Using `Path(spec.origin).parent` on `pkg.submod` points inside the subpackage rather than the
+  `sys.path` root; looking up `mod.split(".", 1)[0]` via `submodule_search_locations` (regular and
+  namespace packages) or `has_location` works for single modules, nested packages, and namespace
+  packages alike.
+- **Ignore earlier transient `error` events only when a completion event follows and exit code is 0.**
+  Tracking `saw_completion` and `terminal_error` across `codex`, `agy`, and `opencode` parsers matches
+  `parse_claude_output`: recovered runs succeed while non-zero exits and terminal errors after an
+  earlier turn still fail.

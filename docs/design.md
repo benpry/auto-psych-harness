@@ -48,7 +48,8 @@ Every protocol below is shaped by this rule, and every new contract and fitter m
   - **Phase 1 (visible, batch).** The worker gets the model file, the plug-in names and the
     visible `ModelData` with its responses, and nothing held out. It runs
     `Contract.validate`, `Fitter.fit` and `Fitter.predict` on the visible rows, and replies in
-    JSON: the parameters (exactly the names the file declares), convergence, the fitter's note
+    JSON: the parameters (exactly the names the file declares plus the family's nuisance
+    parameters, with no collisions), convergence, the fitter's note
     and the visible predictions, or the model's error. Phase 1 is the only phase whose text
     may reach agents.
   - **Phase 2 (held out, step by step).** Only after phase 1's reply does the harness reveal
@@ -66,7 +67,7 @@ Every protocol below is shaped by this rule, and every new contract and fitter m
 - The harness computes the in-sample log-lik from the visible predictions and responses, so
   the model cannot forge it. It checks the held-out predictions with `family.check_prediction`
   and scores them with `family.log_prob` against the held-out responses. It reads replies as
-  JSON of an exact shape (declared parameter names, finite floats) or as raw floats, never
+  JSON of an exact shape (declared model plus family nuisance parameter names, finite floats) or as raw floats, never
   unpickles them (the model controls the worker and could send objects that run code when
   unpickled), and reads them against the deadline with a size cap (for phase 1, 256 KiB plus
   40 bytes per visible prediction value).
@@ -209,8 +210,10 @@ Families with nuisance parameters declare their names in `nuisance_params` and t
 with `family.nuisance_params`. Fitters optimize or sample `model.all_param_bounds` (model params
 plus family nuisance params), while `PredictiveModel.predict` passes only the model's own
 `PARAMS` to `module.predict` and forwards `nuisance(family, params)` to `family.log_prob` and
-`family.sample`. (Note: worker phase-1 reply validation in `worker.py` checks `model_file.param_names`
-and will be extended in step 4 integration to include `family.nuisance_params`.)
+`family.sample`. Worker phase-1 reply validation in `worker.py` checks that returned parameter
+names match `(*model_file.param_names, *family.nuisance_params)` with no collisions (rejecting
+forged, extra, or missing names), and both `worker.py` and `loop.py` forward
+`nuisance(family, params)` to `family.log_prob` on visible, hidden, and lockbox splits.
 
 ## Contract (decision 2: a plug-in per run)
 
@@ -517,7 +520,7 @@ deterministically.
 
 | | Example | Result |
 |---|---|---|
-| Model failure | anything that goes wrong in the model worker after its handshake: an exception (including `ContractViolation`, `KeyboardInterrupt`, errors inside numpy called from the model), a model file the harness cannot take (a directory, FIFO, symbolic link, unreadable or larger than 1 MiB file, one too deep to parse, not UTF-8, or `PARAMS` that is not a dict literal), the worker dying (exit, signal, out of memory), not delivering a whole reply within `model_timeout_s` (a reply that stalls midway included), a reply announced as larger than the cap, a phase-1 reply that is not JSON of the exact shape (parameter names other than the declared ones, numbers that are not finite floats, the wrong number of visible values, or nesting too deep to parse), a reported `error` (which the model could forge), any phase-2 failure, an evaluation a stopped run left unfinished; also invalid held-out predictions, an untrusted fit, a duplicate, no file written, agent timeout | the candidate is rejected with a generic reason |
+| Model failure | anything that goes wrong in the model worker after its handshake: an exception (including `ContractViolation`, `KeyboardInterrupt`, errors inside numpy called from the model), a model file the harness cannot take (a directory, FIFO, symbolic link, unreadable or larger than 1 MiB file, one too deep to parse, not UTF-8, or `PARAMS` that is not a dict literal), the worker dying (exit, signal, out of memory), not delivering a whole reply within `model_timeout_s` (a reply that stalls midway included), a reply announced as larger than the cap, a phase-1 reply that is not JSON of the exact shape (parameter names other than the declared model and family nuisance ones, numbers that are not finite floats, the wrong number of visible values, or nesting too deep to parse), a reported `error` (which the model could forge), any phase-2 failure, an evaluation a stopped run left unfinished; also invalid held-out predictions, an untrusted fit, a duplicate, no file written, agent timeout | the candidate is rejected with a generic reason |
 | Infrastructure failure | a model worker that fails to start or to hand-shake (before model code is loaded), every seed failing with the same exception type, `AgentOutcome.status` of `limit` or `error` | `InfrastructureError` is raised; the round is not recorded and reruns on resume |
 
 Seeds are trusted code, so if every seed fails with the same exception type (a `KeyError` from
