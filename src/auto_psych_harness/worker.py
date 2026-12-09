@@ -596,7 +596,11 @@ def run_job(
             except subprocess.TimeoutExpired:
                 pass
             return _failure("the model's worker process died", f"exit code {process.returncode}", "WorkerDied")
-        expected_params = (*model_file.param_names, *getattr(family, "nuisance_params", ()))
+        expected_params = (
+            None
+            if model_file.param_names is None
+            else (*model_file.param_names, *getattr(family, "nuisance_params", ()))
+        )
         result = _decode(payload, int(visible_sizes.sum()), expected_params)
         if result["status"] != "ok":
             return result

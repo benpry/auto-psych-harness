@@ -170,6 +170,7 @@ def parse_claude_output(stdout: str, stderr: str, returncode: int) -> AgentOutco
     for ev in events:
         t = ev.get("type")
         if t == "assistant":
+            limit = None
             usage = (ev.get("message") or {}).get("usage")
             if isinstance(usage, dict):
                 assistant_usages.append(usage)
@@ -186,6 +187,8 @@ def parse_claude_output(stdout: str, stderr: str, returncode: int) -> AgentOutco
             error_detail = str(err.get("message") or ev.get("message") or error_detail)
         elif t == "result":
             result_event = ev
+            if not ev.get("is_error") and ev.get("subtype") == "success":
+                limit = None
 
     cost = None
     if result_event is not None:
@@ -251,6 +254,7 @@ def parse_codex_output(stdout: str, stderr: str, returncode: int) -> AgentOutcom
         if t == "turn.completed":
             saw_completion = True
             terminal_error = False
+            limit = None
             u = ev.get("usage")
             if isinstance(u, dict):
                 saw_usage = True
@@ -307,6 +311,7 @@ def parse_agy_output(stdout: str, stderr: str, returncode: int) -> AgentOutcome:
             if t in ("assistant", "turn_complete"):
                 saw_completion = True
                 terminal_error = False
+                limit = None
         elif t == "error":
             terminal_error = True
             err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
@@ -321,6 +326,7 @@ def parse_agy_output(stdout: str, stderr: str, returncode: int) -> AgentOutcome:
             if not ev.get("is_error") and ev.get("subtype", "success") == "success":
                 saw_completion = True
                 terminal_error = False
+                limit = None
             else:
                 terminal_error = True
 
@@ -373,6 +379,7 @@ def parse_opencode_output(stdout: str, stderr: str, returncode: int) -> AgentOut
             if part.get("reason") != "error":
                 saw_completion = True
                 terminal_error = False
+                limit = None
             else:
                 terminal_error = True
             tokens = part.get("tokens")
