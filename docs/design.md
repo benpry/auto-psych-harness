@@ -38,8 +38,13 @@ Every protocol below is shaped by this rule, and every new contract and fitter m
 
 - The harness process loads no model code. It holds the data, splits it, builds every
   context from the task (never from model code), and scores.
-- For each evaluation it starts a **model worker** (`worker.py`): a child process started by a
-  fork server, so it shares none of the harness's memory. The worker works in two phases.
+- For each evaluation it starts a **model worker** (`worker.py`): a fresh interpreter spawned
+  by the harness itself, so it shares none of the harness's memory and no process with other
+  jobs. (A shared fork server let one model `SIGSTOP` it and hang the next job's start, and
+  that innocent candidate was rejected as unfinished. Spawning costs about 0.5 s per job, against
+  minutes per agent call.) Starting the worker and its handshake must finish within
+  `START_TIMEOUT_S` (120 s), or the harness raises `InfrastructureError`. The worker works in
+  two phases.
   - **Phase 1 (visible, batch).** The worker gets the model file, the plug-in names and the
     visible `ModelData` with its responses, and nothing held out. It runs
     `Contract.validate`, `Fitter.fit` and `Fitter.predict` on the visible rows, and replies in
@@ -48,8 +53,9 @@ Every protocol below is shaped by this rule, and every new contract and fitter m
     may reach agents.
   - **Phase 2 (held out, step by step).** Only after phase 1's reply does the harness reveal
     the hidden (or, at the end, lockbox) split, in the causal order of `task.reveal_steps`.
-    Step t holds every held-out group's t-th trial by the task's `order_column` (a task with
-    no order has one step). The harness sends step t's contexts, built with the responses of
+    Step t holds every held-out group's trials at its t-th position by the task's
+    `order_column` (tied trials, such as several listeners on one trial, share a step; a task
+    with no order has one step). The harness sends step t's contexts, built with the responses of
     steps before t as history, and reads the predictions for step t before it sends step
     t + 1, whose contexts may hold step t's responses. Steps are batched across groups, so
     round trips equal the most trials any group has. The worker replies with numbers only:
@@ -105,6 +111,7 @@ class Task(Protocol):
     name: str
     group_column: str      # the unit for splits and clustered SEs (stimulus, game, problem)
     response_column: str   # what the models predict
+    response_derived_columns: Sequence[str]  # optional: columns computed from the response
     order_column: str | None  # the order of trials within a group; None if they are independent
     family: str            # the ResponseFamily of response_column
     lenses: Sequence[str]  # optional exploration prompts for explore slots
@@ -128,7 +135,8 @@ class Task(Protocol):
     differ only in `seed` share one lockbox and reshuffle only visible vs. hidden
     (think-aloud's rule).
 - **`context(rows, history)`** gives models everything they may read about `rows`, which come
-  without their responses. `history` holds rows with responses; a trial's context may use those
+  without their responses or `response_derived_columns` (RefBank's `choice_id` and
+  `correct`: dropping only the response would let them through). `history` holds rows with responses; a trial's context may use those
   of its own group that come before it by `order_column` (a game's history), because a group
   is never split, and never its own response or a later one.
   - For the visible split it is called once (`rows` are all visible trials, `history` the same
@@ -410,9 +418,16 @@ rotation by round.
     killed the harness (it can find the harness's pid with `ps`). The marker counts attempts.
     The first unfinished attempt is re-run on resume; after a second, the candidate is rejected
     ("the model's evaluation did not finish") without being run again, and stays rejected on
-    later resumes. So an interruption never costs a good candidate, and a harness-killing
-    model gets two attempts per agent call. The count is in `evaluation.json` and the ledger
-    (`attempts`). An `InfrastructureError` clears the marker.
+    later resumes. So an interruption never costs a good candidate. The count is in
+    `evaluation.json` and the ledger (`attempts`); the marker is removed once
+    `evaluation.json` is written. An `InfrastructureError` clears the marker.
+  - This bounds a harness-killing model, not the run. Each such candidate costs two killed
+    runs, and so does each repair that keeps its code, and again at the lockbox (below). A
+    model that stops the harness with `SIGSTOP` hangs the run with nothing to resume. A model
+    can also leave an orphan (double fork, `setsid`) that later stops or alters another
+    job's worker, and that job's candidate is blamed. Only the step-2 sandbox, whose PID
+    namespace hides the harness and other jobs from model code, isolates jobs from the
+    harness and from each other.
   - Seeds carry the same marker, in `seeding/`, while each is evaluated. A seed that twice
     fails to finish raises `InfrastructureError`: seeds are trusted, so the task, the seed or
     the machine is at fault, not the model.
@@ -421,6 +436,13 @@ rotation by round.
   first and never reads lockbox scores. Each entry is scored at the parameters it was ranked
   with (fit on the visible split), so the lockbox tests exactly the model that was selected.
   The lockbox data never reach disk.
+  - Each entry's result goes to `final/lockbox/<entry_id>.json` as soon as it is known, and
+    a marker with the attempt count (`<entry_id>.scoring.json`) exists while its job runs. A
+    resumed run reuses saved results and re-runs a job that stopped once; after two unfinished
+    jobs, the entry is recorded as "lockbox unscored (model failure)" and the run finishes.
+  - Scoring at stored point parameters works for `mle`. It will not carry over to NUTS or
+    `pymc_full`, whose fit is a posterior: those need a seeded refit in the lockbox job or
+    stored posterior draws.
 - *Planned for step 2:* code commit, a refusal to resume on changed code, and token and spend
   totals in `run.json`.
 
@@ -490,7 +512,10 @@ chance; its test is `xfail(strict=True)` until step 2. The run directory is also
 
 **Hard requirement for step 2:** the model worker and the agent run in a filesystem sandbox that
 cannot see the task data, the run directory, or other processes, and the worker runs in its
-own PID namespace, so ending it ends everything the model started. On Linux that is bubblewrap
+own PID namespace, so ending it ends everything the model started. The sandbox must also
+block every write that a later job or agent can read: phase 2 reveals almost every hidden
+response to model code as history, so a model that saved what it saw (to `/tmp`, the home
+directory, a cache) would hand the hidden split to later candidates and agents. On Linux that is bubblewrap
 (as in think-aloud and auto-psych). macOS needs its own answer (`sandbox-exec` profiles are one
 candidate); without one, real runs are Linux-only and a Mac runs only stub agents.
 - The sandbox (step 2) wraps the worker in filesystem and network isolation. The worker's

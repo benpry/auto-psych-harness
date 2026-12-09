@@ -16,7 +16,7 @@ stub agent backend exist. There are no real agent CLIs and no sandbox yet.
 ```sh
 uv sync
 uv run auto-psych-harness run --config examples/toy_binary/config.yaml   # writes examples/toy_binary/runs/toy
-uv run pytest                                                            # ~3 s
+uv run pytest                                                            # ~4 min (each model job spawns a fresh interpreter)
 ```
 
 The toy task (`examples/toy_binary/`) has synthetic binary choices generated from a known model,
