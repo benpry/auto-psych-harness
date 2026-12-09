@@ -226,6 +226,17 @@ def test_a_forged_result_with_huge_numbers_is_rejected_and_a_resumed_run_finishe
     assert (cfg.run_dir / "final/lockbox.json").exists()
 
 
+def test_a_model_file_that_is_not_utf8_is_rejected_and_a_resumed_run_finishes(cfg, monkeypatch, tmp_path):
+    from conftest import NOT_UTF8
+
+    model = tmp_path / "not_utf8.py"
+    model.write_bytes(NOT_UTF8)
+    summary, _ = crash_then_resume(cfg, monkeypatch, model)
+    line = ledger_by_call(cfg)["round_002/slot_0"]
+    assert line["outcome"] == "rejected" and "UTF-8" in line["reason"]
+    assert summary["selected"] == "round_001__slot_0"
+
+
 def test_an_untrusted_fit_is_rejected(cfg):
     proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/always_one.py")}
     run(cfg, backend=StubAgentBackend(proposals))

@@ -38,3 +38,14 @@ def test_check_model_passes_a_good_model_and_fails_a_broken_one(tmp_path, capsys
     broken = tmp_path / "run/rounds/round_001/slot_2/workspace"
     assert main(["check-model", "--workspace", str(broken)]) == 1
     assert "KeyError" in capsys.readouterr().out
+
+
+def test_check_model_fails_a_model_file_that_is_not_utf8(tmp_path, capsys):
+    from conftest import NOT_UTF8
+
+    main(["run", "--config", str(toy_config(tmp_path))])
+    capsys.readouterr()
+    workspace = tmp_path / "run/rounds/round_001/slot_0/workspace"
+    (workspace / "model.py").write_bytes(NOT_UTF8)
+    assert main(["check-model", "--workspace", str(workspace)]) == 1
+    assert "UTF-8" in capsys.readouterr().out

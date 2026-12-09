@@ -37,3 +37,7 @@ def logistic_data():
     y = (rng.random(n) < 1 / (1 + np.exp(-2.0 * x))).astype(int)
     groups = np.array([f"s{i % 20:02d}" for i in range(n)])
     return ModelData(context={"x": x}, y=y, groups=groups)
+
+
+# A model file that is not UTF-8 text (a Latin-1 byte in a comment).
+NOT_UTF8 = b'"""Biased."""\n# caf\xe9\nimport numpy as np\n\nPARAMS = {}\n\n\ndef predict(params, context):\n    return np.full(len(context["x"]), 0.5)\n'

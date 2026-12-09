@@ -14,7 +14,7 @@ import pytest
 from auto_psych_harness.errors import InfrastructureError
 from auto_psych_harness.worker import FitJob, run_job
 
-from conftest import LOGISTIC
+from conftest import LOGISTIC, NOT_UTF8
 
 
 def job(path, data, **changes):
@@ -47,6 +47,14 @@ def test_an_error_in_model_code_is_a_model_failure(write_model, logistic_data):
     result = run_job(job(write_model(src), logistic_data))
     assert result["status"] == "model_failure"
     assert result["error_type"] == "KeyError" and "width" in result["reason"]
+
+
+def test_a_model_file_that_is_not_utf8_is_the_models_failure(logistic_data, tmp_path):
+    path = tmp_path / "model.py"
+    path.write_bytes(NOT_UTF8)
+    result = run_job(job(path, logistic_data))
+    assert result["status"] == "model_failure"
+    assert "UTF-8" in result["reason"]
 
 
 def test_a_harness_failure_before_the_handshake_is_infrastructure(write_model, logistic_data):
