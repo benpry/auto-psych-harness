@@ -14,6 +14,8 @@ from auto_psych_harness.split import split_groups
 from auto_psych_harness.task import load_task, model_data, reveal_steps
 from auto_psych_harness.worker import FitJob, run_job
 
+pytestmark = pytest.mark.slow  # spawns sandboxed workers and runs MCMC
+
 
 def _split_task_data(task):
     df = task.load_data()

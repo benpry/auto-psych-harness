@@ -20,6 +20,8 @@ from auto_psych_harness.worker import HELD_OUT_FAILURE, FitJob, run_job
 
 from conftest import LOGISTIC, NOT_UTF8, within
 
+pytestmark = pytest.mark.slow  # spawns model workers, most of them sandboxed
+
 
 def one_step(context, n):
     """A held-out split revealed in one step."""

@@ -26,6 +26,8 @@ from auto_psych_harness.runtime.sandbox import (
     worker_environment,
 )
 
+pytestmark = pytest.mark.slow  # runs commands in the OS sandbox
+
 macos_only = pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt test")
 
 

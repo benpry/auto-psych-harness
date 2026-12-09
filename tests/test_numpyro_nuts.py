@@ -193,6 +193,7 @@ def test_severe_failure_or_already_high_target_accept_does_not_refit(monkeypatch
 # -- end-to-end NumPyro NUTS fits -----------------------------------------
 
 
+@pytest.mark.slow
 def test_numpyro_nuts_recovers_bernoulli_and_reports_thinned_posterior_draws(write_model, logistic_data):
     model = _load(write_model, JAX_LOGISTIC, logistic_data, get_family("bernoulli"))
     fitter = get_fitter("numpyro_nuts", num_warmup=200, num_samples=250, num_chains=2, predictive_draws=50)
@@ -218,6 +219,7 @@ def test_numpyro_nuts_recovers_bernoulli_and_reports_thinned_posterior_draws(wri
     assert fit_again == fit
 
 
+@pytest.mark.slow
 def test_numpyro_nuts_recovers_poisson(write_model):
     rng = np.random.default_rng(12)
     n = 250
@@ -234,6 +236,7 @@ def test_numpyro_nuts_recovers_poisson(write_model):
     assert abs(fit.params["b"] - (-0.5)) < 0.2
 
 
+@pytest.mark.slow
 def test_numpyro_nuts_recovers_categorical_varying_and_negative_binomial(write_model):
     rng = np.random.default_rng(10)
 
@@ -267,6 +270,7 @@ def test_numpyro_nuts_recovers_categorical_varying_and_negative_binomial(write_m
     assert abs(fit_nb.params["dispersion"] - 2.5) < 1.0
 
 
+@pytest.mark.slow
 def test_numpyro_nuts_handles_empty_params_and_sequential_action(write_model, logistic_data):
     # Empty params
     const_src = '"""Constant."""\nimport jax.numpy as jnp\nPARAMS = {}\ndef predict(params, context):\n    return jnp.full(len(context["x"]), 0.5)\n'

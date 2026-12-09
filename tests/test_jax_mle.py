@@ -110,6 +110,7 @@ def test_jax_mle_matches_mle_on_toy_binary(write_model):
     assert abs(fit_jax.params["w2"] - (-0.9)) < 0.35
 
 
+@pytest.mark.slow
 def test_jax_mle_matches_mle_on_categorical_varying_and_pointwise_parity(write_model):
     import jax
 
@@ -190,6 +191,7 @@ def test_jax_mle_matches_mle_on_poisson_and_negative_binomial(write_model):
         np.testing.assert_allclose(nb_jax.pointwise_loglik(fit_nb_jax.params, nb_data), ref_nb, rtol=1e-10)
 
 
+@pytest.mark.slow
 def test_jax_mle_sequential_action_with_lapse_parity(write_model):
     import jax
 

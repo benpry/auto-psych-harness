@@ -19,6 +19,8 @@ from auto_psych_harness.runtime.cli_agents import (
     OpenCodeBackend,
 )
 
+pytestmark = pytest.mark.slow  # runs fake agent CLIs in subprocesses
+
 macos_only = pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt test")
 
 

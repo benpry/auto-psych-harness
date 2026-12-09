@@ -9,6 +9,8 @@ import pytest
 
 from auto_psych_harness.runtime.provenance import code_commit
 
+pytestmark = pytest.mark.slow  # runs git in subprocesses
+
 
 def _git(cwd: Path, *args: str) -> str:
     res = subprocess.run(

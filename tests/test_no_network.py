@@ -46,6 +46,7 @@ def test_write_shell_wrapper_creates_executable_bash_and_helper(tmp_path):
         no_network.write_shell_wrapper(tmp_path / "shell", sys.executable, str(wrapper))
 
 
+@pytest.mark.slow
 def test_verify_wrapper_catches_leaky_and_broken_wrappers(tmp_path):
     real_bash = shutil.which("bash") or "/bin/bash"
     leaky = tmp_path / "leaky" / "bash"

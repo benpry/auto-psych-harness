@@ -35,4 +35,4 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["slow: slow tests (e.g. multi-chain MCMC)"]
+markers = ["slow: spawns processes (model workers, the sandbox, CLIs, git), runs the loop, or runs MCMC"]

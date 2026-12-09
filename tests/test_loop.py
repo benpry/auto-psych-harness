@@ -23,6 +23,8 @@ from auto_psych_harness.task import load_task
 
 from conftest import LOGISTIC, within
 
+pytestmark = pytest.mark.slow  # every test but two runs the loop, spawning model workers
+
 TOY = here("examples/toy_binary")
 TRUE, DUPLICATE, BROKEN = "round_001/slot_0", "round_001/slot_1", "round_001/slot_2"
 

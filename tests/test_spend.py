@@ -120,6 +120,7 @@ class PricedStubBackend:
         )
 
 
+@pytest.mark.slow
 def test_loop_records_spend_in_jsonl_and_run_json_and_enforces_budget(tmp_path):
     base = load_config(TOY / "config.yaml")
     cfg = replace(base, run_dir=tmp_path / "run", budget_usd=0.50)

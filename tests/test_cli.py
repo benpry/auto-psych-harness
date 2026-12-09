@@ -4,11 +4,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 from pyprojroot import here
 
 from auto_psych_harness.cli import main
 from auto_psych_harness.ledger import Ledger
+
+pytestmark = pytest.mark.slow  # runs the CLI and the loop in subprocesses
 
 TOY = here("examples/toy_binary")
 CLI = Path(sys.executable).parent / "auto-psych-harness"
