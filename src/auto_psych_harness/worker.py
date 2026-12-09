@@ -32,7 +32,7 @@ Model code cannot forge that message, because it has not been loaded yet.
   dying (an exit, a signal, running out of memory), not delivering a whole
   reply within ``timeout_s`` (the deadline bounds the read itself, so a reply
   that stalls midway is cut off), announcing a reply larger than
-  ``MAX_REPLY_BYTES``, a phase-1 reply that is not JSON of the exact shape
+  ``fit_reply_cap`` (which grows with the visible trials), a phase-1 reply that is not JSON of the exact shape
   (parameters must be finite floats, the visible predictions one float per
   trial) or that nests so deeply that parsing it overflows, or reporting
   ``error``, which the model could forge. The candidate is rejected with a
@@ -85,7 +85,18 @@ _CONTEXT.set_forkserver_preload(PRELOAD)
 HELD_OUT_FAILURE = "the model failed while predicting held-out trials"
 INVALID_RESULT = "the model's worker returned an invalid result"
 HANDSHAKE_TIMEOUT_S = 120.0
-MAX_REPLY_BYTES = 256 * 2**20
+TEXT_LIMIT = 2**15            # characters of a reason, detail or note the child sends
+FIT_REPLY_BASE_BYTES = 2**18  # room in a phase-1 reply for everything but the numbers
+BYTES_PER_NUMBER = 40         # a JSON float and its separator, with room to spare
+
+
+def fit_reply_cap(n_numbers: int) -> int:
+    """The most bytes a phase-1 reply may announce, for ``n_numbers`` visible prediction values."""
+    return FIT_REPLY_BASE_BYTES + BYTES_PER_NUMBER * n_numbers
+
+
+def _clip(text: str) -> str:
+    return text if len(text) <= TEXT_LIMIT else text[:TEXT_LIMIT] + " [...]"
 
 
 @dataclass(frozen=True)
@@ -131,9 +142,9 @@ def fit_visible(job: FitJob, contract: Any, family: Any, fitter: Any) -> tuple[d
     except BaseException as exc:  # noqa: BLE001  (model code may raise anything)
         reason = model_failure_reason(exc, path)
         if reason is None:
-            return {"status": "error", "detail": traceback.format_exc()}, None, None
-        return _failure(reason, reason, type(exc).__name__), None, None
-    reply = {"status": "ok", "params": fit.params, "converged": fit.converged, "note": fit.note,
+            return {"status": "error", "detail": _clip(traceback.format_exc())}, None, None
+        return _failure(_clip(reason), _clip(reason), type(exc).__name__), None, None
+    reply = {"status": "ok", "params": fit.params, "converged": fit.converged, "note": _clip(fit.note),
              "visible": visible}
     return reply, model, fit.params
 
@@ -185,7 +196,7 @@ def _child_main(job: FitJob, conn, alive, held_out) -> None:
         reply, model, params = fit_visible(job, *plugins)
         payload = json.dumps(reply, default=_plain)
     except BaseException:  # noqa: BLE001
-        model, payload = None, json.dumps({"status": "error", "detail": traceback.format_exc()})
+        model, payload = None, json.dumps({"status": "error", "detail": _clip(traceback.format_exc())})
     conn.send_bytes(payload.encode("utf-8"))
     if model is None:
         return
@@ -266,7 +277,7 @@ def _read_exact(fd: int, n: int, deadline: float | None) -> bytes:
     return b"".join(chunks)
 
 
-def _recv(conn, deadline: float | None, cap: int = MAX_REPLY_BYTES) -> bytes:
+def _recv(conn, deadline: float | None, cap: int) -> bytes:
     """One message sent with ``Connection.send_bytes`` (a 4-byte big-endian
     length, then the bytes), read from the raw pipe so that the deadline
     bounds the whole read, and refused if it announces more than ``cap``
@@ -373,7 +384,7 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
         start = time.monotonic()
         deadline = None if timeout_s is None else start + timeout_s
         try:
-            payload = _recv(receiver, deadline)
+            payload = _recv(receiver, deadline, cap=fit_reply_cap(len(job.train)))
         except _Stalled as exc:
             return _failure(f"the model exceeded its time limit of {timeout_s:g} s",
                             f"no complete result after {timeout_s:g} s: {exc}", "Timeout")
