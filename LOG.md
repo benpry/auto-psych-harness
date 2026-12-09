@@ -115,7 +115,10 @@ Lessons learned while building the harness. Newest last.
   the evaluated file is the stored file.
 - **A model can kill the harness, so resume must not re-run it blindly.** Write a marker before
   each evaluation; a marker without a finished result means the run died there, and the candidate
-  is rejected. Record the rejection so later resumes do not re-evaluate it. The repair call can
+  is rejected. Record the rejection so later resumes do not re-evaluate it. Count attempts and re-run the
+  first unfinished one: a Ctrl-C, a Slurm preemption or a time limit looks the same, and must not
+  cost a good candidate; a second unfinished attempt is final (for a trusted seed, an
+  infrastructure error). The repair call can
   inherit the same file and kill the harness once more, so expect one extra resume per attempt.
 - **A held-out split predicted in one batch leaks through history-carrying contexts.** If trial
   t + 1's context holds y_t, a model looks it up (−3.1 nats vs. chance −27.7 on 40 fair flips).

@@ -374,11 +374,12 @@ rotation by round.
   split.json                group -> visible | hidden | lockbox (never in a workspace)
   ledger.jsonl              one line per seed or candidate attempt: admitted or rejected
   zoo/<entry_id>/           model.py, fit.json, origin.json  (seed__<name>, round_002__slot_1)
+  seeding/                  <seed>.evaluating.json while a seed is evaluated (attempt count)
   seeding_complete.json
   rounds/round_002/
     slot_1/prompt.md        the full prompt of this agent call
     slot_1/agent.json       AgentOutcome (boundary: the agent is not rerun)
-    slot_1/evaluating.json  written before the gates run
+    slot_1/evaluating.json  written before the gates run, with the attempt count
     slot_1/evaluation.json  gate outcome
     slot_1/workspace/       the agent's directory: model.py, data/visible.jsonl,
                             data/visible_model_data.pkl, zoo/<entry_id>.py, TASK.md,
@@ -400,12 +401,17 @@ rotation by round.
   - For an unfinished round, the harness drops that round's zoo entries and ledger lines, then
     redoes it. A slot whose `agent.json` exists reuses its workspace instead of calling the
     agent again.
-  - A slot with `evaluating.json` but no finished `evaluation.json` stopped mid-evaluation. The
-    model may have killed the harness (it can find the harness's pid with `ps`), so it is
-    rejected ("the model's evaluation did not finish") instead of being run again, and stays
-    rejected on later resumes. Only an `InfrastructureError` clears the marker. The cost: a
-    candidate whose evaluation the user interrupts (Ctrl-C) is rejected too. Seeds, which are
-    trusted, carry no marker.
+  - A slot with `evaluating.json` but no finished `evaluation.json` stopped mid-evaluation:
+    a Ctrl-C, a Slurm preemption (common on `sc-loprio`), a job time limit, or a model that
+    killed the harness (it can find the harness's pid with `ps`). The marker counts attempts.
+    The first unfinished attempt is re-run on resume; after a second, the candidate is rejected
+    ("the model's evaluation did not finish") without being run again, and stays rejected on
+    later resumes. So an interruption never costs a good candidate, and a harness-killing
+    model gets two attempts per agent call. The count is in `evaluation.json` and the ledger
+    (`attempts`). An `InfrastructureError` clears the marker.
+  - Seeds carry the same marker, in `seeding/`, while each is evaluated. A seed that twice
+    fails to finish raises `InfrastructureError`: seeds are trusted, so the task, the seed or
+    the machine is at fault, not the model.
   - The zoo and ledger are append-only except for an unfinished round's entries.
 - **Lockbox.** It is scored only when `final/lockbox.json` is absent. Selection is written
   first and never reads lockbox scores. Each entry is scored at the parameters it was ranked
