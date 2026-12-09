@@ -64,6 +64,7 @@ from auto_psych_harness.modelfile import ModelFile, read_model_file
 from auto_psych_harness.prompts import ledger_digest, proposer_prompt, role_brief, zoo_table
 from auto_psych_harness.ranking import duplicate_of, rank
 from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
+from auto_psych_harness.runtime.provenance import code_commit
 from auto_psych_harness.split import split_groups
 from auto_psych_harness.task import load_task, model_data, reveal_steps
 from auto_psych_harness.worker import FitJob, run_job
@@ -137,12 +138,18 @@ class Run:
         assignment = split_groups(groups, (split.visible, split.hidden, split.lockbox), split.seed,
                                   split.lockbox_seed)
         manifest_path = self.dir / "run.json"
+        current_commit = code_commit()
         if manifest_path.exists():
             manifest = read_json(manifest_path)
             if manifest["config_hash"] != self.cfg.config_hash:
                 raise ValueError(f"{self.dir} was started under a different config; use a new run_dir")
             if manifest["data_hash"] != data_hash:
                 raise ValueError(f"{self.dir} was started on different data; use a new run_dir")
+            if manifest.get("code_commit") != current_commit:
+                raise ValueError(
+                    f"{self.dir} was started under a different code commit "
+                    f"({manifest.get('code_commit')!r} != {current_commit!r}); use a new run_dir"
+                )
         else:
             write_json(self.dir / "split.json", {"groups": assignment})
             write_json(manifest_path, {
@@ -150,6 +157,7 @@ class Run:
                 "config": self.cfg.to_record(),
                 "config_hash": self.cfg.config_hash,
                 "data_hash": data_hash,
+                "code_commit": current_commit,
                 "task": self.task.name,
                 "contract": self.contract.name,
                 "family": self.task.family,
