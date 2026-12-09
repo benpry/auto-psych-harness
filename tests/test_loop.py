@@ -13,8 +13,8 @@ import pytest
 from pyprojroot import here
 
 from auto_psych_harness.agents import AccountLimit, AgentOutcome, StubAgentBackend
-from auto_psych_harness.config import load_config
-from auto_psych_harness.errors import InfrastructureError
+from auto_psych_harness.config import SplitConfig, load_config
+from auto_psych_harness.errors import InfrastructureError, TaskError
 from auto_psych_harness.ledger import Ledger
 from auto_psych_harness import loop
 from auto_psych_harness.loop import run, slot_roles
@@ -624,3 +624,108 @@ def test_opening_a_run_builds_no_held_out_context_beyond_its_reveal_steps(cfg, m
     monkeypatch.setattr(loop, "model_data", counting)
     opened = loop.Run(cfg, stub(cfg))
     assert built == [len(opened.visible_rows)]
+
+
+def _annotated_toy_task(tmp_path):
+    """A ToyBinaryTask subclass whose data carries constant-per-group ``exp``
+    and ``split_col`` columns plus a within-group varying ``bad_col``."""
+    task = tmp_path / "annotated_task.py"
+    task.write_text(f"""
+import importlib.util
+spec = importlib.util.spec_from_file_location("toy_base", {str(TOY / "task.py")!r})
+base = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(base)
+
+
+class AnnotatedToy(base.ToyBinaryTask):
+    def load_data(self):
+        df = super().load_data()
+        stims = sorted(df["stimulus"].unique())
+        exp_map = {{s: ("exp1" if i < 24 else "exp2" if i < 32 else "exp3") for i, s in enumerate(stims)}}
+        split_map = {{s: ("visible" if i < 24 else "hidden" if i < 32 else "lockbox") for i, s in enumerate(stims)}}
+        df["exp"] = df["stimulus"].map(exp_map)
+        df["split_col"] = df["stimulus"].map(split_map)
+        df["bad_col"] = ["visible" if idx % 2 == 0 else "hidden" for idx in range(len(df))]
+        return df
+
+
+TASK = AnnotatedToy()
+""")
+    return task
+
+
+def test_loop_supports_values_and_column_split_strategies(cfg, tmp_path):
+    task = _annotated_toy_task(tmp_path)
+    stims = sorted(load_task(TOY / "task.py").load_data()["stimulus"].unique())
+    expected_visible = set(stims[:24])
+    expected_hidden = set(stims[24:32])
+    expected_lockbox = set(stims[32:])
+
+    val_cfg = replace(
+        cfg,
+        task=task,
+        run_dir=tmp_path / "run_values",
+        rounds=1,
+        slots=1,
+        split=SplitConfig(strategy="values", by="exp", hidden_values=("exp2",), lockbox_values=("exp3",)),
+    )
+    summary = run(val_cfg)
+    assert summary["selected"] == "round_001__slot_0"
+    split_groups_map = read_json(val_cfg.run_dir / "split.json")["groups"]
+    assert {g for g, s in split_groups_map.items() if s == "visible"} == expected_visible
+    assert {g for g, s in split_groups_map.items() if s == "hidden"} == expected_hidden
+    assert {g for g, s in split_groups_map.items() if s == "lockbox"} == expected_lockbox
+    manifest = read_json(val_cfg.run_dir / "run.json")
+    assert manifest["split_sizes"] == {"visible": 24, "hidden": 8, "lockbox": 8}
+    assert manifest["config"]["split"]["strategy"] == "values"
+    ws = val_cfg.run_dir / "rounds/round_001/slot_0/workspace"
+    assert set(read_table(ws / "data/visible.jsonl")["stimulus"]) == expected_visible
+    assert (val_cfg.run_dir / "final/lockbox.json").exists()
+
+    col_cfg = replace(
+        cfg,
+        task=task,
+        run_dir=tmp_path / "run_column",
+        rounds=1,
+        slots=1,
+        split=SplitConfig(strategy="column", column="split_col"),
+    )
+    loop.Run(col_cfg, stub(col_cfg))
+    col_map = read_json(col_cfg.run_dir / "split.json")["groups"]
+    assert col_map == split_groups_map
+
+
+def test_bad_data_split_raises_task_error_before_writing_run_json(cfg, tmp_path):
+    task = _annotated_toy_task(tmp_path)
+
+    varying_dir = tmp_path / "run_bad_col"
+    varying_cfg = replace(cfg, task=task, run_dir=varying_dir, split=SplitConfig(strategy="column", column="bad_col"))
+    with pytest.raises(TaskError, match="varies"):
+        loop.Run(varying_cfg, stub(varying_cfg))
+    assert not (varying_dir / "run.json").exists()
+    assert not (varying_dir / "split.json").exists()
+
+    unassigned_dir = tmp_path / "run_unassigned"
+    unassigned_cfg = replace(
+        cfg,
+        task=task,
+        run_dir=unassigned_dir,
+        split=SplitConfig(strategy="values", by="exp", visible_values=("only_some",), hidden_values=("exp2",), lockbox_values=("exp3",)),
+    )
+    with pytest.raises(TaskError, match="unassigned"):
+        loop.Run(unassigned_cfg, stub(unassigned_cfg))
+    assert not (unassigned_dir / "run.json").exists()
+    assert not (unassigned_dir / "split.json").exists()
+
+
+def test_run_passes_contract_options_to_get_contract(cfg, monkeypatch):
+    seen = []
+    real_get_contract = loop.get_contract
+
+    def spy(name, **options):
+        seen.append((name, options))
+        return real_get_contract(name)
+
+    monkeypatch.setattr(loop, "get_contract", spy)
+    loop.Run(replace(cfg, contract_options={"alpha": 0.5}), stub(cfg))
+    assert seen == [("predictive", {"alpha": 0.5})]
