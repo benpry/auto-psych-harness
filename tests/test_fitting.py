@@ -28,7 +28,7 @@ def test_simulate_and_refit_recovers_parameters(write_model, logistic_data):
     model = load(write_model(LOGISTIC), logistic_data)
     rng = np.random.default_rng(1)
     x = rng.normal(size=4000)
-    y = model.sample({"beta": 3.0}, {"x": x}, rng)
+    y = model.sample({"beta": 3.0}, {"x": x}, len(x), rng)
     fit = get_fitter("mle").fit(model, ModelData({"x": x}, y, np.array(["g"] * len(x))), seed=0)
     assert abs(fit.params["beta"] - 3.0) < 0.3
 

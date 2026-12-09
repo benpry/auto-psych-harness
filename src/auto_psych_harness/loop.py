@@ -57,7 +57,7 @@ from auto_psych_harness.agents import AgentBackend, AgentCall, AgentOutcome, get
 from auto_psych_harness.config import RunConfig
 from auto_psych_harness.contracts import get_contract
 from auto_psych_harness.errors import ContractViolation, InfrastructureError
-from auto_psych_harness.families import get_family
+from auto_psych_harness.families import get_family, nuisance
 from auto_psych_harness.fitting import FitResult, assess
 from auto_psych_harness.ledger import Ledger
 from auto_psych_harness.modelfile import ModelFile, read_model_file
@@ -178,8 +178,10 @@ class Run:
     def _held_out_loglik(self, result: dict, split: str) -> np.ndarray:
         """Score the worker's predictions for ``split`` here, where the responses are."""
         data = self.data[split]
-        prediction = self.family.check_prediction(result["predictions"][split], len(data))
-        return np.asarray(self.family.log_prob(data.y, prediction), dtype=float)
+        sizes = result["sizes"][split]
+        prediction = self.family.check_prediction(result["predictions"][split], sizes)
+        return np.asarray(self.family.log_prob(data.y, prediction, sizes, nuisance(self.family, result["params"])),
+                          dtype=float)
 
     def evaluate(self, model_path: Path, entry_id: str) -> Evaluation:
         """Gate one model file: it is a readable regular file

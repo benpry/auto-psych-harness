@@ -41,7 +41,7 @@ def main(args: Args) -> None:
     data = ModelData(context, np.zeros(len(design), dtype=int), design["stimulus"].to_numpy())
     model = get_contract("predictive").validate(here("examples/toy_binary/proposals/true_model.py"), data,
                                                 get_family("bernoulli"))
-    design["choice"] = model.sample(TRUE_PARAMS, context, rng)
+    design["choice"] = model.sample(TRUE_PARAMS, context, len(design), rng)
     design.to_csv(args.out, index=False)
 
 

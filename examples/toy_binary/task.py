@@ -40,7 +40,7 @@ class ToyBinaryTask:
 
     def simulate(self, model, params, rng: np.random.Generator) -> pd.DataFrame:
         design = self.load_data()
-        design[self.response_column] = model.sample(params, self.context(design), rng)
+        design[self.response_column] = model.sample(params, self.context(design), len(design), rng)
         return design
 
 

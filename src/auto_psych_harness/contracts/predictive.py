@@ -36,6 +36,7 @@ import numpy as np
 
 from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import ContractViolation, ModelFailure
+from auto_psych_harness.families import nuisance
 
 N_RANDOM_DRAWS = 3
 
@@ -50,17 +51,19 @@ class PredictiveModel:
     module: types.ModuleType
     family: Any
 
-    def predict(self, params: Mapping[str, float], context: Any, n: int) -> Any:
-        return self.family.check_prediction(self.module.predict(dict(params), context), n)
+    def predict(self, params: Mapping[str, float], context: Any, n: int) -> np.ndarray:
+        """The checked prediction for ``n`` trials: a flat float array (see ``families.py``)."""
+        sizes = self.family.prediction_sizes(context, n)
+        return self.family.check_prediction(self.module.predict(dict(params), context), sizes)
 
     def pointwise_loglik(self, params: Mapping[str, float], data: ModelData) -> np.ndarray:
-        return self.family.log_prob(data.y, self.predict(params, data.context, len(data)))
+        sizes = self.family.prediction_sizes(data.context, len(data))
+        return self.family.log_prob(data.y, self.predict(params, data.context, len(data)), sizes,
+                                    nuisance(self.family, params))
 
-    def sample(self, params: Mapping[str, float], context: Any, rng: np.random.Generator) -> np.ndarray:
-        """Responses drawn from the model; the number of trials is read from
-        the prediction itself."""
-        prediction = self.module.predict(dict(params), context)
-        return self.family.sample(self.family.check_prediction(prediction, len(prediction)), rng)
+    def sample(self, params: Mapping[str, float], context: Any, n: int, rng: np.random.Generator) -> np.ndarray:
+        """Responses drawn from the model for ``n`` trials."""
+        return self.family.sample(self.predict(params, context, n), self.family.prediction_sizes(context, n), rng)
 
 
 def load_module(path: Path) -> tuple[types.ModuleType, str]:

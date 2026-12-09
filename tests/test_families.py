@@ -28,18 +28,19 @@ def test_bernoulli_is_registered():
 )
 def test_bernoulli_rejects_invalid_predictions(prediction, match):
     with pytest.raises(ContractViolation, match=match):
-        get_family("bernoulli").check_prediction(prediction, 3)
+        get_family("bernoulli").check_prediction(prediction, np.ones(3, dtype=int))
 
 
 def test_bernoulli_log_prob_is_pointwise():
     fam = get_family("bernoulli")
-    p = fam.check_prediction([0.25, 0.25, 1.0], 3)
-    lp = fam.log_prob(np.array([1, 0, 0]), p)
+    sizes = fam.prediction_sizes({}, 3)
+    p = fam.check_prediction([0.25, 0.25, 1.0], sizes)
+    lp = fam.log_prob(np.array([1, 0, 0]), p, sizes, {})
     np.testing.assert_allclose(lp, [np.log(0.25), np.log(0.75), -np.inf])
 
 
 def test_bernoulli_sample_matches_its_probabilities():
     fam = get_family("bernoulli")
-    y = fam.sample(np.full(20000, 0.3), np.random.default_rng(0))
+    y = fam.sample(np.full(20000, 0.3), np.ones(20000, dtype=int), np.random.default_rng(0))
     assert set(np.unique(y)) <= {0, 1}
     assert abs(y.mean() - 0.3) < 0.01

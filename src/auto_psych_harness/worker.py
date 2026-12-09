@@ -15,8 +15,9 @@ works in two phases.
   model cannot forge it.
 - **Phase 2 (held out).** Only after phase 1's reply does the harness send
   the held-out contexts (never their responses). The child replies with
-  numbers only: one byte ``1`` and then exactly one little-endian float64 per
-  held-out trial, split after split. Anything else (an error, a wrong size,
+  numbers only: one byte ``1`` and then exactly the little-endian float64
+  values the family's ``prediction_sizes`` asks for (the harness computes
+  them from the context; one per trial for ``bernoulli``), split after split. Anything else (an error, a wrong size,
   death, the time limit) rejects the candidate with the fixed reason
   ``HELD_OUT_FAILURE``. Nothing the model makes in phase 2 except its
   predictions, which the harness scores, can reach an agent, so model code
@@ -32,9 +33,10 @@ Model code cannot forge that message, because it has not been loaded yet.
   dying (an exit, a signal, running out of memory), not delivering a whole
   reply within ``timeout_s`` (the deadline bounds the read itself, so a reply
   that stalls midway is cut off), announcing a reply larger than
-  ``fit_reply_cap`` (which grows with the visible trials), a phase-1 reply that is not JSON of the exact shape
-  (parameters must be finite floats, the visible predictions one float per
-  trial) or that nests so deeply that parsing it overflows, or reporting
+  ``fit_reply_cap`` (which grows with the visible predictions), a phase-1
+  reply that is not JSON of the exact shape (the declared parameters as
+  finite floats, the visible predictions as exactly as many floats as their
+  sizes add up to) or that nests so deeply that parsing it overflows, or reporting
   ``error``, which the model could forge. The candidate is rejected with a
   generic reason and an ``error_type`` naming the kind of failure. If a
   harness bug makes every model fail this way, the seeds all fail alike, and
@@ -150,13 +152,14 @@ def fit_visible(job: FitJob, contract: Any, family: Any, fitter: Any) -> tuple[d
 
 
 def predict_held_out(model: Any, params: dict, fitter: Any, predict: dict[str, tuple[Any, int]]) -> bytes:
-    """Phase 2, in the child: ``b"\\x01"`` and the float64 predictions of
-    each split in turn, or ``b"\\x00"`` if anything fails."""
+    """Phase 2, in the child: ``b"\\x01"`` and the flat float64 predictions
+    of each split in turn, or ``b"\\x00"`` if anything fails. The harness
+    checks the count against the sizes it computes itself."""
     try:
         parts = []
         for context, n in predict.values():
             prediction = np.asarray(fitter.predict(model, params, context, n), dtype="<f8")
-            if prediction.shape != (n,):
+            if prediction.ndim != 1:
                 return b"\x00"
             parts.append(prediction.tobytes())
         return b"\x01" + b"".join(parts)
@@ -215,10 +218,11 @@ def _real(value: Any, finite: bool = True) -> bool:
     return math.isfinite(value) or not finite
 
 
-def _well_formed(result: Any, n_visible: int, param_names: tuple[str, ...] | None) -> bool:
+def _well_formed(result: Any, n_numbers: int, param_names: tuple[str, ...] | None) -> bool:
     """The exact shape of a phase-1 reply. A success has exactly ``status``,
     ``params`` (the declared ``param_names``, each a finite float),
-    ``converged``, ``note`` and ``visible`` (one float per visible trial)."""
+    ``converged``, ``note`` and ``visible`` (``n_numbers`` floats: the
+    visible predictions, flat)."""
     if not isinstance(result, dict):
         return False
     status = result.get("status")
@@ -236,7 +240,7 @@ def _well_formed(result: Any, n_visible: int, param_names: tuple[str, ...] | Non
         and all(_real(v) for v in params.values())
         and isinstance(result["converged"], bool)
         and isinstance(result["note"], str)
-        and isinstance(visible, list) and len(visible) == n_visible
+        and isinstance(visible, list) and len(visible) == n_numbers
         and all(_real(v, finite=False) for v in visible)
     )
 
@@ -288,13 +292,13 @@ def _recv(conn, deadline: float | None, cap: int) -> bytes:
     return _read_exact(conn.fileno(), size, deadline)
 
 
-def _decode(payload: bytes, n_visible: int, param_names: tuple[str, ...] | None) -> dict:
+def _decode(payload: bytes, n_numbers: int, param_names: tuple[str, ...] | None) -> dict:
     """A phase-1 reply; anything malformed is the model's failure."""
     try:
         result = json.loads(payload)
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         return _failure(INVALID_RESULT, f"the result could not be parsed: {type(exc).__name__}", "InvalidResult")
-    if not _well_formed(result, n_visible, param_names):
+    if not _well_formed(result, n_numbers, param_names):
         return _failure(INVALID_RESULT, f"unexpected result shape: {str(result)[:200]}", "InvalidResult")
     if result["status"] == "error":
         return _failure("the model's worker reported an error", result["detail"], "WorkerError")
@@ -312,12 +316,16 @@ def _send_quietly(conn, obj: Any) -> None:
         pass
 
 
-def _held_out_predictions(receiver, held_out, job: FitJob, deadline: float | None) -> dict | str:
-    """Phase 2: send the held-out contexts, read back exactly one float per
-    trial. Returns the predictions per split, or a harness-only detail."""
+def _held_out_predictions(receiver, held_out, job: FitJob, family: Any,
+                          deadline: float | None) -> tuple[dict, dict] | str:
+    """Phase 2: send the held-out contexts, read back exactly the number of
+    floats the family's ``prediction_sizes`` gives for them. Returns the flat
+    predictions and the sizes per split, or a harness-only detail."""
+    sizes = {split: np.asarray(family.prediction_sizes(context, n), dtype=int)
+             for split, (context, n) in job.predict.items()}
     threading.Thread(target=_send_quietly, args=(held_out, dict(job.predict)), daemon=True).start()
-    sizes = [n for _, n in job.predict.values()]
-    expected = 1 + 8 * sum(sizes)
+    totals = [int(v.sum()) for v in sizes.values()]
+    expected = 1 + 8 * sum(totals)
     try:
         payload = _recv(receiver, deadline, cap=expected)
     except _Stalled:
@@ -329,8 +337,8 @@ def _held_out_predictions(receiver, held_out, job: FitJob, deadline: float | Non
     if len(payload) != expected or payload[:1] != b"\x01":
         return f"phase 2: a reply of {len(payload)} bytes, not a success of {expected}"
     values = np.frombuffer(payload, dtype="<f8", offset=1).astype(float)
-    bounds = np.cumsum([0, *sizes])
-    return {split: values[bounds[i]:bounds[i + 1]] for i, split in enumerate(job.predict)}
+    bounds = np.cumsum([0, *totals])
+    return {split: values[bounds[i]:bounds[i + 1]] for i, split in enumerate(job.predict)}, sizes
 
 
 def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
@@ -347,7 +355,7 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
     The child never learns where the model file lives: the bytes are written
     into a fresh temporary directory, which becomes the child's working
     directory and is removed afterwards."""
-    from auto_psych_harness.families import get_family
+    from auto_psych_harness.families import get_family, nuisance
 
     name = Path(job.model_path).name
     model_file = job.model_file
@@ -383,8 +391,10 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
             raise InfrastructureError(f"the model worker for {name} failed before loading the model: {detail}")
         start = time.monotonic()
         deadline = None if timeout_s is None else start + timeout_s
+        family = get_family(job.family)
+        visible_sizes = np.asarray(family.prediction_sizes(job.train.context, len(job.train)), dtype=int)
         try:
-            payload = _recv(receiver, deadline, cap=fit_reply_cap(len(job.train)))
+            payload = _recv(receiver, deadline, cap=fit_reply_cap(int(visible_sizes.sum())))
         except _Stalled as exc:
             return _failure(f"the model exceeded its time limit of {timeout_s:g} s",
                             f"no complete result after {timeout_s:g} s: {exc}", "Timeout")
@@ -393,25 +403,28 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
         except EOFError:
             process.join(5)
             return _failure("the model's worker process died", f"exit code {process.exitcode}", "WorkerDied")
-        result = _decode(payload, len(job.train), model_file.param_names)
+        result = _decode(payload, int(visible_sizes.sum()), model_file.param_names)
         if result["status"] != "ok":
             return result
-        family = get_family(job.family)
+        params = dict(job.params) if job.params is not None else result["params"]
         try:
-            visible = family.check_prediction(result["visible"], len(job.train))
+            visible = family.check_prediction(result["visible"], visible_sizes)
         except ContractViolation as exc:
             return _failure(f"its predictions for the visible trials are invalid: {exc}", str(exc),
                             "ContractViolation")
-        predictions = _held_out_predictions(receiver, held_out_sender, job, deadline)
-        if isinstance(predictions, str):
-            return _failure(HELD_OUT_FAILURE, predictions, "HeldOutFailure")
+        held_out = _held_out_predictions(receiver, held_out_sender, job, family, deadline)
+        if isinstance(held_out, str):
+            return _failure(HELD_OUT_FAILURE, held_out, "HeldOutFailure")
+        predictions, sizes = held_out
         return {
             "status": "ok",
-            "params": dict(job.params) if job.params is not None else result["params"],
-            "train_loglik": float(np.sum(family.log_prob(job.train.y, visible))),
+            "params": params,
+            "train_loglik": float(np.sum(family.log_prob(job.train.y, visible, visible_sizes,
+                                                         nuisance(family, params)))),
             "converged": result["converged"],
             "note": result["note"],
             "predictions": predictions,
+            "sizes": sizes,
             "wall_time_s": time.monotonic() - start,
         }
     finally:

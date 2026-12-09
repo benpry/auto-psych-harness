@@ -67,5 +67,5 @@ def test_an_error_inside_predict_propagates_with_the_model_frame(write_model, lo
 
 def test_sample_draws_responses_from_the_prediction(write_model, logistic_data):
     model = contract().validate(write_model(LOGISTIC), logistic_data, BERNOULLI)
-    y = model.sample({"beta": 0.0}, logistic_data.context, np.random.default_rng(0))
+    y = model.sample({"beta": 0.0}, logistic_data.context, len(logistic_data), np.random.default_rng(0))
     assert y.shape == logistic_data.y.shape and set(np.unique(y)) <= {0, 1}
