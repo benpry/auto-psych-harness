@@ -87,10 +87,22 @@ class Task(Protocol):
     def simulate(self, model, params, rng) -> pd.DataFrame: ...
 ```
 
-- **The split** is by `group_column`, never by trial: each group's split is a hash of its id
-  with `seed` (and, for the lockbox test, a fixed `lockbox_seed` with its own domain label), so
-  adding groups never moves an existing one, and replicate runs that differ only in `seed`
-  share one lockbox. Fractions (default 60/20/20) are met on average.
+- **The split** is always by `group_column`, never by trial, and configured by `split.strategy`
+  (`split.assign_splits`). Every strategy enforces group integrity (any column it reads must exist,
+  have no missing values, and be constant within each group) and requires all three splits to be
+  non-empty, failing with `TaskError` when the run opens before writing `run.json` or `split.json`:
+  - `hash` (the default): each group's split is a domain-labeled hash of its id with `seed` (and
+    `lockbox_seed` for the lockbox), so adding groups never moves an existing one and replicate
+    runs that differ only in `seed` share one lockbox. Fractions (default 60/20/20) are met on
+    average. Optional `stratify_by` partitions groups by a constant-per-group stratum column under
+    the same domain-labeled hash (preserving hash stability; tiny strata fall back to the overall
+    non-empty check).
+  - `column`: reads each group's split directly from `split.column` (`visible`, `hidden` or
+    `lockbox`).
+  - `values`: maps values of `split.by` (as strings) via `lockbox_values`, `hidden_values` and
+    optional `visible_values`; when `visible_values` is omitted, all remaining values go to
+    `visible`, and when specified, any unassigned value raises `TaskError` (no silently dropped
+    rows).
 - **`context(rows, history)`** gives models everything they may read about `rows`, which come
   without the response and `response_derived_columns`. `history` holds rows with responses; a
   trial's context may use the earlier trials of its own group. The visible split's context is
@@ -183,7 +195,9 @@ class Contract(Protocol):
   the workspace's `task_code/` (`cli.visible_model_data`, which agents can call too), so it
   needs nothing outside the workspace. A model that passes can still be rejected only for what
   it cannot see: an untrusted held-out fit, a duplicate, the time limit, or a phase-2 failure.
-- `fitters` is checked against the run config at load time.
+- `fitters` and contract/fitter options are validated eagerly when the run config loads:
+  `contract` may be a string (`predictive`) or a mapping (`{name: predictive, ...options}`),
+  checked via `get_contract(name, **options)` and `get_fitter(name, **options)`.
 
 The `predictive` contract's model file has a docstring (the hypothesis), `PARAMS = {name: (low,
 high)}` as a dict literal (the harness reads the names without running the file) and
@@ -264,14 +278,17 @@ schema_version: 1
 label: exploratory          # or confirmatory
 run_dir: runs/toy           # relative paths resolve against the config file's directory
 task: task.py               # a Python file that defines TASK
-contract: predictive
-fitter: {name: mle, n_starts: 4}   # other keys are the fitter's options
+contract: predictive        # or {name: predictive, ...options}
+fitter: {name: mle, n_starts: 4}   # other keys are the fitter's options (validated eagerly)
 agent: {backend: stub, model: null, timeout_s: 1800, options: {proposals: {...}}}
 rounds: 2
 slots: 3
 split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
-duplicate_tolerance: 0.001  # nats: mean absolute pointwise held-out difference
-model_timeout_s: 600        # per candidate worker job, both phases; seeds have none
+# or strategy: hash with optional stratify_by: <col>
+# or {strategy: column, column: <col>}
+# or {strategy: values, by: <col>, hidden_values: [...], lockbox_values: [...], visible_values: [...]}
+duplicate_tolerance: 0.001  # nats (>= 0): mean absolute pointwise held-out difference
+model_timeout_s: 600        # (> 0) per candidate worker job, both phases; seeds have none
 budget_usd: null            # optional ceiling across agent calls
 max_call_usd: null          # most one agent call may cost; required with budget_usd and a real agent
 sandbox: true               # model workers and CLI agents in the OS sandbox
@@ -354,7 +371,7 @@ in slot order. A rejection's `reason` reaches agents and never describes held-ou
 |---|---|---|
 | Model failure | anything after the handshake: an exception, the worker dying, the time limit, a reply over the cap or of the wrong shape, a forged `error`, any phase-2 failure; an unreadable model file; invalid held-out predictions; an untrusted fit; a duplicate; no file; an unfinished evaluation | the candidate is rejected |
 | Infrastructure failure | a worker that fails before `ready` (task code that cannot load included); every seed failing with the same exception type; an agent `limit` or `error` | `InfrastructureError`; the round is not recorded and reruns on resume |
-| Task error | responses invalid for their family and context | `TaskError` when the run opens |
+| Task error | responses invalid for their family and context; data-dependent split errors (missing/varying column, unassigned values, empty split) | `TaskError` when the run opens |
 
 Seeds are trusted: if every seed fails alike, the task is blamed. That rule is also the
 backstop for a harness bug after the handshake, which would reject every model alike.

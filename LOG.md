@@ -340,3 +340,18 @@ design.md now states the current design only. Background that used to sit there:
 - **Estimate the first call before any cost exists.** A budget whose estimate is the
   costliest call so far starts at $0, and calls without usage counted as $0; a required
   `max_call_usd` bounds both.
+
+## 2026-12-09: flexible YAML splits and eager config validation
+
+- **Never mutate the parsed YAML dict in `load_config`.** `config_hash` hashes the raw YAML
+  mapping so backwards-compatible defaults (such as `split.strategy = "hash"` or
+  `contract_options = {}`) leave existing runs' hashes untouched.
+- **Validate plug-in options by constructing the plug-ins at config load time.** Calling
+  `get_contract(name, **contract_options)` and `get_fitter(name, **fitter.options)` in
+  `load_config` catches both typoed option names (`TypeError`) and invalid option values
+  (`ValueError`, e.g., `predictive_draws` out of range) before a run opens, without importing
+  optional JAX/NumPyro backends.
+- **Check group constancy and missing values on every split-defining column.** Pandas
+  `.astype(str)` silently turns `NaN` into `"nan"`, and row-level split columns can split one
+  group across splits; checking `isna().any()` and per-group constancy before assignment catches
+  both as `TaskError` before `run.json` or `split.json` is written.
