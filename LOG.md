@@ -156,3 +156,27 @@ Lessons learned while building the harness. Newest last.
   before the next append); raise on corruption anywhere else.
 - **Prompts must take family-specific text from the family**, or a new family silently gets
   the wrong instructions.
+
+## 2026-12-08: step 2 (runtime extraction & sandboxing)
+
+- **Wrap raw `os.pipe()` descriptors in `multiprocessing.connection.Connection` across `subprocess.Popen`.**
+  Switching the model worker from `multiprocessing.Process` to `subprocess.Popen` lets `bwrap` and
+  `/usr/bin/sandbox-exec` wrap the interpreter while `pass_fds` preserves the exact two-phase
+  framed protocol, handshake, deadline-bounded raw pipe reads, and existing adversarial tests.
+- **In macOS Seatbelt profiles, list both unresolved and resolved paths and re-allow nested workspaces after denies.**
+  `/var` and `/tmp` symlink to `/private/...` on macOS, so emitting both forms prevents symlink
+  mismatches; placing `(allow file-read-metadata ...)` on ancestors and `(allow file-read* ...)`
+  on the workspace after `(deny file-read* (subpath run_dir))` lets agents work inside
+  `run_dir/rounds/.../workspace` while blocking `run_dir/split.json` and `run_dir/zoo/*/fit.json`.
+- **Resolve plug-ins before `chdir` into the worker temp dir.** Calling `_plugins(job)` before
+  `os.chdir(workdir)` keeps relative `cwd` imports for custom `module:attr` families working even
+  after the worker moves to its isolated directory.
+- **Detect CLI usage limits strictly from structured JSON fields, never message-text regexes.**
+  Reading `is_error`, `api_error`, `rate_limit_event`, and HTTP status codes avoids both missing
+  reworded limit messages and false-positive triggers when an agent discusses limits in prose.
+- **Never emit non-standard JSON constants (`-Infinity`/`NaN`) into on-disk records.** Guarding
+  `_lockbox_score` with `math.isfinite` records non-finite lockbox scores as `null` with an
+  explicit error message instead of invalid JSON.
+- **Mark unknown model prices explicitly instead of logging `$0`.** Separating `price_unknown`
+  and `usage_missing` in `token_usage.jsonl` and `run.json["spend"]` prevents unpriced models
+  from silently masquerading as free spend.

@@ -332,24 +332,30 @@ class AgentBackend(Protocol):
     name: str
     def run(self, call: AgentCall) -> AgentOutcome: ...
 
-class CliAgentBackend(AgentBackend, Protocol):     # planned, step 2
+class CliAgentBackend(AgentBackend, Protocol):     # step 2 (runtime/cli_agents.py)
     def argv(self, call: AgentCall) -> list[str]: ...
     def parse_output(self, stdout: str, stderr: str, returncode: int) -> AgentOutcome: ...
 ```
 
-- `run` is all the engine sees. Step 1's `StubAgentBackend` copies a predetermined file (keyed
+- `run` is all the engine sees. `StubAgentBackend` copies a predetermined file (keyed
   by `call_id`) into the workspace, or writes nothing when none is configured.
-- The CLI backends (step 2) share one `run`: start the process group, enforce the timeout,
-  write the stream to disk, and call `parse_output`.
-- **Limits are read from structured fields.** For example, Claude's result event carries
-  `is_error: true` with `api_error: "usage_limit_reached"`, and its `subtype` still reads
-  `"success"`. Think-aloud's regex over the message text missed the current wording, and
-  43 rounds recorded six failed slots for that reason.
-- Planned backends, each with a choice of model:
-  - `claude_code` (`claude -p --output-format stream-json ...`);
-  - `codex` (`codex exec --json`);
-  - `agy` (Antigravity CLI);
-  - `opencode` (`opencode run --format json`).
+- The CLI backends (`runtime/cli_agents.py`) share one `CliAgentBackend.run`: start the
+  process group (`start_new_session=True`), wrap in the OS sandbox (`runtime/sandbox.py`),
+  stream stdout to `<call_dir>/agent.jsonl`, enforce the timeout with `os.killpg(..., SIGKILL)`
+  (preserving partial `TokenUsage` streamed before timeout), clean up the agent's private home,
+  and call `parse_output`.
+- **Limits are read from structured fields (`runtime/limits.py`).** For example, Claude's result
+  event carries `is_error: true` with `api_error: "usage_limit_reached"`, and its `subtype`
+  still reads `"success"` (and newer CLIs emit `rate_limit_event`). Codex, `agy`, and OpenCode
+  emit structured `error` / `turn.failed` events with HTTP status codes (`429`/`529`) or error
+  codes (`rate_limit_exceeded`, `RESOURCE_EXHAUSTED`, `insufficient_quota`). Ordinary assistant
+  prose discussing limits is never misclassified. `run_with_limit_retries` optionally waits out
+  waitable limits up to a configurable `max_limit_wait_s`.
+- Registered CLI backends, each accepting `model`:
+  - `claude_code` (`claude -p --output-format stream-json --verbose --dangerously-skip-permissions --setting-sources project,local --strict-mcp-config --no-session-persistence ...`);
+  - `codex` (`codex exec --json --sandbox danger-full-access --skip-git-repo-check ... -`);
+  - `agy` (`agy -p --output-format stream-json --dangerously-skip-permissions --disable-slash-commands ...`);
+  - `opencode` (`opencode run --format json ...`).
 
 ## RunConfig
 
@@ -366,6 +372,8 @@ slots: 3
 split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
 duplicate_tolerance: 0.001  # nats, mean absolute pointwise held-out log-prob difference
 model_timeout_s: 600        # wall-clock limit per candidate worker job; seeds have none
+budget_usd: null            # optional USD ceiling across agent calls; raises InfrastructureError when reached
+sandbox: true               # run model workers and CLI agents inside the OS sandbox
 ```
 
 The family is not in the config: it is a property of the task's response. `run.json` records
@@ -382,8 +390,9 @@ rotation by round.
 ```
 <run_dir>/
   run.json                  manifest: schema_version, label, resolved config, config_hash,
-                            data_hash, split sizes, harness version
+                            data_hash, code_commit, split sizes, harness version, spend summary
   split.json                group -> visible | hidden | lockbox (never in a workspace)
+  token_usage.jsonl         one versioned record per agent call (tokens, reported/estimated USD, price_unknown)
   ledger.jsonl              one line per seed or candidate attempt: admitted or rejected
   zoo/<entry_id>/           model.py, fit.json, origin.json  (seed__<name>, round_002__slot_1)
   seeding/                  <seed>.evaluating.json while a seed is evaluated (attempt count)
@@ -445,8 +454,16 @@ rotation by round.
   - Scoring at stored point parameters works for `mle`. It will not carry over to NUTS or
     `pymc_full`, whose fit is a posterior: those need a seeded refit in the lockbox job or
     stored posterior draws.
-- *Planned for step 2:* code commit, a refusal to resume on changed code, and token and spend
-  totals in `run.json`.
+- **Code provenance and strict resume (`runtime/provenance.py`).** `run.json` records
+  `code_commit`: the git HEAD SHA (plus `-dirty-<12-hex-hash>` hashing tracked diffs and
+  untracked file contents when the working tree is modified, or `pkg-<version>` outside git).
+  Resuming refuses if `code_commit`, `config_hash`, or `data_hash` changed.
+- **Spend and budget tracking (`runtime/spend.py`).** Every agent call appends a versioned
+  record to `token_usage.jsonl` and updates `run.json["spend"]`. When a CLI reports `cost_usd`
+  that value is used; otherwise cost is estimated from `MODEL_PRICES`, explicitly marking
+  unknown models with `price_unknown: true` and `cost_usd: null` rather than silently logging
+  `$0`. When `budget_usd` is configured, `SpendTracker.check_budget` raises `InfrastructureError`
+  before launching a new agent call once cumulative spend reaches the ceiling.
 
 ## Gates and failure attribution
 
@@ -501,28 +518,33 @@ model**: a double fork plus `setsid` puts a process in a new group that `killpg`
 the worker so the watchdog does nothing. Only the step-2 sandbox's PID namespace guarantees
 that everything a model started dies with its worker.
 
-Step 1 evaluates candidates in the model worker, and agent workspaces are ordinary
-directories. Two partial measures keep paths away from model code: `workspace.json` names
-nothing outside the workspace (`check-model` reads the pickled visible `ModelData` instead of
-importing the task), and the worker runs in a fresh temporary directory that holds only a copy
-of the model file, so `__file__` and the working directory lead nowhere.
+**OS sandboxing and network isolation (`runtime/sandbox.py`, `runtime/no_network.py`).**
+Model workers and CLI agents run inside the host OS's sandbox whenever `sandbox: true` (the
+default), with environments scrubbed through strict allowlists (`worker_environment` strips all
+API keys, Prolific/Firebase tokens, and `SLURM_*`; `agent_environment` passes only the selected
+backend's own credentials):
 
-That does not stop code from reading the disk by absolute path or from the harness package's
-location. `tests/models/reads_data_by_path.py` finds the toy's `data.csv` that way and beats
-chance; its test is `xfail(strict=True)` until step 2. The run directory is also readable:
-`zoo/*/fit.json` stores pointwise hidden log-probabilities and `split.json` the split.
-
-**Hard requirement for step 2:** the model worker and the agent run in a filesystem sandbox that
-cannot see the task data, the run directory, or other processes, and the worker runs in its
-own PID namespace, so ending it ends everything the model started. The sandbox must also
-block every write that a later job or agent can read: phase 2 reveals almost every hidden
-response to model code as history, so a model that saved what it saw (to `/tmp`, the home
-directory, a cache) would hand the hidden split to later candidates and agents. On Linux that is bubblewrap
-(as in think-aloud and auto-psych). macOS needs its own answer (`sandbox-exec` profiles are one
-candidate); without one, real runs are Linux-only and a Mac runs only stub agents.
-- The sandbox (step 2) wraps the worker in filesystem and network isolation. The worker's
-  result protocol already separates model failures from infrastructure failures, so this table
-  stays the same.
+- **Linux (`bwrap` / bubblewrap):** model workers run with `--unshare-user --unshare-pid
+  --unshare-net --die-with-parent`, read-only system/Python/package mounts, and only their
+  ephemeral temp dir writable (also mounted at `/tmp`). Agents run with `--unshare-user
+  --unshare-pid --die-with-parent`, read-only shared mounts, writable workspace, private `.home`
+  and `scratch` at `/tmp`, and shared network so the CLI reaches its LLM API; when `network=False`,
+  `runtime/no_network.py` wraps the agent's shell (`SHELL` / `CLAUDE_CODE_SHELL`) with an x86-64
+  Linux seccomp-BPF filter denying `socket(AF_INET|AF_INET6)` with `EACCES`.
+- **macOS (`/usr/bin/sandbox-exec` Seatbelt):** model workers get `(deny network*)`,
+  `(deny file-write*)` outside their ephemeral temp dir, and `(deny file-read*)` on blocked
+  paths (task directory and `run_dir`). Agents get `(deny file-write*)` outside their workspace,
+  private `scratch`, private `.home`, and backend state dirs, and `(deny file-read*)` on blocked
+  paths (with explicit re-allows for their workspace when nested under `run_dir`).
+  **Platform difference:** macOS Seatbelt covers filesystem and network isolation, whereas Linux
+  `bwrap` additionally provides PID namespaces (hiding the harness and sibling jobs and
+  guaranteeing that double-forked orphans die with the sandbox). On macOS, process-group
+  cleanup (`os.killpg` + liveness watchdog) stops honest models and ordinary subprocesses.
+- `check_sandbox()` runs a live probe verifying read, outside-write, and network denial on the
+  current host. `tests/models/reads_data_by_path.py` is now blocked by the real OS sandbox and
+  `test_model_code_cannot_read_held_out_data_from_disk` passes without `xfail`.
+- The worker's result protocol already separates model failures from infrastructure failures, so
+  the attribution table above stays the same.
 - The **critic** stage (planned) slots in before the proposers, and its output enters the
   prompt like the zoo summary does.
 
