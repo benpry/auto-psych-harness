@@ -83,6 +83,9 @@ def test_the_resolved_config_serializes_to_plain_json(tmp_path):
         ({"budget_usd": -5.0}, "budget_usd"),
         ({"budget_usd": float("inf")}, "budget_usd"),
         ({"allow_agent_network_on_macos": "yes"}, "allow_agent_network_on_macos"),
+        ({"max_call_usd": 0}, "max_call_usd"),
+        ({"max_call_usd": True}, "max_call_usd"),
+        ({"max_call_usd": float("nan")}, "max_call_usd"),
         ({"prices": ["m"]}, "prices"),
         ({"prices": {"m": {"input_per_m": 1.0}}}, "output_per_m"),
         ({"prices": {"m": {"input_per_m": 1.0, "output_per_m": 2.0, "surprise": 1}}}, "surprise"),
@@ -157,3 +160,8 @@ def test_agent_network_opt_in_and_prices_defaults_and_overrides(tmp_path):
     assert cfg.allow_agent_network_on_macos is True
     assert cfg.prices == {"gemini-4-neon": {"input_per_m": 2.0, "output_per_m": 12.0, "cache_read_per_m": 0.5}}
     assert cfg.to_record()["prices"] == cfg.prices
+
+
+def test_max_call_usd_default_and_override(tmp_path):
+    assert load_config(write(tmp_path)).max_call_usd is None
+    assert load_config(write(tmp_path, max_call_usd=2)).max_call_usd == 2.0

@@ -511,8 +511,10 @@ def test_agent_network_policy_refuses_real_agents_on_macos_without_opt_in():
 
 
 def test_agent_network_policy_records_and_warns_when_macos_opt_in_is_set():
-    with pytest.warns(UserWarning, match="network"):
+    with pytest.warns(UserWarning, match="network") as caught:
         record = sandbox.agent_network_policy("codex", allow_agent_network_on_macos=True, platform="darwin")
+    message = str(caught[0].message)
+    assert "other processes" in message and "Linux" in message, message
     assert record == {
         "platform": "darwin",
         "allow_agent_network_on_macos": True,

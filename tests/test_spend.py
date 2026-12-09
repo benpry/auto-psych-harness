@@ -150,11 +150,38 @@ def test_require_priced_model_refuses_a_budgeted_run_on_an_unpriced_model():
         spend.require_priced_model("claude_code", None, budget_usd=5.0)  # the CLI's default model
     spend.require_priced_model("agy", "gemini-4-neon-high", budget_usd=None)  # no budget, nothing to enforce
     spend.require_priced_model("stub", None, budget_usd=5.0)  # stub agents cost nothing
-    spend.require_priced_model("claude_code", "claude-sonnet-4-6", budget_usd=5.0)
+    spend.require_priced_model("claude_code", "claude-sonnet-4-6", budget_usd=5.0, max_call_usd=1.0)
     spend.require_priced_model(
         "agy", "gemini-4-neon-high", budget_usd=5.0,
-        prices={"gemini-4-neon-high": ModelPrice(2.0, 12.0)},
+        prices={"gemini-4-neon-high": ModelPrice(2.0, 12.0)}, max_call_usd=1.0,
     )
+
+
+def test_a_budgeted_real_agent_needs_a_per_call_cost_bound():
+    """Until a call has cost something, the budget's estimate of the next call is max_call_usd."""
+    with pytest.raises(ValueError, match="max_call_usd"):
+        spend.require_priced_model("claude_code", "claude-sonnet-4-6", budget_usd=5.0)
+    spend.require_priced_model("stub", None, budget_usd=5.0)
+    spend.require_priced_model("claude_code", "claude-sonnet-4-6", budget_usd=None)
+
+
+def test_the_first_call_is_estimated_at_max_call_usd(tmp_path):
+    tracker = SpendTracker(tmp_path)
+    with pytest.raises(InfrastructureError, match="budget"):
+        tracker.check_budget(1.0, max_call_usd=2.0)
+    tracker.check_budget(1.0, max_call_usd=0.5)
+
+
+def test_calls_that_report_no_usage_are_charged_max_call_usd(tmp_path):
+    tracker = SpendTracker(tmp_path)
+    _record_cost(tracker, "c1", missing=True)  # a timeout, say
+    _record_cost(tracker, "c2", missing=True)
+    tracker.check_budget(1.0, max_call_usd=0.3)  # $0.60 + $0.30 fits
+    _record_cost(tracker, "c3", missing=True)
+    with pytest.raises(InfrastructureError, match="budget"):
+        tracker.check_budget(1.0, max_call_usd=0.3)  # $0.90 + $0.30 does not
+    with pytest.raises(InfrastructureError, match="budget"):
+        tracker.check_budget(0.01, max_call_usd=0.001)  # never counted as $0
 
 
 def test_spend_tracker_prices_unlisted_models_from_config_prices(tmp_path):
@@ -206,7 +233,7 @@ def _real_agent_cfg(tmp_path, **changes):
 
 
 def test_a_budgeted_run_on_an_unpriced_model_is_refused_before_it_starts(tmp_path):
-    cfg = _real_agent_cfg(tmp_path, budget_usd=5.0, allow_agent_network_on_macos=True,
+    cfg = _real_agent_cfg(tmp_path, budget_usd=5.0, allow_agent_network_on_macos=True, max_call_usd=1.0,
                           prices={"other-model": {"input_per_m": 1.0, "output_per_m": 2.0}})
     with pytest.raises(ValueError, match="gemini-4-neon-high"):
         Run(cfg, backend=None)
@@ -225,7 +252,7 @@ def test_the_run_prices_calls_from_the_config_and_records_the_agent_network_poli
     prices = {"gemini-4-neon-high": {"input_per_m": 2.0, "output_per_m": 12.0}}
     with pytest.warns(UserWarning) if sys.platform == "darwin" else _no_warning():
         opened = Run(_real_agent_cfg(tmp_path, budget_usd=5.0, allow_agent_network_on_macos=True,
-                                     prices=prices), backend=None)
+                                     max_call_usd=1.0, prices=prices), backend=None)
     assert opened.spend.prices == {"gemini-4-neon-high": ModelPrice(2.0, 12.0)}
     record = read_json(tmp_path / "run/run.json")["agent_network"]
     assert record == {"platform": sys.platform, "allow_agent_network_on_macos": True,
@@ -239,3 +266,21 @@ def _no_warning():
     import contextlib
 
     return contextlib.nullcontext()
+
+
+def test_a_budgeted_real_agent_without_max_call_usd_is_refused_before_it_starts(tmp_path):
+    prices = {"gemini-4-neon-high": {"input_per_m": 2.0, "output_per_m": 12.0}}
+    cfg = _real_agent_cfg(tmp_path, budget_usd=5.0, allow_agent_network_on_macos=True, prices=prices)
+    with pytest.raises(ValueError, match="max_call_usd"):
+        Run(cfg, backend=None)
+    assert not cfg.run_dir.exists()
+
+
+@pytest.mark.slow
+def test_the_loop_estimates_the_first_call_at_max_call_usd(tmp_path):
+    base = load_config(TOY / "config.yaml")
+    cfg = replace(base, run_dir=tmp_path / "run", budget_usd=0.50, max_call_usd=0.60)
+    backend = PricedStubBackend(StubAgentBackend(cfg.agent.options["proposals"]), cost_per_call=0.01)
+    with pytest.raises(InfrastructureError, match="budget"):
+        run(cfg, backend=backend)
+    assert backend.calls == []
