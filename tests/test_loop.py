@@ -446,6 +446,16 @@ def test_a_model_cannot_read_a_held_out_response_from_a_later_trials_history(cfg
     assert lockbox["score"] <= lockbox["n_trials"] * math.log(0.5) + 1e-6
 
 
+def test_a_task_can_bring_its_own_family(cfg):
+    ragged = replace(cfg, task=here("tests/tasks/ragged_choices/task.py"), rounds=1, slots=1,
+                     agent=replace(cfg.agent, options={"proposals": {}}))
+    summary = run(ragged, backend=StubAgentBackend({}))
+    assert ledger_by_call(ragged)["seed__uniform"]["outcome"] == "admitted"
+    assert summary["lockbox"]["seed__uniform"]["error"] is None
+    workspace = ragged.run_dir / "rounds/round_001/slot_0/workspace"
+    assert read_json(workspace / "workspace.json")["family"] == "stub_family:RAGGED"
+
+
 @pytest.mark.xfail(strict=True, reason="needs step-2 sandbox")
 def test_model_code_cannot_read_held_out_data_from_disk(cfg):
     proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/reads_data_by_path.py")}
