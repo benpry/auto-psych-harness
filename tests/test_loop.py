@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import pickle
 import re
 import threading
@@ -19,6 +20,8 @@ from auto_psych_harness import loop
 from auto_psych_harness.loop import run, slot_roles
 from auto_psych_harness.records import read_json, read_table
 from auto_psych_harness.task import load_task
+
+from conftest import LOGISTIC, within
 
 TOY = here("examples/toy_binary")
 TRUE, DUPLICATE, BROKEN = "round_001/slot_0", "round_001/slot_1", "round_001/slot_2"
@@ -232,11 +235,29 @@ def test_the_leak_detector_finds_each_held_out_split_on_its_own(cfg):
         assert not held_out_traces("nothing here: 0.5, 1, 0, -108.49", split)
 
 
-def crash_then_resume(cfg, monkeypatch, model, slot="round_002/slot_0"):
-    """Run with ``model`` proposed at ``slot``, stopping with the crash an older
-    harness had while gating it (after the agent's call finished); then resume
-    with the real gates. Returns the resumed summary and backend."""
-    proposals = {**cfg.agent.options["proposals"], slot: model}
+class WritesAt:
+    """Wraps a backend; for one call, ``make(path)`` creates the model file instead."""
+
+    name = "writes_at"
+
+    def __init__(self, inner, call_id, make):
+        self.inner, self.call_id, self.make = inner, call_id, make
+
+    def run(self, call):
+        if call.call_id == self.call_id:
+            self.make(call.workspace / call.model_filename)
+            return AgentOutcome(status="completed")
+        return self.inner.run(call)
+
+
+def crash_then_resume(cfg, monkeypatch, model=None, slot="round_002/slot_0", make=None):
+    """Run with ``model`` proposed at ``slot`` (or the file ``make(path)``
+    creates there), stopping with the crash an older harness had while gating
+    it (after the agent's call finished); then resume with the real gates.
+    Returns the resumed summary and backend."""
+    proposals = {**cfg.agent.options["proposals"], **({slot: model} if model else {})}
+    backend_for = (lambda: WritesAt(StubAgentBackend(proposals), slot, make)) if make else (
+        lambda: StubAgentBackend(proposals))
     original = loop.Run.evaluate
     entry_id = slot.replace("/", "__")
 
@@ -247,10 +268,10 @@ def crash_then_resume(cfg, monkeypatch, model, slot="round_002/slot_0"):
 
     monkeypatch.setattr(loop.Run, "evaluate", crash)
     with pytest.raises(OverflowError):
-        run(cfg, backend=StubAgentBackend(proposals))
+        run(cfg, backend=backend_for())
     assert (cfg.run_dir / "rounds" / slot / "agent.json").exists()
     monkeypatch.setattr(loop.Run, "evaluate", original)
-    backend = Recording(StubAgentBackend(proposals))
+    backend = Recording(backend_for())
     summary = run(cfg, backend=backend)
     assert slot not in backend.call_ids
     return summary, backend
@@ -273,6 +294,29 @@ def test_a_model_file_that_is_not_utf8_is_rejected_and_a_resumed_run_finishes(cf
     line = ledger_by_call(cfg)["round_002/slot_0"]
     assert line["outcome"] == "rejected" and "UTF-8" in line["reason"]
     assert summary["selected"] == "round_001__slot_0"
+
+
+def _unreadable(path):
+    path.write_text(LOGISTIC)
+    path.chmod(0)
+
+
+ODD_FILES = {
+    "deep expression (2 MB)": lambda p: p.write_text('"""h"""\nx = ' + "+".join(["1"] * 1_000_000) + "\n"),
+    "directory": lambda p: p.mkdir(),
+    "unreadable": _unreadable,
+    "fifo": lambda p: os.mkfifo(p),
+    "symlink to /dev/zero": lambda p: p.symlink_to("/dev/zero"),
+}
+
+
+@pytest.mark.parametrize("kind", list(ODD_FILES))
+def test_a_model_file_the_harness_cannot_read_is_rejected_and_a_resumed_run_finishes(cfg, monkeypatch, kind):
+    summary, _ = within(120, lambda: crash_then_resume(cfg, monkeypatch, make=ODD_FILES[kind]))
+    line = ledger_by_call(cfg)["round_002/slot_0"]
+    assert line["outcome"] == "rejected" and line["failure"] == "model", line
+    assert summary["selected"] == "round_001__slot_0"
+    assert (cfg.run_dir / "final/lockbox.json").exists()
 
 
 def test_a_candidate_that_stalls_midway_through_its_reply_is_rejected_and_a_resumed_run_finishes(cfg, monkeypatch):

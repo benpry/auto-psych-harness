@@ -1,3 +1,4 @@
+import threading
 import textwrap
 
 import numpy as np
@@ -41,3 +42,22 @@ def logistic_data():
 
 # A model file that is not UTF-8 text (a Latin-1 byte in a comment).
 NOT_UTF8 = b'"""Biased."""\n# caf\xe9\nimport numpy as np\n\nPARAMS = {}\n\n\ndef predict(params, context):\n    return np.full(len(context["x"]), 0.5)\n'
+
+
+def within(seconds, fn):
+    """``fn()``'s value, or a failed test if it takes longer than ``seconds``."""
+    out, errors = [], []
+
+    def target():
+        try:
+            out.append(fn())
+        except BaseException as exc:  # noqa: BLE001  (re-raised below)
+            errors.append(exc)
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    assert not thread.is_alive(), f"still blocked after {seconds} s"
+    if errors:
+        raise errors[0]
+    return out[0]

@@ -16,7 +16,7 @@ from pyprojroot import here
 from auto_psych_harness.errors import InfrastructureError
 from auto_psych_harness.worker import HELD_OUT_FAILURE, FitJob, run_job
 
-from conftest import LOGISTIC, NOT_UTF8
+from conftest import LOGISTIC, NOT_UTF8, within
 
 
 def job(path, data, **changes):
@@ -223,16 +223,6 @@ def test_a_model_over_its_time_limit_is_killed_with_its_children(write_model, lo
     assert result["status"] == "model_failure" and "time limit" in result["reason"]
     worker, grandchild = map(int, pids.read_text().split())
     assert wait_until(lambda: not pid_alive(worker) and not pid_alive(grandchild))
-
-
-def within(seconds, fn):
-    """``fn()``'s value, or a failed test if it takes longer than ``seconds``."""
-    out = []
-    thread = threading.Thread(target=lambda: out.append(fn()), daemon=True)
-    thread.start()
-    thread.join(seconds)
-    assert not thread.is_alive(), f"still blocked after {seconds} s"
-    return out[0]
 
 
 def test_a_reply_that_stalls_midway_is_cut_off_at_the_time_limit(logistic_data):
