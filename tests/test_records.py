@@ -50,3 +50,23 @@ def test_tables_round_trip_with_list_and_text_columns(tmp_path):
     assert back["message"].tolist() == df["message"].tolist()
     assert back["x"].tolist() == df["x"].tolist()
     assert back["y"].tolist() == [1, 0]
+
+
+def test_a_torn_final_jsonl_line_is_dropped_with_a_warning(tmp_path, caplog):
+    path = tmp_path / "ledger.jsonl"
+    append_jsonl(path, {"i": 1})
+    append_jsonl(path, {"i": 2})
+    with path.open("a") as f:
+        f.write('{"schema_version": 1, "i": ')  # the run was killed mid-append
+    with caplog.at_level("WARNING"):
+        assert [r["i"] for r in read_jsonl(path)] == [1, 2]
+    assert "torn" in caplog.text
+    append_jsonl(path, {"i": 3})  # appending after a torn line does not corrupt the file
+    assert [r["i"] for r in read_jsonl(path)] == [1, 2, 3]
+
+
+def test_a_corrupt_jsonl_line_before_the_last_raises(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    path.write_text('{"schema_version": 1, "i": 1}\n{"schema_version": 1, "i": \n{"schema_version": 1, "i": 3}\n')
+    with pytest.raises(ValueError, match="line 2"):
+        read_jsonl(path)
