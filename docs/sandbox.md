@@ -18,7 +18,7 @@ Linux sandbox is the reference. The macOS sandbox is weaker, and this page says 
 | Network | None (`--unshare-net`). | Shared with the host so the CLI reaches its API. With `network: false` the agent's shell runs under a seccomp filter (x86-64 only) that refuses `AF_INET`/`AF_INET6` sockets and `io_uring_setup`. |
 | IPC | Own IPC namespace (`--unshare-ipc`) and own `/dev/shm`: System V and POSIX IPC objects die with the job. | Same. |
 | Processes | Own PID namespace: cannot see or signal the harness or other jobs; every descendant dies with the sandbox. Own UTS namespace. | Same. |
-| Environment | Allowlist; no API keys. | Allowlist plus the backend's own credentials. |
+| Environment | Allowlist; no API keys. | Allowlist plus the backend's own variables by exact name (`BACKEND_ENV`: its API key or token, and what the harness sets for the CLI); no whole prefixes such as `CLAUDE_CODE_*`. |
 
 ## macOS (Seatbelt, `/usr/bin/sandbox-exec`)
 
@@ -30,7 +30,7 @@ Linux sandbox is the reference. The macOS sandbox is weaker, and this page says 
 | IPC | `(deny ipc-posix* ipc-sysv*)`: no POSIX shared memory or semaphores; no attaching to, reading or setting System V objects. | Same. |
 | User services | Denied lookups (`MACOS_DENIED_SERVICES`): preferences (`cfprefsd`, so no `defaults write`), the pasteboard, notifyd state, distributed notifications, LaunchServices registration. Spotlight answers only for files the sandbox may read. `launchctl setenv` is refused to sandboxed processes. | Same. The keychain service stays reachable, for logins. |
 | Processes | No PID namespace (see open channels). | Same. |
-| Environment | Allowlist; no API keys. | Allowlist plus the backend's own credentials. |
+| Environment | Allowlist; no API keys. | Allowlist plus the backend's own variables by exact name (`BACKEND_ENV`: its API key or token, and what the harness sets for the CLI); no whole prefixes such as `CLAUDE_CODE_*`. |
 
 ## CLI logins inside the sandbox
 
@@ -83,5 +83,3 @@ Caveats:
 - **Linux: agents' network.** Without `network: false` the agent's shell has the host's
   network; with it, only on x86-64 (the seccomp filter refuses to install elsewhere).
 - **Both: credentials** are readable by the agent's own tool commands (above).
-- **Both: the environment allowlist** passes every `CLAUDE_CODE_*` and `ANTHROPIC_*`
-  variable to a Claude agent, including ones a host app sets for its own session.

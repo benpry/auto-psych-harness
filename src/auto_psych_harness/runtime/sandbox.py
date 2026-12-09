@@ -150,32 +150,32 @@ AGENT_ENV_NAMES = WORKER_ENV_NAMES | frozenset(
 )
 AGENT_ENV_PREFIXES = ("LC_", "XDG_")
 
-# Backend-specific credentials/config: (exact names, prefixes).
-BACKEND_ENV: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
-    "claude_code": (
-        frozenset({"DISABLE_AUTOUPDATER", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"}),
-        ("CLAUDE_CODE_", "ANTHROPIC_"),
+# Backend-specific variables, by exact name only: a host app's own session variables (Claude
+# Code sets ``CLAUDE_CODE_*`` for itself) must not reach a nested agent. Each list holds the
+# CLI's login (API key or token) and the variables the harness itself sets for that CLI
+# (``CliAgentBackend._prepare_env``); ``CODEX_HOME`` says where codex keeps its login.
+BACKEND_ENV: dict[str, frozenset[str]] = {
+    "claude_code": frozenset(
+        {
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "DISABLE_AUTOUPDATER",
+            "CLAUDE_CODE_SHELL",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        }
     ),
-    "codex": (
-        frozenset({"OPENAI_API_KEY"}),
-        ("CODEX_",),
-    ),
-    "agy": (
-        frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "AGY_API_KEY"}),
-        ("AGY_", "ANTIGRAVITY_"),
-    ),
-    "opencode": (
-        frozenset(
-            {
-                "GOOGLE_API_KEY",
-                "GEMINI_API_KEY",
-                "GOOGLE_GENERATIVE_AI_API_KEY",
-                "ANTHROPIC_API_KEY",
-                "OPENAI_API_KEY",
-                "OPENROUTER_API_KEY",
-            }
-        ),
-        ("OPENCODE_",),
+    "codex": frozenset({"OPENAI_API_KEY", "CODEX_HOME"}),
+    "agy": frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "AGY_API_KEY"}),
+    "opencode": frozenset(
+        {
+            "GOOGLE_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_GENERATIVE_AI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OPENCODE_PERMISSION",
+        }
     ),
 }
 
@@ -198,18 +198,17 @@ def worker_environment(env: Mapping[str, str]) -> dict[str, str]:
 
 
 def agent_environment(env: Mapping[str, str], backend: str) -> dict[str, str]:
-    """Scrubbed environment allowlist for a coding agent of ``backend``."""
+    """Scrubbed environment allowlist for a coding agent of ``backend``: the shared names and
+    prefixes, plus that backend's own variables by exact name (:data:`BACKEND_ENV`)."""
     if backend not in BACKEND_ENV:
         raise ValueError(
             f"No environment allowlist for backend {backend!r}; known: {sorted(BACKEND_ENV)}"
         )
-    names, prefixes = BACKEND_ENV[backend]
+    names = BACKEND_ENV[backend]
     return {
         k: v
         for k, v in env.items()
-        if k in AGENT_ENV_NAMES
-        or k in names
-        or k.startswith(AGENT_ENV_PREFIXES + prefixes)
+        if k in AGENT_ENV_NAMES or k in names or k.startswith(AGENT_ENV_PREFIXES)
     }
 
 
