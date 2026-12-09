@@ -133,3 +133,34 @@ def test_the_cli_runs_such_a_task_and_check_model_works_without_the_task_dir(tmp
                            cwd=tmp_path)
     assert check.returncode == 0, check.stdout + check.stderr
     assert "passed" in check.stdout
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="needs an OS sandbox")
+def test_check_model_runs_inside_the_agent_sandbox(tmp_path):
+    """An agent's tool shell runs ``auto-psych-harness check-model`` in the agent's sandbox: it
+    imports the installed package and the workspace's ``task_code/``, while the task directory
+    and the run directory (both blocked, as the loop blocks them) stay unreadable."""
+    from auto_psych_harness.runtime.sandbox import remove_private_home, wrap_agent_command
+
+    task_dir = tmp_path / "task"
+    shutil.copytree(LOCAL, task_dir)
+    raw = yaml.safe_load((TOY / "config.yaml").read_text())
+    raw.update(run_dir=str(tmp_path / "run"), task=str(task_dir / "task.py"), rounds=1, slots=1)
+    raw["agent"]["options"]["proposals"] = {"round_001/slot_0": str(write(tmp_path, "steep.py", STEEP))}
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(raw))
+    result = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    workspace = tmp_path / "run/rounds/round_001/slot_0/workspace"
+    peek = "import sys; open(sys.argv[1]).read(); print('READ-TASK-DATA')"
+    for argv, expect in (([str(CLI), "check-model", "--workspace", "."], "passed"),
+                         ([sys.executable, "-c", peek, str(task_dir / "data.csv")], None)):
+        cmd, env = wrap_agent_command(argv, backend="claude_code", workspace=workspace,
+                                      agent_dir=workspace.parent, blocked_paths=(task_dir, tmp_path / "run"))
+        out = subprocess.run(cmd, env=env, cwd=workspace, capture_output=True, text=True, timeout=300)
+        remove_private_home(workspace.parent)
+        if expect:
+            assert out.returncode == 0 and expect in out.stdout, out.stdout + out.stderr[-2000:]
+        else:
+            assert out.returncode != 0 and "READ-TASK-DATA" not in out.stdout, out.stdout
