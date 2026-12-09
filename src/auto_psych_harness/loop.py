@@ -73,6 +73,7 @@ SEED_PREFIX = "seed__"
 SELECTION_RULE = "highest summed log-likelihood on the hidden split"
 UNFINISHED = "the model's evaluation did not finish: the run stopped while gating it"
 UNFINISHED_TYPE = "Unfinished"
+MAX_ATTEMPTS = 2   # evaluations of one model that may start; after that, an unfinished one is final
 
 
 def slot_roles(n_slots: int) -> list[str]:
@@ -103,10 +104,11 @@ class Evaluation:
     detail: str = ""
     error_type: str | None = None   # the exception class, when model code raised
     source: bytes | None = None     # the model file's bytes, as read once and evaluated
+    attempts: int = 1               # evaluations started, counting runs that stopped mid-way
 
     def to_record(self) -> dict:
         return {"admitted": self.admitted, "reason": self.reason, "detail": self.detail,
-                "error_type": self.error_type, "hypothesis": self.hypothesis, "heldout_score": self.fit.score if self.fit else None}
+                "error_type": self.error_type, "attempts": self.attempts, "hypothesis": self.hypothesis, "heldout_score": self.fit.score if self.fit else None}
 
 
 class Run:
@@ -239,6 +241,7 @@ class Run:
         self.ledger.append({
             **where,
             "outcome": "admitted" if ev.admitted else "rejected",
+            "attempts": ev.attempts,
             "failure": None if ev.admitted else "model",
             "reason": ev.reason,
             "detail": ev.detail,
@@ -252,7 +255,11 @@ class Run:
     def seed_zoo(self) -> None:
         """Admit the task's seeds through the candidates' gates. If every seed
         fails with the same exception type, the likelier culprit is the task
-        (a context missing a key, say), so that raises ``InfrastructureError``."""
+        (a context missing a key, say), so that raises ``InfrastructureError``.
+        Each seed's evaluation is marked in ``seeding/`` while it runs, with
+        the attempt count; a seed whose evaluation has started
+        ``MAX_ATTEMPTS`` times without finishing raises
+        ``InfrastructureError`` (seeds are trusted, so it is not rejected)."""
         done = self.dir / "seeding_complete.json"
         if done.exists():
             return
@@ -262,7 +269,19 @@ class Run:
         error_types = []
         for name, path in sorted(seeds.items()):
             entry_id = f"{SEED_PREFIX}{name}"
-            ev = self.evaluate(Path(path).resolve(), entry_id)
+            marker = self.dir / "seeding" / f"{entry_id}.evaluating.json"
+            started = read_json(marker)["attempts"] if marker.exists() else 0
+            if started >= MAX_ATTEMPTS:
+                raise InfrastructureError(
+                    f"{entry_id}'s evaluation did not finish in {started} attempts; a seed is trusted, so "
+                    f"check the task, the seed and the machine (remove {marker} to try again)")
+            write_json(marker, {"entry_id": entry_id, "attempts": started + 1})
+            try:
+                ev = replace(self.evaluate(Path(path).resolve(), entry_id), attempts=started + 1)
+            except InfrastructureError:
+                marker.unlink()
+                raise
+            marker.unlink()
             self._settle(ev, entry_id, {"round": 0, "call_id": entry_id, "role": "seed", "lens": None})
             error_types.append(None if ev.admitted else ev.error_type)
         if error_types and len(set(error_types)) == 1 and error_types[0] is not None:
@@ -341,13 +360,14 @@ class Run:
 
     def _attempt(self, adir: Path, call_id: str, prompt: str, entry_id: str, previous: bytes | None) -> Evaluation:
         """One agent call (unless its ``agent.json`` boundary exists) and its
-        gates. ``evaluating.json`` is written before the gates and
-        ``evaluation.json`` after them; a resumed run that finds the first
-        without the second, or with a second that records an unfinished
-        evaluation, rejects the candidate again without running it
-        (``_unfinished``). Only an
-        ``InfrastructureError`` removes the marker, so a candidate whose
-        evaluation the user interrupts is rejected too."""
+        gates. ``evaluating.json`` (with the attempt count) is written before
+        the gates and ``evaluation.json`` after them. A resumed run that finds
+        the first without the second gates the model again, once: an
+        interruption (Ctrl-C, preemption, a time limit) costs one attempt. If
+        ``MAX_ATTEMPTS`` evaluations have started and none finished, the model
+        may be killing the harness, so the candidate is rejected without
+        running it (``_unfinished``), and stays rejected on later resumes.
+        An ``InfrastructureError`` removes the marker."""
         workspace = adir / "workspace"
         if not (adir / "agent.json").exists():
             shutil.rmtree(adir, ignore_errors=True)
@@ -362,13 +382,17 @@ class Run:
             write_json(adir / "agent.json", {"call_id": call_id, **outcome.to_record()})
         model_path = workspace.absolute() / self.contract.model_filename
         marker, done = adir / "evaluating.json", adir / "evaluation.json"
-        if marker.exists() and (not done.exists() or read_json(done)["error_type"] == UNFINISHED_TYPE):
-            ev = self._unfinished(model_path)
+        stopped = marker.exists() and not done.exists()
+        started = read_json(marker).get("attempts", 1) if stopped else 0
+        if done.exists() and read_json(done)["error_type"] == UNFINISHED_TYPE:
+            ev = replace(self._unfinished(model_path), attempts=read_json(done)["attempts"])
+        elif started >= MAX_ATTEMPTS:
+            ev = replace(self._unfinished(model_path), attempts=started)
         else:
             done.unlink(missing_ok=True)
-            write_json(marker, {"call_id": call_id})
+            write_json(marker, {"call_id": call_id, "attempts": started + 1})
             try:
-                ev = self.evaluate(model_path, entry_id)
+                ev = replace(self.evaluate(model_path, entry_id), attempts=started + 1)
             except InfrastructureError:
                 marker.unlink()  # the harness's failure: gate this model again on resume
                 raise
