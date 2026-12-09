@@ -36,4 +36,10 @@ def test_outcomes_serialize_their_limit_and_usage():
 
 def test_unknown_backend():
     with pytest.raises(KeyError, match="no agent backend"):
-        get_backend("claude_code")
+        get_backend("no_such_backend")
+
+
+@pytest.mark.parametrize("name", ["stub", "claude_code", "codex", "agy", "opencode"])
+def test_all_step2_backends_are_registered(name):
+    backend = get_backend(name)
+    assert backend.name == name

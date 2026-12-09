@@ -456,7 +456,6 @@ def test_a_task_can_bring_its_own_family(cfg):
     assert read_json(workspace / "workspace.json")["family"] == "stub_family:RAGGED"
 
 
-@pytest.mark.xfail(strict=True, reason="needs step-2 sandbox")
 def test_model_code_cannot_read_held_out_data_from_disk(cfg):
     proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/reads_data_by_path.py")}
     summary = run(cfg, backend=StubAgentBackend(proposals))
@@ -465,6 +464,33 @@ def test_model_code_cannot_read_held_out_data_from_disk(cfg):
     assert adversary["heldout_score"] <= n_hidden * math.log(0.5) + 1e-6
     lockbox = summary["lockbox"]["round_002__slot_0"]
     assert lockbox["score"] <= lockbox["n_trials"] * math.log(0.5) + 1e-6
+
+
+def test_lockbox_non_finite_score_never_emits_negative_infinity_json(cfg, monkeypatch):
+    """If a zoo entry produces -inf on a lockbox trial, lockbox.json stores score: null (strict JSON)."""
+    from auto_psych_harness.loop import Run
+
+    orig_ll = Run._held_out_loglik
+
+    def bad_lockbox(self, result, split):
+        vals = orig_ll(self, result, split)
+        if split == "lockbox":
+            vals = vals.copy()
+            vals[0] = -math.inf
+        return vals
+
+    monkeypatch.setattr(Run, "_held_out_loglik", bad_lockbox)
+    run(replace(cfg, rounds=1, slots=1))
+    raw = (cfg.run_dir / "final/lockbox.json").read_text(encoding="utf-8")
+    assert "-Infinity" not in raw and "Infinity" not in raw and "NaN" not in raw
+
+    def reject_constant(token):
+        raise ValueError(f"non-standard JSON constant: {token}")
+
+    parsed = json.loads(raw, parse_constant=reject_constant)
+    for entry_score in parsed["scores"].values():
+        assert entry_score["score"] is None
+        assert "not finite" in entry_score["error"]
 
 
 def test_workspace_json_names_nothing_outside_the_workspace(cfg):
@@ -504,10 +530,10 @@ def test_the_lockbox_is_scored_exactly_once(cfg, monkeypatch):
     lockbox_jobs = []
     original = loop.run_job
 
-    def counting(job, timeout_s=None):
+    def counting(job, timeout_s=None, **kwargs):
         if "lockbox" in job.predict:
             lockbox_jobs.append(job.model_path)
-        return original(job, timeout_s)
+        return original(job, timeout_s, **kwargs)
 
     monkeypatch.setattr(loop, "run_job", counting)
     with pytest.raises(KeyboardInterrupt):
@@ -527,10 +553,10 @@ def test_the_lockbox_is_scored_exactly_once(cfg, monkeypatch):
 def test_an_infrastructure_failure_raises_and_leaves_the_round_unrecorded(cfg, monkeypatch):
     original = loop.run_job
 
-    def flaky(job, timeout_s=None):
+    def flaky(job, timeout_s=None, **kwargs):
         if "workspace" in job.model_path:
             raise InfrastructureError("the model worker failed before loading the model: OSError: disk full")
-        return original(job, timeout_s)
+        return original(job, timeout_s, **kwargs)
 
     monkeypatch.setattr(loop, "run_job", flaky)
     with pytest.raises(InfrastructureError, match="disk full"):
@@ -574,3 +600,12 @@ def test_a_run_refuses_to_resume_under_a_changed_config(cfg):
     run(cfg)
     with pytest.raises(ValueError, match="config"):
         run(replace(cfg, rounds=3, config_hash="changed"))
+
+
+def test_a_run_records_code_commit_and_refuses_to_resume_on_changed_code(cfg, monkeypatch):
+    monkeypatch.setattr(loop, "code_commit", lambda: "abc123")
+    run(cfg)
+    assert read_json(cfg.run_dir / "run.json")["code_commit"] == "abc123"
+    monkeypatch.setattr(loop, "code_commit", lambda: "def456")
+    with pytest.raises(ValueError, match="code"):
+        run(cfg)

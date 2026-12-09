@@ -14,10 +14,11 @@ TOY = here("examples/toy_binary")
 CLI = Path(sys.executable).parent / "auto-psych-harness"
 
 
-def toy_config(tmp_path, proposals=None):
+def toy_config(tmp_path, proposals=None, *, sandbox=True):
     raw = yaml.safe_load((TOY / "config.yaml").read_text())
     raw["run_dir"] = str(tmp_path / "run")
     raw["task"] = str(TOY / "task.py")
+    raw["sandbox"] = sandbox
     raw["agent"]["options"]["proposals"] = {k: str(TOY / v) for k, v in raw["agent"]["options"]["proposals"].items()}
     raw["agent"]["options"]["proposals"].update({k: str(v) for k, v in (proposals or {}).items()})
     path = tmp_path / "config.yaml"
@@ -56,7 +57,7 @@ def test_check_model_fails_a_model_file_that_is_not_utf8(tmp_path, capsys):
 
 
 def test_a_model_that_kills_the_harness_is_rejected_when_the_run_resumes(tmp_path):
-    config = toy_config(tmp_path, {"round_002/slot_0": here("tests/models/kills_harness.py")})
+    config = toy_config(tmp_path, {"round_002/slot_0": here("tests/models/kills_harness.py")}, sandbox=False)
     # An unfinished evaluation is re-run once, so the model kills the harness twice; then the
     # stub's repair call leaves the same model in place, which kills it twice more.
     for attempt in range(4):
@@ -112,7 +113,7 @@ def predict(params, context):
 def test_a_zoo_model_that_kills_the_harness_during_the_lockbox_is_left_unscored(tmp_path):
     model = tmp_path / "late_killer.py"
     model.write_text(KILLS_HARNESS_AFTER_ADMISSION.format(counter=str(tmp_path / "jobs.txt")))
-    config = toy_config(tmp_path, {"round_002/slot_0": model})
+    config = toy_config(tmp_path, {"round_002/slot_0": model}, sandbox=False)
     for attempt in range(2):
         killed = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, timeout=300)
         assert killed.returncode == -signal.SIGKILL, (attempt, killed.stderr)

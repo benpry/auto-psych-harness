@@ -44,6 +44,7 @@ backends replace the stub.
 from __future__ import annotations
 
 import hashlib
+import math
 import pickle
 import shutil
 from dataclasses import dataclass, replace
@@ -64,6 +65,8 @@ from auto_psych_harness.modelfile import ModelFile, read_model_file
 from auto_psych_harness.prompts import ledger_digest, proposer_prompt, role_brief, zoo_table
 from auto_psych_harness.ranking import duplicate_of, rank
 from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
+from auto_psych_harness.runtime.provenance import code_commit
+from auto_psych_harness.runtime.spend import SpendTracker
 from auto_psych_harness.split import split_groups
 from auto_psych_harness.task import load_task, model_data, reveal_steps
 from auto_psych_harness.worker import FitJob, run_job
@@ -122,9 +125,17 @@ class Run:
         self.task = load_task(cfg.task)
         self.contract = get_contract(cfg.contract)
         self.family = get_family(self.task.family)
-        self.backend = backend or get_backend(cfg.agent.backend, **cfg.agent.options)
+        if backend is not None:
+            self.backend = backend
+        else:
+            agent_opts = dict(cfg.agent.options)
+            if cfg.agent.backend != "stub":
+                agent_opts.setdefault("sandbox", cfg.sandbox)
+                agent_opts.setdefault("blocked_paths", (cfg.task.parent, self.dir))
+            self.backend = get_backend(cfg.agent.backend, **agent_opts)
         self.zoo = Zoo(self.dir / "zoo")
         self.ledger = Ledger(self.dir / "ledger.jsonl")
+        self.spend = SpendTracker(self.dir)
         self._open()
 
     # -- opening -----------------------------------------------------------
@@ -137,12 +148,18 @@ class Run:
         assignment = split_groups(groups, (split.visible, split.hidden, split.lockbox), split.seed,
                                   split.lockbox_seed)
         manifest_path = self.dir / "run.json"
+        current_commit = code_commit()
         if manifest_path.exists():
             manifest = read_json(manifest_path)
             if manifest["config_hash"] != self.cfg.config_hash:
                 raise ValueError(f"{self.dir} was started under a different config; use a new run_dir")
             if manifest["data_hash"] != data_hash:
                 raise ValueError(f"{self.dir} was started on different data; use a new run_dir")
+            if manifest.get("code_commit") != current_commit:
+                raise ValueError(
+                    f"{self.dir} was started under a different code commit "
+                    f"({manifest.get('code_commit')!r} != {current_commit!r}); use a new run_dir"
+                )
         else:
             write_json(self.dir / "split.json", {"groups": assignment})
             write_json(manifest_path, {
@@ -150,12 +167,14 @@ class Run:
                 "config": self.cfg.to_record(),
                 "config_hash": self.cfg.config_hash,
                 "data_hash": data_hash,
+                "code_commit": current_commit,
                 "task": self.task.name,
                 "contract": self.contract.name,
                 "family": self.task.family,
                 "fitter": self.cfg.fitter.name,
                 "split_sizes": {s: sum(v == s for v in assignment.values()) for s in ("visible", "hidden", "lockbox")},
                 "harness_version": version("auto-psych-harness"),
+                "spend": self.spend.summary(),
             })
         which = groups.map(assignment)
         rows = {s: df[which == s].reset_index(drop=True) for s in ("visible", "hidden", "lockbox")}
@@ -179,7 +198,8 @@ class Run:
             fitter=self.cfg.fitter.name, fitter_options=dict(self.cfg.fitter.options),
             seed=derived_seed(self.cfg.split.seed, entry_id), train=self.data["visible"],
             predict={split: self.steps[split]}, params=params, model_file=model_file,
-        ), timeout_s=None if entry_id.startswith(SEED_PREFIX) else self.cfg.model_timeout_s)
+        ), timeout_s=None if entry_id.startswith(SEED_PREFIX) else self.cfg.model_timeout_s,
+            sandbox=self.cfg.sandbox, blocked_paths=(self.cfg.task.parent, self.dir))
 
     def _held_out_loglik(self, result: dict, split: str) -> np.ndarray:
         """Score the worker's predictions for ``split`` here, where the responses are."""
@@ -373,6 +393,7 @@ class Run:
         An ``InfrastructureError`` removes the marker."""
         workspace = adir / "workspace"
         if not (adir / "agent.json").exists():
+            self.spend.check_budget(self.cfg.budget_usd)
             shutil.rmtree(adir, ignore_errors=True)
             self._prepare_workspace(workspace, previous)
             write_text_atomic(adir / "prompt.md", prompt)
@@ -381,6 +402,7 @@ class Run:
                 model_filename=self.contract.model_filename, model=self.cfg.agent.model,
                 timeout_s=self.cfg.agent.timeout_s,
             ))
+            self._record_spend(call_id, outcome)
             self._check_outcome(call_id, outcome)
             write_json(adir / "agent.json", {"call_id": call_id, **outcome.to_record()})
         model_path = workspace.absolute() / self.contract.model_filename
@@ -414,6 +436,20 @@ class Run:
         return Evaluation(False, UNFINISHED, model_file.docstring if model_file else "",
                           detail="an earlier run stopped while evaluating this model", error_type=UNFINISHED_TYPE,
                           source=model_file.source if model_file else None)
+
+    def _record_spend(self, call_id: str, outcome: AgentOutcome) -> None:
+        self.spend.record(
+            call_id=call_id,
+            backend=self.backend.name,
+            model=self.cfg.agent.model,
+            status=outcome.status,
+            usage=outcome.usage,
+        )
+        manifest_path = self.dir / "run.json"
+        if manifest_path.exists():
+            manifest = read_json(manifest_path)
+            manifest["spend"] = self.spend.summary()
+            write_json(manifest_path, manifest)
 
     @staticmethod
     def _check_outcome(call_id: str, outcome: AgentOutcome) -> None:
@@ -504,9 +540,12 @@ class Run:
         if result["status"] == "model_failure":
             return {"score": None, "error": result["reason"]}
         try:
-            return {"score": float(self._held_out_loglik(result, "lockbox").sum()), "error": None}
+            score = float(self._held_out_loglik(result, "lockbox").sum())
         except ContractViolation:
             return {"score": None, "error": "its predictions for lockbox trials are invalid"}
+        if not math.isfinite(score):
+            return {"score": None, "error": "the lockbox log-likelihood is not finite"}
+        return {"score": score, "error": None}
 
 def run(cfg: RunConfig, backend: AgentBackend | None = None) -> dict[str, Any]:
     """Run (or resume) the loop described by ``cfg``; return the selected

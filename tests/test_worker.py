@@ -35,7 +35,7 @@ def job(path, data, **changes):
 def test_a_job_fits_in_a_child_process_and_returns_float_predictions(write_model, logistic_data, tmp_path):
     marker = tmp_path / "pid.txt"
     source = LOGISTIC + f'\nimport os\nopen({str(marker)!r}, "w").write(str(os.getpid()))\n'
-    result = run_job(job(write_model(source), logistic_data))
+    result = run_job(job(write_model(source), logistic_data), sandbox=False)
     assert result["status"] == "ok"
     assert int(marker.read_text()) != os.getpid()
     assert abs(result["params"]["beta"] - 2.0) < 0.6
@@ -230,7 +230,7 @@ def test_held_out_contexts_reach_the_worker_only_after_its_fit_is_reported(write
     marker = tmp_path / "seen.jsonl"
     held_out = {"x": np.arange(7) + 1000.5}
     result = run_job(job(write_model(LOOKS_FOR_HELD_OUT.format(marker=str(marker))), logistic_data,
-                         predict={"hidden": one_step(held_out, 7)}))
+                         predict={"hidden": one_step(held_out, 7)}), sandbox=False)
     calls = [json.loads(line) for line in marker.read_text().splitlines()]
     assert [seen for n, seen in calls if n != 7] and not any(seen for n, seen in calls if n != 7)
     assert result["status"] == "model_failure"
@@ -297,7 +297,7 @@ def predict(params, context):
 def test_a_model_over_its_time_limit_is_killed_with_its_children(write_model, logistic_data, tmp_path):
     pids = tmp_path / "pids.txt"
     start = time.monotonic()
-    result = run_job(job(write_model(HANGS.format(pids=str(pids))), logistic_data), timeout_s=2)
+    result = run_job(job(write_model(HANGS.format(pids=str(pids))), logistic_data), timeout_s=2, sandbox=False)
     assert time.monotonic() - start < 30
     assert result["status"] == "model_failure" and "time limit" in result["reason"]
     worker, grandchild = map(int, pids.read_text().split())
@@ -335,7 +335,7 @@ def predict(params, context):
 
 def test_subprocesses_die_when_a_job_returns(write_model, logistic_data, tmp_path):
     pids = tmp_path / "pids.txt"
-    result = run_job(job(write_model(LEAVES_A_CHILD.format(pids=str(pids))), logistic_data))
+    result = run_job(job(write_model(LEAVES_A_CHILD.format(pids=str(pids))), logistic_data), sandbox=False)
     assert result["status"] == "model_failure"
     grandchild = int(pids.read_text())
     assert wait_until(lambda: not pid_alive(grandchild), timeout=10)
@@ -370,7 +370,7 @@ def test_each_job_is_a_fresh_child_of_the_harness(write_model, logistic_data, tm
     parents = tmp_path / "parents.txt"
     src = LOGISTIC + f"\nimport os\nopen({str(parents)!r}, 'a').write(f'{{os.getppid()}}\\n')\n"
     for _ in range(2):
-        run_job(job(write_model(src), logistic_data))
+        run_job(job(write_model(src), logistic_data), sandbox=False)
     assert [int(p) for p in parents.read_text().split()] == [os.getpid(), os.getpid()]
 
 
@@ -378,7 +378,7 @@ def test_a_worker_that_does_not_start_in_time_is_infrastructure(write_model, log
     from auto_psych_harness import worker
 
     monkeypatch.setattr(worker, "START_TIMEOUT_S", 1.0)
-    monkeypatch.setattr(worker._CONTEXT.Process, "start", lambda self: time.sleep(30))
+    monkeypatch.setattr(worker, "_spawn_worker", lambda *a, **k: time.sleep(30))
     with pytest.raises(InfrastructureError, match="did not start"):
         within(15, lambda: run_job(job(write_model(LOGISTIC), logistic_data)))
 
@@ -396,7 +396,7 @@ if __name__ == "__main__":
     data = ModelData({{"x": np.zeros(4)}}, np.array([0, 1, 0, 1]), np.array(["a", "a", "b", "b"]))
     run_job(FitJob(model_path={str(model)!r}, contract="predictive", family="bernoulli", fitter="mle",
                    fitter_options={{}}, seed=0, train=data,
-                   predict={{"hidden": [Step(data.context, 4, np.arange(4))]}}))
+                   predict={{"hidden": [Step(data.context, 4, np.arange(4))]}}), sandbox=False)
 """)
     harness = subprocess.Popen([sys.executable, str(script)])
     try:
@@ -416,9 +416,75 @@ import json, os
 json.dump({{"cwd": os.getcwd(), "files": sorted(os.listdir()), "file": __file__}}, open({str(marker)!r}, "w"))
 """
     path = write_model(src)
-    assert run_job(job(path, logistic_data))["status"] == "ok"
+    assert run_job(job(path, logistic_data), sandbox=False)["status"] == "ok"
     where = json.loads(marker.read_text())
     assert where["files"] == ["model.py"]
     assert Path(where["file"]).parent == Path(where["cwd"])
     assert str(path.parent) not in where["cwd"] and str(path.parent) not in where["file"]
     assert not Path(where["cwd"]).exists()  # removed afterwards
+
+
+def test_sandboxed_worker_blocks_blocked_reads_outside_writes_and_network(write_model, logistic_data, tmp_path):
+    secret_dir = tmp_path / "secret"
+    secret_dir.mkdir()
+    secret_file = secret_dir / "data.csv"
+    secret_file.write_text("x,choice\n1.0,1\n")
+    outside_file = tmp_path / "escape.txt"
+    src = f'''"""Checks sandbox boundaries inside the worker."""
+import socket
+from pathlib import Path
+import numpy as np
+
+PARAMS = {{}}
+
+def predict(params, context):
+    # Reading blocked path must raise PermissionError
+    try:
+        Path({str(secret_file)!r}).read_text()
+        raise RuntimeError("READ_LEAKED")
+    except OSError:
+        pass
+    # Writing outside worker temp dir must raise PermissionError
+    try:
+        Path({str(outside_file)!r}).write_text("leaked")
+        raise RuntimeError("WRITE_LEAKED")
+    except OSError:
+        pass
+    # Outbound network must fail
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(2)
+        s.connect(("1.1.1.1", 80))
+        raise RuntimeError("NET_LEAKED")
+    except OSError:
+        pass
+    return np.full(len(context["x"]), 0.5)
+'''
+    result = run_job(job(write_model(src), logistic_data), sandbox=True, blocked_paths=[secret_dir])
+    assert result["status"] == "ok", result
+    assert not outside_file.exists()
+
+
+def test_worker_resolves_relative_cwd_family_import_before_chdir(write_model, logistic_data, tmp_path, monkeypatch):
+    fam_file = tmp_path / "cwd_local_family.py"
+    fam_file.write_text(
+        "from auto_psych_harness.families import get_family\n"
+        'LOCAL = get_family("bernoulli")\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend("")
+    result = run_job(
+        job(write_model(LOGISTIC), logistic_data, family="cwd_local_family:LOCAL"),
+        sandbox=True,
+    )
+    assert result["status"] == "ok", result
+
+
+def test_plugin_import_paths_skips_cwd_for_builtin_plugins(write_model, logistic_data, tmp_path, monkeypatch):
+    from auto_psych_harness.worker import _plugin_import_paths
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend("")
+    paths = _plugin_import_paths(job(write_model(LOGISTIC), logistic_data), blocked=())
+    assert paths == []

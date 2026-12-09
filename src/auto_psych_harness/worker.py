@@ -1,15 +1,15 @@
-"""Run a model's code in a child process that never sees held-out responses.
+"""Run a model's code in a sandboxed child process that never sees held-out responses.
 
 The invariant: **when model code predicts a held-out trial, it has seen only
 the visible data and the contexts of held-out trials at the same or an
 earlier step** (which the task built from responses of earlier steps of
 their own groups); never the response of that trial or of a later one. The
-harness process loads no model code. For each evaluation it starts a child
-(``run_job``): a fresh interpreter spawned by the harness itself, which
-inherits none of the harness's memory and shares no process (no fork
-server) with other jobs. Starting it and its handshake must finish within
-``START_TIMEOUT_S``, or the harness raises ``InfrastructureError``. The
-child works in two phases.
+harness process loads no model code. For each evaluation it starts a fresh
+Python subprocess (``run_job``) wrapped in the OS sandbox (Linux ``bwrap``
+with mount/PID/network namespaces; macOS ``sandbox-exec`` Seatbelt with
+network, blocked-read, and outside-write denial). Starting it and its
+handshake must finish within ``START_TIMEOUT_S``, or the harness raises
+``InfrastructureError``. The child works in two phases.
 
 - **Phase 1 (visible).** The child gets only the visible rows, with their
   responses. It validates the model, fits it (or takes given parameters) and
@@ -26,65 +26,45 @@ child works in two phases.
   ``1`` and then exactly the little-endian float64 values the family's
   ``prediction_sizes`` asks for (the harness computes them from the
   context; one per trial for ``bernoulli``). Only then does the harness send
-  step t + 1, whose contexts may hold step t's responses. So when the model
-  predicts a held-out trial it has seen the visible data, and the contexts
-  of held-out trials at the same or earlier steps; never the response of a
-  trial at that step or a later one. Anything else (an error, a wrong size,
-  death, the time limit) rejects the candidate with the fixed reason
-  ``HELD_OUT_FAILURE``. Nothing the model makes in phase 2 except its
-  predictions, which the harness scores, can reach an agent, so model code
-  cannot spell held-out contexts into a reason, a parameter name or a note.
+  step t + 1, whose contexts may hold step t's responses. Anything else (an
+  error, a wrong size, death, the time limit) rejects the candidate with the
+  fixed reason ``HELD_OUT_FAILURE``.
 
 **Attribution follows a handshake.** Before any model code is imported, the
 child starts its own process group, starts a thread that kills it if the
-harness dies, builds the contract, family and fitter, and sends ``ready``.
-Model code cannot forge that message, because it has not been loaded yet.
-
-- A worker that fails to start or to hand-shake is ``InfrastructureError``.
-- After the handshake, anything that goes wrong is the model's failure:
-  dying (an exit, a signal, running out of memory), not delivering a whole
-  reply within ``timeout_s`` (the deadline bounds the read itself, so a reply
-  that stalls midway is cut off), announcing a reply larger than
-  ``fit_reply_cap`` (which grows with the visible predictions), a phase-1
-  reply that is not JSON of the exact shape (the declared parameters as
-  finite floats, the visible predictions as exactly as many floats as their
-  sizes add up to) or that nests so deeply that parsing it overflows, or reporting
-  ``error``, which the model could forge. The candidate is rejected with a
-  generic reason and an ``error_type`` naming the kind of failure. If a
-  harness bug makes every model fail this way, the seeds all fail alike, and
-  the loop's seed rule turns that into an infrastructure error.
+harness dies, builds the contract, family and fitter (before ``chdir`` into
+the worker temp dir so relative ``cwd`` plug-in imports work), changes into
+the temp dir, and sends ``ready``. Model code cannot forge that message,
+because it has not been loaded yet.
 
 Replies are read as JSON or raw floats, never unpickled: the model controls
-the child and could otherwise send objects that run code in the parent. A
-successful result has ``status: ok`` and ``params``, ``train_loglik``,
-``converged``, ``note``, ``predictions`` (a float array per requested split)
-and ``wall_time_s`` (measured by the harness). A model failure has
-``reason`` (which may reach agents and never describes held-out rows),
-``detail`` (harness only) and ``error_type``.
-
+the child and could otherwise send objects that run code in the parent.
 On timeout, or whenever ``run_job`` returns or raises, the child's process
-group is killed. Model code can escape that (see ``docs/design.md``); the
-step-2 sandbox adds a PID namespace and filesystem and network isolation.
+group is killed.
 """
 
 from __future__ import annotations
 
+import argparse
+import importlib.util
 import json
 import math
-import multiprocessing
 import os
 import pickle
 import select
 import shutil
 import signal
 import struct
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import traceback
 from dataclasses import dataclass, replace
+from multiprocessing.connection import Connection
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -92,12 +72,8 @@ from auto_psych_harness.attribution import model_failure_reason
 from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import ContractViolation, InfrastructureError
 from auto_psych_harness.modelfile import ModelFile, read_model_file
+from auto_psych_harness.runtime.sandbox import worker_environment, wrap_worker_command
 from auto_psych_harness.task import Step
-
-# A fresh interpreter per job, started by the harness itself: no fork server or
-# other process is shared between jobs, so one job cannot stall or alter the
-# next through it. It costs about 0.5 s per job (measured on an M-series Mac).
-_CONTEXT = multiprocessing.get_context("spawn")
 
 HELD_OUT_FAILURE = "the model failed while predicting held-out trials"
 INVALID_RESULT = "the model's worker returned an invalid result"
@@ -183,22 +159,26 @@ def _plain(value: Any) -> Any:
     raise TypeError(f"cannot send {type(value).__name__} from the worker")
 
 
-def _die_with_harness(alive) -> None:
+def _die_with_harness(alive: Connection) -> None:
     """Block until the harness's end of the liveness pipe closes (the harness
     returned or was killed), then kill this worker's whole process group."""
     try:
         alive.recv_bytes()
     except (EOFError, OSError):
         pass
-    os.killpg(0, signal.SIGKILL)
+    try:
+        os.killpg(0, signal.SIGKILL)
+    except OSError:
+        os._exit(1)
 
 
-def _child_main(job: FitJob, conn, alive, held_out) -> None:
+def _child_main(job: FitJob, conn: Connection, alive: Connection, held_out: Connection) -> None:
     try:
         os.setsid()
-        os.chdir(Path(job.model_path).parent)
         threading.Thread(target=_die_with_harness, args=(alive,), daemon=True).start()
+        # Resolve plug-ins before chdir so relative cwd module:attr imports still work.
         plugins = _plugins(job)
+        os.chdir(Path(job.model_path).parent)
     except BaseException:  # noqa: BLE001
         conn.send_bytes(json.dumps({"handshake": "failed", "detail": traceback.format_exc()}).encode())
         return
@@ -216,6 +196,30 @@ def _child_main(job: FitJob, conn, alive, held_out) -> None:
     while (step := pickle.loads(held_out.recv_bytes())) is not None:
         conn.send_bytes(predict_step(model, params, plugins[2], *step))
     conn.close()
+
+
+def _worker_cli(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--job-fd", type=int, required=True)
+    parser.add_argument("--reply-fd", type=int, required=True)
+    parser.add_argument("--alive-fd", type=int, required=True)
+    parser.add_argument("--held-out-fd", type=int, required=True)
+    args = parser.parse_args(argv)
+    job_conn = Connection(args.job_fd, writable=False)
+    reply_conn = Connection(args.reply_fd, readable=False)
+    alive_conn = Connection(args.alive_fd, writable=False)
+    held_out_conn = Connection(args.held_out_fd, writable=False)
+    try:
+        job = pickle.loads(job_conn.recv_bytes())
+        job_conn.close()
+    except BaseException:  # noqa: BLE001
+        try:
+            reply_conn.send_bytes(json.dumps({"handshake": "failed", "detail": traceback.format_exc()}).encode())
+        except OSError:
+            pass
+        return 1
+    _child_main(job, reply_conn, alive_conn, held_out_conn)
+    return 0
 
 
 def _real(value: Any, finite: bool = True) -> bool:
@@ -256,13 +260,17 @@ def _well_formed(result: Any, n_numbers: int, param_names: tuple[str, ...] | Non
     )
 
 
-def _kill_group(process) -> None:
+def _kill_group(process: subprocess.Popen | None) -> None:
     """Kill the child's process group (it called setsid, so the group id is its pid)."""
-    if process.pid is None:
+    if process is None or process.pid is None:
         return
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        process.kill()
+    except OSError:
         pass
 
 
@@ -292,7 +300,7 @@ def _read_exact(fd: int, n: int, deadline: float | None) -> bytes:
     return b"".join(chunks)
 
 
-def _recv(conn, deadline: float | None, cap: int) -> bytes:
+def _recv(conn: Connection, deadline: float | None, cap: int) -> bytes:
     """One message sent with ``Connection.send_bytes`` (a 4-byte big-endian
     length, then the bytes), read from the raw pipe so that the deadline
     bounds the whole read, and refused if it announces more than ``cap``
@@ -329,7 +337,7 @@ def _pickled(obj: Any, what: str) -> bytes:
                                   f"{type(exc).__name__}: {exc}") from exc
 
 
-def _send_quietly(conn, payload: bytes) -> None:
+def _send_quietly(conn: Connection, payload: bytes) -> None:
     """Send pickled bytes to the child (in a thread, as the child may not
     read); if the child is gone, the read side reports it."""
     try:
@@ -338,7 +346,7 @@ def _send_quietly(conn, payload: bytes) -> None:
         pass
 
 
-def _held_out_predictions(receiver, held_out, job: FitJob, family: Any,
+def _held_out_predictions(receiver: Connection, held_out: Connection, job: FitJob, family: Any,
                           deadline: float | None) -> tuple[dict, dict] | str:
     """Phase 2: for each split, reveal its steps one at a time (send a
     step's context and size, then read back exactly the number of floats the
@@ -376,27 +384,76 @@ def _held_out_predictions(receiver, held_out, job: FitJob, family: Any,
     return predictions, sizes
 
 
-def _start(process, errors: list) -> None:
-    try:
-        process.start()
-    except Exception as exc:  # noqa: BLE001  (reported by the caller)
-        errors.append(exc)
+def _plugin_import_paths(job: FitJob, blocked: Sequence[Path]) -> list[Path]:
+    """Non-blocked directories needed to import custom ``module:attr`` plug-ins."""
+    blocked_resolved = [Path(p).resolve() for p in blocked]
+
+    def _is_blocked(p: Path) -> bool:
+        rp = p.resolve()
+        return any(rp == b or rp.is_relative_to(b) for b in blocked_resolved)
+
+    paths: list[Path] = []
+    for spec_str in (job.contract, job.family, job.fitter):
+        if ":" not in spec_str:
+            continue
+        mod_name = spec_str.split(":", 1)[0]
+        try:
+            spec = importlib.util.find_spec(mod_name)
+        except (ImportError, ValueError):
+            spec = None
+        if spec is not None and spec.origin:
+            parent = Path(spec.origin).resolve().parent
+            if not _is_blocked(parent) and parent not in paths:
+                paths.append(parent)
+    return paths
 
 
-def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
-    """Run ``job`` in a fresh child process, in the two phases of the module
-    docstring, and return the result. ``timeout_s`` limits the time after
-    the handshake, both phases together; ``None`` means no limit. Raises
-    ``InfrastructureError`` only if the worker fails before model code is
-    loaded.
+def _spawn_worker(
+    argv: Sequence[str],
+    *,
+    env: dict[str, str],
+    pass_fds: tuple[int, ...],
+    cwd: Path,
+    stderr_file: Any,
+) -> subprocess.Popen:
+    return subprocess.Popen(
+        list(argv),
+        env=env,
+        cwd=str(cwd),
+        pass_fds=pass_fds,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=stderr_file,
+    )
+
+
+def _close_fd(fd: int | None) -> None:
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def run_job(
+    job: FitJob,
+    timeout_s: float | None = None,
+    *,
+    sandbox: bool = True,
+    blocked_paths: Sequence[Path] = (),
+) -> dict:
+    """Run ``job`` in a fresh (and by default OS-sandboxed) child subprocess, in
+    the two phases of the module docstring, and return the result. ``timeout_s``
+    limits the time after the handshake, both phases together; ``None`` means no
+    limit. Raises ``InfrastructureError`` only if the worker fails before model
+    code is loaded.
 
     The model file is ``job.model_file`` or, if that is ``None``, read with
-    ``read_model_file`` (an unreadable file is the model's failure). Its
-    bytes go to the child; a fit must report exactly its declared
-    parameter names.
+    ``read_model_file`` (an unreadable file is the model's failure). Its bytes
+    go to the child; a fit must report exactly its declared parameter names.
     The child never learns where the model file lives: the bytes are written
     into a fresh temporary directory, which becomes the child's working
-    directory and is removed afterwards."""
+    directory after plug-ins are loaded and is removed afterwards."""
     from auto_psych_harness.families import get_family, nuisance
 
     name = Path(job.model_path).name
@@ -408,34 +465,107 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
             model_file = read_model_file(Path(job.model_path), get_contract(job.contract))
         except ContractViolation as exc:
             return _failure(str(exc), str(exc), "ModelFile")
+
     workdir = Path(tempfile.mkdtemp(prefix="aph-worker-"))
     (workdir / name).write_bytes(model_file.source)
     child_job = replace(job, model_path=str(workdir / name), predict={}, model_file=None)
-    receiver, sender = _CONTEXT.Pipe(duplex=False)
-    alive_receiver, alive_sender = _CONTEXT.Pipe(duplex=False)
-    held_out_receiver, held_out_sender = _CONTEXT.Pipe(duplex=False)
-    process = _CONTEXT.Process(target=_child_main, args=(child_job, sender, alive_receiver, held_out_receiver),
-                               daemon=True)
+    job_payload = _pickled(child_job, "the phase-1 job")
+
+    plugin_dirs = _plugin_import_paths(job, blocked_paths)
+    base_env = dict(os.environ)
+    if plugin_dirs:
+        existing_pp = base_env.get("PYTHONPATH", "")
+        extra_pp = os.pathsep.join(str(p) for p in plugin_dirs)
+        base_env["PYTHONPATH"] = f"{extra_pp}{os.pathsep}{existing_pp}" if existing_pp else extra_pp
+
+    job_r, job_w = os.pipe()
+    reply_r, reply_w = os.pipe()
+    alive_r, alive_w = os.pipe()
+    held_out_r, held_out_w = os.pipe()
+
+    raw_cmd = [
+        sys.executable,
+        "-m",
+        "auto_psych_harness.worker",
+        "--job-fd", str(job_r),
+        "--reply-fd", str(reply_w),
+        "--alive-fd", str(alive_r),
+        "--held-out-fd", str(held_out_r),
+    ]
+    stderr_file = tempfile.TemporaryFile()
+    process: subprocess.Popen | None = None
+    job_sender: Connection | None = None
+    receiver: Connection | None = None
+    alive_sender: Connection | None = None
+    held_out_sender: Connection | None = None
+    child_fds_open = True
+
     try:
+        if sandbox:
+            argv, child_env = wrap_worker_command(
+                raw_cmd,
+                workdir=workdir,
+                blocked_paths=blocked_paths,
+                readable_paths=plugin_dirs,
+                env=base_env,
+            )
+            spawn_cwd = Path.cwd() if sys.platform == "darwin" else workdir
+        else:
+            argv = raw_cmd
+            child_env = worker_environment(base_env)
+            child_env["HOME"] = str(workdir)
+            child_env["TMPDIR"] = str(workdir)
+            spawn_cwd = Path.cwd()
+
         start_deadline = time.monotonic() + START_TIMEOUT_S
+        started: list[subprocess.Popen] = []
         start_errors: list[BaseException] = []
-        starter = threading.Thread(target=_start, args=(process, start_errors), daemon=True)
+
+        def _do_start() -> None:
+            try:
+                started.append(
+                    _spawn_worker(
+                        argv,
+                        env=child_env,
+                        pass_fds=(job_r, reply_w, alive_r, held_out_r),
+                        cwd=spawn_cwd,
+                        stderr_file=stderr_file,
+                    )
+                )
+            except BaseException as exc:  # noqa: BLE001
+                start_errors.append(exc)
+
+        starter = threading.Thread(target=_do_start, daemon=True)
         starter.start()
         starter.join(START_TIMEOUT_S)
         if starter.is_alive():
             raise InfrastructureError(f"the model worker for {name} did not start within {START_TIMEOUT_S:g} s")
         if start_errors:
             raise InfrastructureError(f"could not start a model worker for {name}: {start_errors[0]}")
-        sender.close()
-        alive_receiver.close()
-        held_out_receiver.close()
+        process = started[0]
+
+        # Close child ends in parent.
+        for fd in (job_r, reply_w, alive_r, held_out_r):
+            _close_fd(fd)
+        child_fds_open = False
+
+        job_sender = Connection(job_w, readable=False)
+        receiver = Connection(reply_r, writable=False)
+        alive_sender = Connection(alive_w, readable=False)
+        held_out_sender = Connection(held_out_w, readable=False)
+
+        threading.Thread(target=_send_quietly, args=(job_sender, job_payload), daemon=True).start()
+
         try:
             hello = json.loads(_recv(receiver, start_deadline, cap=2**20))
         except (EOFError, ValueError, _Stalled, _TooLarge):
             hello = None
         if not isinstance(hello, dict) or hello.get("handshake") != "ready":
-            detail = hello.get("detail") if isinstance(hello, dict) else "no handshake"
+            stderr_file.seek(0)
+            stderr_tail = stderr_file.read(4096).decode("utf-8", errors="replace").strip()
+            detail = hello.get("detail") if isinstance(hello, dict) else (stderr_tail or "no handshake")
             raise InfrastructureError(f"the model worker for {name} failed before loading the model: {detail}")
+
         start = time.monotonic()
         deadline = None if timeout_s is None else start + timeout_s
         family = get_family(job.family)
@@ -448,8 +578,11 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
         except _TooLarge as exc:
             return _failure(INVALID_RESULT, str(exc), "InvalidResult")
         except EOFError:
-            process.join(5)
-            return _failure("the model's worker process died", f"exit code {process.exitcode}", "WorkerDied")
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            return _failure("the model's worker process died", f"exit code {process.returncode}", "WorkerDied")
         result = _decode(payload, int(visible_sizes.sum()), model_file.param_names)
         if result["status"] != "ok":
             return result
@@ -476,9 +609,30 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
         }
     finally:
         _kill_group(process)
-        alive_sender.close()
-        held_out_sender.close()
-        receiver.close()
-        if process.pid is not None:
-            process.join(5)
+        if child_fds_open:
+            for fd in (job_r, reply_w, alive_r, held_out_r):
+                _close_fd(fd)
+        for conn, raw_fd in (
+            (job_sender, job_w),
+            (alive_sender, alive_w),
+            (held_out_sender, held_out_w),
+            (receiver, reply_r),
+        ):
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            else:
+                _close_fd(raw_fd)
+        if process is not None:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        stderr_file.close()
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(_worker_cli())
