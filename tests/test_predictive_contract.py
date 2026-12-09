@@ -18,7 +18,7 @@ def test_predictive_contract_metadata():
     c = contract()
     assert c.name == "predictive"
     assert c.model_filename == "model.py"
-    assert "mle" in c.fitters
+    assert c.fitters == ("mle", "jax_mle", "numpyro_nuts")
     fragment = c.prompt_fragment(BERNOULLI)
     assert "PARAMS" in fragment and "predict(params, context)" in fragment
     assert "check-model" in fragment
@@ -48,6 +48,7 @@ def test_a_valid_model_loads(write_model, logistic_data):
          "docstring"),
         ('"""h"""\ndef predict(params, context):\n    return 0.5\n', "PARAMS"),
         ('"""h"""\nPARAMS = {"b": (0, float("inf"))}\ndef predict(params, context):\n    return 0.5\n', "finite"),
+        ('"""h"""\nPARAMS = {"a": (0, 10**400)}\ndef predict(params, context):\n    return 0.5\n', "pair of numbers"),
         ('"""h"""\nPARAMS = {"b": (1.0, 0.0)}\ndef predict(params, context):\n    return 0.5\n', "low < high"),
         ('"""h"""\nPARAMS = {}\n', "predict"),
         ('"""h"""\nPARAMS = {}\ndef predict(params, context:\n', "SyntaxError"),
@@ -78,3 +79,61 @@ def test_sample_draws_responses_from_the_prediction(write_model, logistic_data):
     model = contract().validate(write_model(LOGISTIC), logistic_data, BERNOULLI)
     y = model.sample({"beta": 0.0}, logistic_data.context, len(logistic_data), np.random.default_rng(0))
     assert y.shape == logistic_data.y.shape and set(np.unique(y)) <= {0, 1}
+
+
+def test_model_params_cannot_collide_with_family_nuisance_params(write_model):
+    from auto_psych_harness.data import ModelData
+
+    nb = get_family("negative_binomial")
+    data = ModelData({"x": np.array([0.0, 1.0, 2.0])}, np.array([1, 2, 3]), np.array(["g0", "g0", "g1"]))
+    src = (
+        '"""Collides with dispersion."""\n'
+        'import numpy as np\n'
+        'PARAMS = {"dispersion": (0.1, 10.0)}\n'
+        'def predict(params, context):\n'
+        '    return np.exp(context["x"] * 0.1)\n'
+    )
+    with pytest.raises(ContractViolation, match="dispersion"):
+        contract().validate(write_model(src), data, nb)
+
+
+def test_predictive_model_strips_nuisance_params_in_predict_and_exposes_all_bounds(write_model):
+    from auto_psych_harness.data import ModelData
+
+    nb = get_family("negative_binomial")
+    data = ModelData({"x": np.array([0.0, 1.0, 2.0])}, np.array([1, 3, 5]), np.array(["g0", "g0", "g1"]))
+    src = (
+        '"""Log-linear mean count model."""\n'
+        'import numpy as np\n'
+        'PARAMS = {"a": (-2.0, 2.0)}\n'
+        'def predict(params, context):\n'
+        '    assert set(params) == {"a"}, f"unexpected keys: {set(params)}"\n'
+        '    return np.exp(params["a"] + 0.2 * context["x"])\n'
+    )
+    model = contract().validate(write_model(src), data, nb)
+    assert model.param_bounds == {"a": (-2.0, 2.0)}
+    assert model.all_param_bounds == {"a": (-2.0, 2.0), "dispersion": nb.nuisance_param_bounds["dispersion"]}
+    # predict strips nuisance params; pointwise_loglik and sample forward them to family
+    pred = model.predict({"a": 0.5, "dispersion": 2.0}, data.context, len(data))
+    np.testing.assert_allclose(pred, np.exp(0.5 + 0.2 * data.context["x"]))
+    ll = model.pointwise_loglik({"a": 0.5, "dispersion": 2.0}, data)
+    assert ll.shape == (3,) and np.all(np.isfinite(ll))
+    y = model.sample({"a": 0.5, "dispersion": 2.0}, data.context, len(data), np.random.default_rng(0))
+    assert y.shape == (3,) and np.all(y >= 0)
+
+
+def test_pointwise_loglik_jax_traces_through_predict_raw(write_model, logistic_data):
+    import jax
+    import jax.numpy as jnp
+
+    src = (
+        '"""JAX logistic model."""\n'
+        'import jax.numpy as jnp\n'
+        'PARAMS = {"beta": (0.0, 10.0)}\n'
+        'def predict(params, context):\n'
+        '    return 1.0 / (1.0 + jnp.exp(-params["beta"] * jnp.asarray(context["x"])))\n'
+    )
+    model = contract().validate(write_model(src), logistic_data, BERNOULLI)
+    val, grad = jax.value_and_grad(lambda b: jnp.sum(model.pointwise_loglik_jax({"beta": b}, logistic_data)))(2.0)
+    assert np.isfinite(float(val)) and np.isfinite(float(grad))
+    np.testing.assert_allclose(float(val), float(np.sum(model.pointwise_loglik({"beta": 2.0}, logistic_data))), rtol=1e-5)
