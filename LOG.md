@@ -180,3 +180,21 @@ Lessons learned while building the harness. Newest last.
 - **Mark unknown model prices explicitly instead of logging `$0`.** Separating `price_unknown`
   and `usage_missing` in `token_usage.jsonl` and `run.json["spend"]` prevents unpriced models
   from silently masquerading as free spend.
+
+## 2026-12-08: step 2 review fixes
+
+- **Mask `blocked_paths` explicitly in Linux `bwrap`, never assume mount allowlists exclude them.**
+  A mounted ancestor (package dir, custom plug-in dir, or shared readable tree) can contain a
+  blocked directory or file; overlaying `--tmpfs <dir>` / `--ro-bind /dev/null <file>` after
+  read-only mounts and re-binding writable workspaces afterwards closes the leak while keeping
+  nested workspaces accessible. Only add `cwd` to worker import paths when a custom `:` plug-in
+  actually resolves from it.
+- **Feed large subprocess stdin asynchronously after starting stdout/stderr readers.** Writing
+  >64 KiB synchronously to `proc.stdin` before `proc.wait(timeout=...)` deadlocks if the child
+  fills stdout or stalls without draining stdin, bypassing `timeout_s`.
+- **Let a terminal successful `result` supersede earlier transient `rate_limit_event`s.** Claude
+  Code can recover from a mid-run rate limit and finish with `subtype="success", is_error=false`;
+  treating the earlier event as fatal discards a completed run.
+- **Normalize YAML parse errors and unhashable field types into `ValueError` in config loaders.**
+  `yaml.safe_load` raises `YAMLError`, and membership tests (`val in CONTRACTS`) raise `TypeError`
+  on YAML lists/dicts unless type-checked first.

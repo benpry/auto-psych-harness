@@ -526,11 +526,16 @@ backend's own credentials):
 
 - **Linux (`bwrap` / bubblewrap):** model workers run with `--unshare-user --unshare-pid
   --unshare-net --die-with-parent`, read-only system/Python/package mounts, and only their
-  ephemeral temp dir writable (also mounted at `/tmp`). Agents run with `--unshare-user
-  --unshare-pid --die-with-parent`, read-only shared mounts, writable workspace, private `.home`
-  and `scratch` at `/tmp`, and shared network so the CLI reaches its LLM API; when `network=False`,
-  `runtime/no_network.py` wraps the agent's shell (`SHELL` / `CLAUDE_CODE_SHELL`) with an x86-64
-  Linux seccomp-BPF filter denying `socket(AF_INET|AF_INET6)` with `EACCES`.
+  ephemeral temp dir writable (also mounted at `/tmp`). Any existing `blocked_paths` under a
+  mounted ancestor are masked after `--ro-bind` mounts (`--tmpfs` for blocked directories,
+  `--ro-bind /dev/null` for blocked files; non-existent blocked paths are skipped because
+  `bwrap` requires an existing mount point). Agents run with `--unshare-user --unshare-pid
+  --die-with-parent`, read-only shared mounts, `--tmpfs`/`/dev/null` masks over `blocked_paths`,
+  writable workspace bound after masks (so workspaces nested under a masked `run_dir` remain
+  accessible), private `.home` and `scratch` at `/tmp`, and shared network so the CLI reaches
+  its LLM API; when `network=False`, `runtime/no_network.py` wraps the agent's shell (`SHELL` /
+  `CLAUDE_CODE_SHELL`) with an x86-64 Linux seccomp-BPF filter denying
+  `socket(AF_INET|AF_INET6)` with `EACCES`.
 - **macOS (`/usr/bin/sandbox-exec` Seatbelt):** model workers get `(deny network*)`,
   `(deny file-write*)` outside their ephemeral temp dir, and `(deny file-read*)` on blocked
   paths (task directory and `run_dir`). Agents get `(deny file-write*)` outside their workspace,
