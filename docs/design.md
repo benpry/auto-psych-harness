@@ -94,9 +94,10 @@ class Task(Protocol):
   - `hash` (the default): each group's split is a domain-labeled hash of its id with `seed` (and
     `lockbox_seed` for the lockbox), so adding groups never moves an existing one and replicate
     runs that differ only in `seed` share one lockbox. Fractions (default 60/20/20) are met on
-    average. Optional `stratify_by` partitions groups by a constant-per-group stratum column under
-    the same domain-labeled hash (preserving hash stability; tiny strata fall back to the overall
-    non-empty check).
+    average. Optional `stratify_by` partitions groups by a constant-per-group stratum column
+    (requiring at least 3 groups per stratum), sorts within each stratum by the domain-labeled
+    lockbox and split hashes, and slices exact per-stratum quotas—trading append-stability for
+    exact within-stratum balance while still fixing each stratum's lockbox by `lockbox_seed`.
   - `column`: reads each group's split directly from `split.column` (`visible`, `hidden` or
     `lockbox`).
   - `values`: maps values of `split.by` (as strings) via `lockbox_values`, `hidden_values` and
@@ -197,7 +198,10 @@ class Contract(Protocol):
   it cannot see: an untrusted held-out fit, a duplicate, the time limit, or a phase-2 failure.
 - `fitters` and contract/fitter options are validated eagerly when the run config loads:
   `contract` may be a string (`predictive`) or a mapping (`{name: predictive, ...options}`),
-  checked via `get_contract(name, **options)` and `get_fitter(name, **options)`.
+  checked via `get_contract(name, **options)` and `get_fitter(name, **options)` (whose constructors
+  validate option types and bounds). `contract_options` are forwarded to every worker job
+  (`FitJob.contract_options`) and written into `workspace.json` so `check-model` reconstructs the
+  same contract.
 
 The `predictive` contract's model file has a docstring (the hypothesis), `PARAMS = {name: (low,
 high)}` as a dict literal (the harness reads the names without running the file) and

@@ -355,3 +355,20 @@ design.md now states the current design only. Background that used to sit there:
   `.astype(str)` silently turns `NaN` into `"nan"`, and row-level split columns can split one
   group across splits; checking `isna().any()` and per-group constancy before assignment catches
   both as `TaskError` before `run.json` or `split.json` is written.
+
+## 2026-12-09: yaml-splits review fixes
+
+- **Stratified splitting needs within-stratum ranking, not independent per-group hashing.**
+  Comparing each group's hash against global thresholds inside a stratum produces the exact same
+  assignments as unstratified hashing. Sorting within each stratum by the domain-labeled lockbox
+  and split hashes and slicing exact per-stratum counts (requiring at least 3 groups per stratum)
+  guarantees within-stratum balance while keeping the lockbox fixed by `lockbox_seed`, at the
+  explicit tradeoff of append-stability when groups are added to a stratum.
+- **Forward plug-in options across every boundary that reconstructs the plug-in.** Validating
+  `contract_options` in `load_config` and passing them in `Run.__init__` is incomplete if worker
+  jobs (`FitJob`) and `workspace.json`/`check-model` still call `get_contract(name)` with defaults;
+  audit every construction site across process and workspace boundaries.
+- **Validate option values in plug-in constructors, not only in `load_config`.** Eager
+  `get_fitter(name, **options)` in `load_config` catches bad values (booleans, non-positive
+  integers, non-finite or out-of-range probabilities) only when each fitter validates its own
+  arguments in `__init__`, which also protects direct callers and worker jobs.
