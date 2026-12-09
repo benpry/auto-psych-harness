@@ -63,10 +63,14 @@ class PredictiveModel:
 
 def load_module(path: Path) -> tuple[types.ModuleType, str]:
     """Execute a model file as a fresh module; return it and its docstring.
-    A file that does not parse is a ``ContractViolation``; errors while
-    executing it propagate (their traceback passes through the file)."""
+    A file that is not UTF-8 text or does not parse is a
+    ``ContractViolation``; errors while executing it propagate (their
+    traceback passes through the file)."""
     path = Path(path).resolve()
-    source = path.read_text(encoding="utf-8")
+    try:
+        source = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ContractViolation(f"{path.name} is not UTF-8 text: {exc}") from None
     try:
         code = compile(source, str(path), "exec")
         docstring = ast.get_docstring(ast.parse(source)) or ""

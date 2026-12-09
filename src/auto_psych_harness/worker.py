@@ -247,7 +247,7 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
     directory and is removed afterwards."""
     name = Path(job.model_path).name
     workdir = Path(tempfile.mkdtemp(prefix="aph-worker-"))
-    (workdir / name).write_text(Path(job.model_path).read_text(encoding="utf-8"), encoding="utf-8")
+    shutil.copyfile(job.model_path, workdir / name)  # bytes: the file may not be text
     child_job = replace(job, model_path=str(workdir / name))
     receiver, sender = _CONTEXT.Pipe(duplex=False)
     alive_receiver, alive_sender = _CONTEXT.Pipe(duplex=False)
