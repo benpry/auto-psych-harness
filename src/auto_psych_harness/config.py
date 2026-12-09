@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,8 @@ class RunConfig:
     split: SplitConfig = field(default_factory=SplitConfig)
     duplicate_tolerance: float = 1e-3
     model_timeout_s: float = 600.0   # wall-clock limit per candidate worker job (seeds have none)
+    budget_usd: float | None = None  # optional USD spend ceiling across agent calls
+    sandbox: bool = True             # run model workers and CLI agents in the OS sandbox
     config_hash: str = ""
     schema_version: int = SCHEMA_VERSION
 
@@ -78,8 +81,16 @@ class RunConfig:
         return record
 
 
-TOP_LEVEL_KEYS = {"schema_version", "label", "run_dir", "task", "contract", "fitter", "agent",
-                  "rounds", "slots", "split", "duplicate_tolerance", "model_timeout_s"}
+REQUIRED_KEYS = ("schema_version", "label", "run_dir", "task", "contract", "agent", "rounds", "slots")
+TOP_LEVEL_KEYS = {
+    *REQUIRED_KEYS,
+    "fitter",
+    "split",
+    "duplicate_tolerance",
+    "model_timeout_s",
+    "budget_usd",
+    "sandbox",
+}
 
 
 def load_config(path: Path) -> RunConfig:
@@ -87,28 +98,54 @@ def load_config(path: Path) -> RunConfig:
     path = Path(path).resolve()
     text = path.read_text(encoding="utf-8")
     raw = yaml.safe_load(text)
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: config must be a YAML mapping, got {type(raw).__name__}")
     root = path.parent
     unknown = set(raw) - TOP_LEVEL_KEYS
     if unknown:
         raise ValueError(f"{path}: unknown config keys {sorted(unknown)}")
-    if raw.get("schema_version") != SCHEMA_VERSION:
+    if raw.get("schema_version") != SCHEMA_VERSION or isinstance(raw.get("schema_version"), bool):
         raise ValueError(f"{path}: schema_version must be {SCHEMA_VERSION}")
     if raw.get("label") not in LABELS:
         raise ValueError(f"{path}: label must be one of {LABELS}; got {raw.get('label')!r}")
+    missing = [k for k in REQUIRED_KEYS if k not in raw or raw[k] is None]
+    if missing:
+        raise ValueError(f"{path}: missing required config keys {missing}")
     if raw["contract"] not in CONTRACTS:
         raise ValueError(f"{path}: unknown contract {raw['contract']!r}; known: {sorted(CONTRACTS)}")
-    fitter_raw = dict(raw.get("fitter") or {})
-    fitter = FitterConfig(name=fitter_raw.pop("name", "mle"), options=fitter_raw)
+    fitter_raw = raw.get("fitter")
+    if fitter_raw is not None and not isinstance(fitter_raw, dict):
+        raise ValueError(f"{path}: fitter must be a mapping")
+    fitter_dict = dict(fitter_raw or {})
+    fitter = FitterConfig(name=fitter_dict.pop("name", "mle"), options=fitter_dict)
     allowed = CONTRACTS[raw["contract"]].fitters
     if fitter.name not in allowed:
         raise ValueError(f"{path}: fitter {fitter.name!r} cannot fit {raw['contract']!r} models; use one of {allowed}")
+    if not isinstance(raw["agent"], dict):
+        raise ValueError(f"{path}: agent must be a mapping")
     agent_raw = dict(raw["agent"])
+    if not agent_raw.get("backend") or not isinstance(agent_raw["backend"], str):
+        raise ValueError(f"{path}: agent.backend is required and must be a string")
     options = dict(agent_raw.pop("options", None) or {})
     if agent_raw["backend"] == "stub":
         options["proposals"] = {k: root / v for k, v in (options.get("proposals") or {}).items()}
     for key in ("rounds", "slots"):
-        if not isinstance(raw.get(key), int) or raw[key] < 1:
+        val = raw.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
             raise ValueError(f"{path}: {key} must be a positive integer")
+    sandbox = raw.get("sandbox", True)
+    if not isinstance(sandbox, bool):
+        raise ValueError(f"{path}: sandbox must be a boolean")
+    budget_raw = raw.get("budget_usd")
+    budget_usd: float | None
+    if budget_raw is None:
+        budget_usd = None
+    else:
+        if isinstance(budget_raw, bool) or not isinstance(budget_raw, (int, float)):
+            raise ValueError(f"{path}: budget_usd must be a positive finite number")
+        budget_usd = float(budget_raw)
+        if not math.isfinite(budget_usd) or budget_usd <= 0:
+            raise ValueError(f"{path}: budget_usd must be a positive finite number")
     return RunConfig(
         label=raw["label"],
         run_dir=root / raw["run_dir"],
@@ -121,5 +158,7 @@ def load_config(path: Path) -> RunConfig:
         split=SplitConfig(**(raw.get("split") or {})),
         duplicate_tolerance=float(raw.get("duplicate_tolerance", 1e-3)),
         model_timeout_s=float(raw.get("model_timeout_s", 600.0)),
+        budget_usd=budget_usd,
+        sandbox=sandbox,
         config_hash=hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest(),
     )
