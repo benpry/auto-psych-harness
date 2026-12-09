@@ -19,6 +19,8 @@ Your current directory is your workspace. Write only there.
 
 - `data/visible.jsonl`: the visible trials, one JSON object per line. Read it with
   `pandas.read_json("data/visible.jsonl", lines=True)`.
+- `data/visible_model_data.pkl`: the same trials as your model sees them (load it with `pickle`;
+  `.context` is what `predict` receives, `.y` the responses, `.groups` each trial's group).
 - `zoo/<entry_id>.py`: every model admitted so far.
 - `TASK.md`: the task description above.
 

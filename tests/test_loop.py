@@ -126,7 +126,7 @@ def test_workspaces_and_prompts_hold_no_hidden_or_lockbox_data(cfg):
         pd.testing.assert_frame_equal(shown.reset_index(drop=True), visible.reset_index(drop=True),
                                       check_dtype=False)
         for f in [p for p in ws.rglob("*") if p.is_file()] + [ws.parent / "prompt.md"]:
-            text = f.read_text()
+            text = f.read_bytes().decode("utf-8", errors="ignore")
             leaked = [g for g in set(held_out["stimulus"]) if g in text]
             assert not leaked, f"{f} names held-out groups {leaked}"
             assert not any(line in text for line in held_out_lines + held_out_csv), f"{f} holds a held-out row"

@@ -295,7 +295,8 @@ rotation by round.
     slot_1/agent.json       AgentOutcome (boundary: the agent is not rerun)
     slot_1/evaluation.json  gate outcome
     slot_1/workspace/       the agent's directory: model.py, data/visible.jsonl,
-                            zoo/<entry_id>.py, TASK.md, workspace.json
+                            data/visible_model_data.pkl, zoo/<entry_id>.py, TASK.md,
+                            workspace.json (plug-in names only, no paths outside)
     slot_1/repair/...       the same four for the repair call
     round_complete.json     admitted, rejected, ranking with clustered SEs (the round is
                             immutable from here)
@@ -362,9 +363,20 @@ harness finishes with a worker, it kills the worker's whole process group, so su
 model started die too. If the harness itself is killed, the worker's watchdog kills the group.
 
 Step 1 evaluates candidates in the model worker, and agent workspaces are ordinary
-directories. `workspace.json` gives `check-model` the task file's path, so the step-2 sandbox
-must hide the task's data files and `run_dir` from both the agent and the worker; only
-`data/visible.jsonl` is meant to be read.
+directories. Two partial measures keep paths away from model code: `workspace.json` names
+nothing outside the workspace (`check-model` reads the pickled visible `ModelData` instead of
+importing the task), and the worker runs in a fresh temporary directory that holds only a copy
+of the model file, so `__file__` and the working directory lead nowhere.
+
+That does not stop code from reading the disk by absolute path or from the harness package's
+location. `tests/models/reads_data_by_path.py` finds the toy's `data.csv` that way and beats
+chance; its test is `xfail(strict=True)` until step 2. The run directory is also readable:
+`zoo/*/fit.json` stores pointwise hidden log-probabilities and `split.json` the split.
+
+**Hard requirement for step 2:** the model worker and the agent run in a filesystem sandbox that
+cannot see the task data, the run directory, or other processes. On Linux that is bubblewrap
+(as in think-aloud and auto-psych). macOS needs its own answer (`sandbox-exec` profiles are one
+candidate); without one, real runs are Linux-only and a Mac runs only stub agents.
 - The sandbox (step 2) wraps the worker in filesystem and network isolation. The worker's
   result protocol already separates model failures from infrastructure failures, so this table
   stays the same.

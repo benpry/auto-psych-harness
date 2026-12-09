@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pickle
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -14,8 +15,7 @@ from auto_psych_harness.config import load_config
 from auto_psych_harness.contracts import get_contract
 from auto_psych_harness.families import get_family
 from auto_psych_harness.fitting import get_fitter
-from auto_psych_harness.records import read_json, read_table
-from auto_psych_harness.task import load_task, model_data
+from auto_psych_harness.records import read_json
 
 
 def run(config: Path) -> int:
@@ -38,17 +38,17 @@ def check_model(workspace: Path = Path("."), model: str | None = None) -> int:
         model: The model file, relative to the workspace; defaults to the contract's file name.
     """
     spec = read_json(workspace / "workspace.json")
-    task = load_task(Path(spec["task"]))
     contract = get_contract(spec["contract"])
     fitter_options = dict(spec["fitter"])
     fitter = get_fitter(fitter_options.pop("name"), **fitter_options)
-    data = model_data(task, read_table(workspace / spec["data"]))
+    with (workspace / spec["model_data"]).open("rb") as f:
+        data = pickle.load(f)
     path = (workspace / (model or contract.model_filename)).resolve()
     if not path.exists():
         print(f"check-model FAILED: there is no {path.name} in {workspace}")
         return 1
     try:
-        print(contract.check_model(path, data, get_family(task.family), fitter))
+        print(contract.check_model(path, data, get_family(spec["family"]), fitter))
     except Exception as exc:
         reason = model_failure_reason(exc, path)
         if reason is None:

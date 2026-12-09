@@ -46,11 +46,13 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import shutil
 import signal
+import tempfile
 import threading
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -147,6 +149,7 @@ def _die_with_harness(alive) -> None:
 def _child_main(job: FitJob, conn, alive) -> None:
     try:
         os.setsid()
+        os.chdir(Path(job.model_path).parent)
         threading.Thread(target=_die_with_harness, args=(alive,), daemon=True).start()
         plugins = _plugins(job)
     except BaseException:  # noqa: BLE001
@@ -212,11 +215,18 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
     """Run ``job`` in a fresh child process and return its result (see the
     module docstring). ``timeout_s`` limits the time after the handshake;
     ``None`` means no limit. Raises ``InfrastructureError`` only if the
-    worker fails before model code is loaded."""
+    worker fails before model code is loaded.
+
+    The child never learns where the model file lives: its source is copied
+    into a fresh temporary directory, which becomes the child's working
+    directory and is removed afterwards."""
+    name = Path(job.model_path).name
+    workdir = Path(tempfile.mkdtemp(prefix="aph-worker-"))
+    (workdir / name).write_text(Path(job.model_path).read_text(encoding="utf-8"), encoding="utf-8")
+    child_job = replace(job, model_path=str(workdir / name))
     receiver, sender = _CONTEXT.Pipe(duplex=False)
     alive_receiver, alive_sender = _CONTEXT.Pipe(duplex=False)
-    process = _CONTEXT.Process(target=_child_main, args=(job, sender, alive_receiver), daemon=True)
-    name = Path(job.model_path).name
+    process = _CONTEXT.Process(target=_child_main, args=(child_job, sender, alive_receiver), daemon=True)
     try:
         try:
             process.start()
@@ -248,3 +258,4 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
         alive_sender.close()
         receiver.close()
         process.join(5)
+        shutil.rmtree(workdir, ignore_errors=True)

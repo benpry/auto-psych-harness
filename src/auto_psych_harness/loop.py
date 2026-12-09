@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import pickle
 import shutil
 from dataclasses import dataclass
 from importlib.metadata import version
@@ -358,18 +359,22 @@ class Run:
             raise InfrastructureError(f"{call_id}: the agent CLI failed: {outcome.detail}")
 
     def _prepare_workspace(self, workspace: Path, previous: Path | None) -> None:
-        """The agent's directory: visible data, the zoo's models, the task
-        description, and what ``check-model`` needs. Nothing held out."""
+        """The agent's directory: visible data (the table, and the
+        ``ModelData`` its models receive, which ``check-model`` reads), the
+        zoo's models and the task description. Nothing held out, and no path
+        outside the workspace."""
         write_table(workspace / "data" / "visible.jsonl", self.visible_rows)
+        with (workspace / "data" / "visible_model_data.pkl").open("wb") as f:
+            pickle.dump(self.data["visible"], f)
         (workspace / "zoo").mkdir(parents=True)
         for entry in self.zoo.entries():
             shutil.copyfile(entry.model_path, workspace / "zoo" / f"{entry.entry_id}.py")
         write_text_atomic(workspace / "TASK.md", self.task.description())
         write_json(workspace / "workspace.json", {
-            "task": str(Path(self.cfg.task).resolve()),
             "contract": self.contract.name,
+            "family": self.family.name,
             "fitter": {"name": self.cfg.fitter.name, **self.cfg.fitter.options},
-            "data": "data/visible.jsonl",
+            "model_data": "data/visible_model_data.pkl",
         })
         if previous is not None and previous.exists():
             shutil.copyfile(previous, workspace / self.contract.model_filename)
