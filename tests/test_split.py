@@ -65,50 +65,65 @@ def test_assign_splits_hash_matches_split_groups_identically():
     assert assign_splits(df, "stimulus", cfg) == expected
 
 
-def test_assign_splits_hash_stratified_shares_stability_and_lockbox():
+def test_assign_splits_hash_stratified_exact_balance_and_shared_lockbox():
     rows = []
     for stratum in ("easy", "hard"):
-        for i in range(1500):
-            g = f"{stratum}_g{i}"
+        for i in range(10):
+            g = f"{stratum}_g{i:02d}"
             rows.append({"group": g, "stratum": stratum, "trial": 0})
             rows.append({"group": g, "stratum": stratum, "trial": 1})
     df = pd.DataFrame(rows)
-    cfg1 = SplitConfig(strategy="hash", visible=0.6, hidden=0.2, lockbox=0.2, seed=1, lockbox_seed=0, stratify_by="stratum")
-    cfg2 = SplitConfig(strategy="hash", visible=0.6, hidden=0.2, lockbox=0.2, seed=2, lockbox_seed=0, stratify_by="stratum")
 
-    a = assign_splits(df, "group", cfg1)
-    b = assign_splits(df, "group", cfg2)
-    assert set(a) == set(df["group"])
+    lockbox_sets = []
+    hidden_sets = []
+    for seed in range(10):
+        cfg = SplitConfig(
+            strategy="hash",
+            visible=0.6,
+            hidden=0.2,
+            lockbox=0.2,
+            seed=seed,
+            lockbox_seed=0,
+            stratify_by="stratum",
+        )
+        assignment = assign_splits(df, "group", cfg)
+        assert set(assignment) == set(df["group"])
+        # Deterministic given seed.
+        assert assign_splits(df, "group", cfg) == assignment
+        # Exact 6/2/2 balance within every small stratum for every seed.
+        for stratum in ("easy", "hard"):
+            sub = [assignment[f"{stratum}_g{i:02d}"] for i in range(10)]
+            assert sub.count("visible") == 6
+            assert sub.count("hidden") == 2
+            assert sub.count("lockbox") == 2
+        lockbox_sets.append({g for g, s in assignment.items() if s == "lockbox"})
+        hidden_sets.append(frozenset(g for g, s in assignment.items() if s == "hidden"))
 
-    for stratum in ("easy", "hard"):
-        sub = {g: a[g] for g in a if g.startswith(f"{stratum}_")}
-        for split_name, target in zip(("visible", "hidden", "lockbox"), (0.6, 0.2, 0.2)):
-            assert abs(shares(sub)[split_name] - target) < 0.04
-
-    # Lockbox is fixed across run seeds; hidden changes.
-    assert {g for g, s in a.items() if s == "lockbox"} == {g for g, s in b.items() if s == "lockbox"}
-    assert {g for g, s in a.items() if s == "hidden"} != {g for g, s in b.items() if s == "hidden"}
-
-    # Adding groups inside a stratum never moves existing groups.
-    extra = pd.DataFrame([{"group": f"easy_new{i}", "stratum": "easy", "trial": 0} for i in range(50)])
-    after = assign_splits(pd.concat([df, extra], ignore_index=True), "group", cfg1)
-    assert {g: after[g] for g in a} == a
+    # Lockbox is identical across all run seeds; hidden varies.
+    assert all(lb == lockbox_sets[0] for lb in lockbox_sets)
+    assert len(set(hidden_sets)) > 1
 
 
-def test_assign_splits_hash_stratified_allows_tiny_stratum_if_overall_populated():
-    rows = [{"group": f"m{i}", "stratum": "main"} for i in range(100)]
-    rows.append({"group": "solo", "stratum": "tiny"})
-    df = pd.DataFrame(rows)
+def test_assign_splits_hash_stratified_allows_minimum_three_groups_per_stratum():
+    df = pd.DataFrame([
+        {"group": f"a{i}", "stratum": "small_a"} for i in range(3)
+    ] + [
+        {"group": f"b{i}", "stratum": "small_b"} for i in range(3)
+    ])
     cfg = SplitConfig(strategy="hash", stratify_by="stratum", seed=1, lockbox_seed=0)
     assignment = assign_splits(df, "group", cfg)
-    assert set(assignment) == set(df["group"])
-    assert set(assignment.values()) == {"visible", "hidden", "lockbox"}
+    for prefix in ("a", "b"):
+        sub = [assignment[f"{prefix}{i}"] for i in range(3)]
+        assert set(sub) == {"visible", "hidden", "lockbox"}
 
 
-def test_assign_splits_hash_stratified_refuses_empty_overall_split():
-    df = pd.DataFrame([{"group": "g0", "stratum": "a"}])
-    cfg = SplitConfig(strategy="hash", stratify_by="stratum")
-    with pytest.raises(ValueError, match="empty"):
+@pytest.mark.parametrize("n_tiny", [1, 2])
+def test_assign_splits_hash_stratified_refuses_stratum_with_fewer_than_three_groups(n_tiny):
+    rows = [{"group": f"m{i}", "stratum": "main"} for i in range(20)]
+    rows += [{"group": f"t{i}", "stratum": "tiny_stratum"} for i in range(n_tiny)]
+    df = pd.DataFrame(rows)
+    cfg = SplitConfig(strategy="hash", stratify_by="stratum", seed=1, lockbox_seed=0)
+    with pytest.raises(ValueError, match="tiny_stratum"):
         assign_splits(df, "group", cfg)
 
 
