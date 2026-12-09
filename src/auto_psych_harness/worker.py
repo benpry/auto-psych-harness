@@ -2,16 +2,25 @@
 
 The invariant: **no process that executes model code ever holds a held-out
 response.** The harness process loads no model code. For each evaluation it
-starts a child (``run_job``) and sends it a ``FitJob``: the model file, the
-plug-in names, the visible rows with their responses, and the held-out
-*contexts* (no responses). The child validates the model, fits it on the
-visible rows (or takes given parameters), predicts each held-out context, and
-sends back plain JSON: parameters, in-sample log-likelihood, convergence and
-predictions. The parent scores those predictions against the held-out
-responses with the family's ``log_prob``.
+starts a child (``run_job``), which is started by a fork server (itself a
+fresh interpreter) and so inherits none of the parent's memory. The child
+works in two phases.
 
-The child is started by a fork server, which is itself a fresh interpreter, so
-it inherits none of the parent's memory.
+- **Phase 1 (visible).** The child gets only the visible rows, with their
+  responses. It validates the model, fits it (or takes given parameters) and
+  predicts the visible rows. It replies in JSON: parameters, convergence,
+  the fitter's note and the visible predictions, or the model's error. This
+  is the only phase whose text may reach agents. The harness computes the
+  in-sample log-likelihood from the visible predictions and responses, so the
+  model cannot forge it.
+- **Phase 2 (held out).** Only after phase 1's reply does the harness send
+  the held-out contexts (never their responses). The child replies with
+  numbers only: one byte ``1`` and then exactly one little-endian float64 per
+  held-out trial, split after split. Anything else (an error, a wrong size,
+  death, the time limit) rejects the candidate with the fixed reason
+  ``HELD_OUT_FAILURE``. Nothing the model makes in phase 2 except its
+  predictions, which the harness scores, can reach an agent, so model code
+  cannot spell held-out contexts into a reason, a parameter name or a note.
 
 **Attribution follows a handshake.** Before any model code is imported, the
 child starts its own process group, starts a thread that kills it if the
@@ -20,29 +29,28 @@ Model code cannot forge that message, because it has not been loaded yet.
 
 - A worker that fails to start or to hand-shake is ``InfrastructureError``.
 - After the handshake, anything that goes wrong is the model's failure:
-  dying (an exit, a signal, running out of memory), not delivering its whole
-  result within ``timeout_s`` (the deadline bounds the read itself, so a
-  reply that stalls midway is cut off), announcing a result larger than
-  ``MAX_REPLY_BYTES``, sending a result that is not JSON of the expected shape (or nests so deeply
-  that parsing it overflows), or reporting ``error``, which the model could
-  forge. The candidate is rejected with a generic reason and an
-  ``error_type`` naming the kind of failure. If a harness bug makes every
-  model fail this way, the seeds all fail alike, and the loop's seed rule
-  turns that into an infrastructure error.
+  dying (an exit, a signal, running out of memory), not delivering a whole
+  reply within ``timeout_s`` (the deadline bounds the read itself, so a reply
+  that stalls midway is cut off), announcing a reply larger than
+  ``MAX_REPLY_BYTES``, a phase-1 reply that is not JSON of the exact shape
+  (parameters must be finite floats, the visible predictions one float per
+  trial) or that nests so deeply that parsing it overflows, or reporting
+  ``error``, which the model could forge. The candidate is rejected with a
+  generic reason and an ``error_type`` naming the kind of failure. If a
+  harness bug makes every model fail this way, the seeds all fail alike, and
+  the loop's seed rule turns that into an infrastructure error.
 
-The result is read as JSON, never unpickled: the model controls the child and
-could otherwise send objects that run code in the parent. Its exact shape is
-checked: parameters and wall time must be finite floats, the in-sample
-log-likelihood a float, and each split's predictions one float per trial;
-anything else is the model's failure. A successful result has ``status: ok``
-and ``params``, ``train_loglik``, ``converged``, ``note``, ``predictions`` (a
-float array per requested split) and ``wall_time_s``. A model failure has ``reason`` (which may reach agents and never describes held-out
-rows), ``detail`` (harness only) and ``error_type``.
+Replies are read as JSON or raw floats, never unpickled: the model controls
+the child and could otherwise send objects that run code in the parent. A
+successful result has ``status: ok`` and ``params``, ``train_loglik``,
+``converged``, ``note``, ``predictions`` (a float array per requested split)
+and ``wall_time_s`` (measured by the harness). A model failure has
+``reason`` (which may reach agents and never describes held-out rows),
+``detail`` (harness only) and ``error_type``.
 
-On timeout, or whenever ``run_job`` returns or raises, the child's whole
-process group is killed, so subprocesses the model started die too.
-
-The step-2 sandbox adds filesystem and network isolation around this child.
+On timeout, or whenever ``run_job`` returns or raises, the child's process
+group is killed. Model code can escape that (see ``docs/design.md``); the
+step-2 sandbox adds a PID namespace and filesystem and network isolation.
 """
 
 from __future__ import annotations
@@ -67,13 +75,13 @@ import numpy as np
 
 from auto_psych_harness.attribution import model_failure_reason
 from auto_psych_harness.data import ModelData
-from auto_psych_harness.errors import InfrastructureError
+from auto_psych_harness.errors import ContractViolation, InfrastructureError
 
 PRELOAD = ["auto_psych_harness.worker", "numpy", "pandas", "scipy.optimize"]
 _CONTEXT = multiprocessing.get_context("forkserver")
 _CONTEXT.set_forkserver_preload(PRELOAD)
 
-HELD_OUT_FAILURE = "the model failed while predicting held-out trials ({})"
+HELD_OUT_FAILURE = "the model failed while predicting held-out trials"
 INVALID_RESULT = "the model's worker returned an invalid result"
 HANDSHAKE_TIMEOUT_S = 120.0
 MAX_REPLY_BYTES = 256 * 2**20
@@ -87,8 +95,8 @@ class FitJob:
     fitter: str
     fitter_options: dict
     seed: int
-    train: ModelData                          # the visible rows, with responses
-    predict: dict[str, tuple[Any, int]]       # split -> (context, number of trials); no responses
+    train: ModelData                          # the visible rows, with responses (phase 1)
+    predict: dict[str, tuple[Any, int]]       # split -> (context, number of trials), no responses (phase 2)
     params: dict[str, float] | None = None    # given: skip fitting and predict at these
 
 
@@ -104,38 +112,43 @@ def _plugins(job: FitJob) -> tuple:
     return get_contract(job.contract), get_family(job.family), get_fitter(job.fitter, **job.fitter_options)
 
 
-def execute(job: FitJob, contract: Any, family: Any, fitter: Any) -> dict:
-    """Load and run the model (in the child, after the handshake)."""
+def fit_visible(job: FitJob, contract: Any, family: Any, fitter: Any) -> tuple[dict, Any, dict | None]:
+    """Phase 1, in the child after the handshake: validate, fit (or take
+    ``job.params``) and predict the visible rows. Returns the reply and, if
+    it succeeded, the model and its parameters for phase 2."""
     from auto_psych_harness.fitting import Fit
 
-    start = time.perf_counter()
     path = Path(job.model_path)
-    split = None
     try:
         model = contract.validate(path, job.train, family)
         if job.params is None:
             fit = fitter.fit(model, job.train, seed=job.seed)
         else:
             fit = Fit(dict(job.params), float("nan"), True, "")
-        predictions = {}
-        for split, (context, n) in job.predict.items():
-            predictions[split] = fitter.predict(model, fit.params, context, n)
+        visible = fitter.predict(model, fit.params, job.train.context, len(job.train))
     except BaseException as exc:  # noqa: BLE001  (model code may raise anything)
         reason = model_failure_reason(exc, path)
         if reason is None:
-            return {"status": "error", "detail": traceback.format_exc()}
-        if split is not None:
-            return _failure(HELD_OUT_FAILURE.format(type(exc).__name__), f"{split}: {reason}", type(exc).__name__)
-        return _failure(reason, reason, type(exc).__name__)
-    return {
-        "status": "ok",
-        "params": fit.params,
-        "train_loglik": fit.train_loglik,
-        "converged": fit.converged,
-        "note": fit.note,
-        "predictions": predictions,
-        "wall_time_s": time.perf_counter() - start,
-    }
+            return {"status": "error", "detail": traceback.format_exc()}, None, None
+        return _failure(reason, reason, type(exc).__name__), None, None
+    reply = {"status": "ok", "params": fit.params, "converged": fit.converged, "note": fit.note,
+             "visible": visible}
+    return reply, model, fit.params
+
+
+def predict_held_out(model: Any, params: dict, fitter: Any, predict: dict[str, tuple[Any, int]]) -> bytes:
+    """Phase 2, in the child: ``b"\\x01"`` and the float64 predictions of
+    each split in turn, or ``b"\\x00"`` if anything fails."""
+    try:
+        parts = []
+        for context, n in predict.values():
+            prediction = np.asarray(fitter.predict(model, params, context, n), dtype="<f8")
+            if prediction.shape != (n,):
+                return b"\x00"
+            parts.append(prediction.tobytes())
+        return b"\x01" + b"".join(parts)
+    except BaseException:  # noqa: BLE001
+        return b"\x00"
 
 
 def _plain(value: Any) -> Any:
@@ -154,7 +167,7 @@ def _die_with_harness(alive) -> None:
     os.killpg(0, signal.SIGKILL)
 
 
-def _child_main(job: FitJob, conn, alive) -> None:
+def _child_main(job: FitJob, conn, alive, held_out) -> None:
     try:
         os.setsid()
         os.chdir(Path(job.model_path).parent)
@@ -165,11 +178,16 @@ def _child_main(job: FitJob, conn, alive) -> None:
         return
     conn.send_bytes(json.dumps({"handshake": "ready"}).encode())
     # Model code runs from here on.
+    model = None
     try:
-        payload = json.dumps(execute(job, *plugins), default=_plain)
+        reply, model, params = fit_visible(job, *plugins)
+        payload = json.dumps(reply, default=_plain)
     except BaseException:  # noqa: BLE001
-        payload = json.dumps({"status": "error", "detail": traceback.format_exc()})
+        model, payload = None, json.dumps({"status": "error", "detail": traceback.format_exc()})
     conn.send_bytes(payload.encode("utf-8"))
+    if model is None:
+        return
+    conn.send_bytes(predict_held_out(model, params, plugins[2], held_out.recv()))
     conn.close()
 
 
@@ -184,32 +202,28 @@ def _real(value: Any, finite: bool = True) -> bool:
     return math.isfinite(value) or not finite
 
 
-def _well_formed(result: Any, job: FitJob) -> bool:
-    """The exact shape of a result: parameters and wall time are finite
-    floats, the in-sample log-likelihood is a float (it may be ``-inf``), and
-    each split's predictions are a list of one float per trial."""
+def _well_formed(result: Any, n_visible: int) -> bool:
+    """The exact shape of a phase-1 reply. A success has exactly ``status``,
+    ``params`` (names to finite floats), ``converged``, ``note`` and
+    ``visible`` (one float per visible trial)."""
     if not isinstance(result, dict):
         return False
     status = result.get("status")
     if status == "error":
         return isinstance(result.get("detail"), str)
     if status == "model_failure":
-        return isinstance(result.get("reason"), str) and isinstance(result.get("detail"), str)
-    if status != "ok":
-        return False
-    params, predictions = result.get("params"), result.get("predictions")
+        return (isinstance(result.get("reason"), str) and isinstance(result.get("detail"), str)
+                and isinstance(result.get("error_type"), (str, type(None))))
+    params, visible = result.get("params"), result.get("visible")
     return (
-        isinstance(params, dict)
+        set(result) == {"status", "params", "converged", "note", "visible"}
+        and status == "ok"
+        and isinstance(params, dict)
         and all(isinstance(k, str) and _real(v) for k, v in params.items())
-        and _real(result.get("train_loglik"), finite=False)
-        and isinstance(result.get("converged"), bool)
-        and isinstance(result.get("note"), str)
-        and _real(result.get("wall_time_s"))
-        and isinstance(predictions, dict)
-        and set(predictions) == set(job.predict)
-        and all(isinstance(predictions[s], list) and len(predictions[s]) == n
-                and all(_real(v, finite=False) for v in predictions[s])
-                for s, (_, n) in job.predict.items())
+        and isinstance(result["converged"], bool)
+        and isinstance(result["note"], str)
+        and isinstance(visible, list) and len(visible) == n_visible
+        and all(_real(v, finite=False) for v in visible)
     )
 
 
@@ -260,40 +274,72 @@ def _recv(conn, deadline: float | None, cap: int = MAX_REPLY_BYTES) -> bytes:
     return _read_exact(conn.fileno(), size, deadline)
 
 
-def _decode(payload: bytes, job: FitJob) -> dict:
-    """A post-handshake result; anything malformed is the model's failure."""
+def _decode(payload: bytes, n_visible: int) -> dict:
+    """A phase-1 reply; anything malformed is the model's failure."""
     try:
         result = json.loads(payload)
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         return _failure(INVALID_RESULT, f"the result could not be parsed: {type(exc).__name__}", "InvalidResult")
-    if not _well_formed(result, job):
+    if not _well_formed(result, n_visible):
         return _failure(INVALID_RESULT, f"unexpected result shape: {str(result)[:200]}", "InvalidResult")
     if result["status"] == "error":
         return _failure("the model's worker reported an error", result["detail"], "WorkerError")
     if result["status"] == "ok":
         result["params"] = {k: float(v) for k, v in result["params"].items()}
-        result["train_loglik"] = float(result["train_loglik"])
-        result["wall_time_s"] = float(result["wall_time_s"])
-        result["predictions"] = {s: np.asarray(v, dtype=float) for s, v in result["predictions"].items()}
+        result["visible"] = np.asarray(result["visible"], dtype=float)
     return result
 
 
-def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
-    """Run ``job`` in a fresh child process and return its result (see the
-    module docstring). ``timeout_s`` limits the time after the handshake;
-    ``None`` means no limit. Raises ``InfrastructureError`` only if the
-    worker fails before model code is loaded.
+def _send_quietly(conn, obj: Any) -> None:
+    """Send ``obj`` to the child; if the child is gone, the read side reports it."""
+    try:
+        conn.send(obj)
+    except (OSError, ValueError):
+        pass
 
-    The child never learns where the model file lives: its source is copied
+
+def _held_out_predictions(receiver, held_out, job: FitJob, deadline: float | None) -> dict | str:
+    """Phase 2: send the held-out contexts, read back exactly one float per
+    trial. Returns the predictions per split, or a harness-only detail."""
+    threading.Thread(target=_send_quietly, args=(held_out, dict(job.predict)), daemon=True).start()
+    sizes = [n for _, n in job.predict.values()]
+    expected = 1 + 8 * sum(sizes)
+    try:
+        payload = _recv(receiver, deadline, cap=expected)
+    except _Stalled:
+        return "phase 2: the time limit passed"
+    except _TooLarge:
+        return "phase 2: the reply announced the wrong size"
+    except EOFError:
+        return "phase 2: the worker died"
+    if len(payload) != expected or payload[:1] != b"\x01":
+        return f"phase 2: a reply of {len(payload)} bytes, not a success of {expected}"
+    values = np.frombuffer(payload, dtype="<f8", offset=1).astype(float)
+    bounds = np.cumsum([0, *sizes])
+    return {split: values[bounds[i]:bounds[i + 1]] for i, split in enumerate(job.predict)}
+
+
+def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
+    """Run ``job`` in a fresh child process, in the two phases of the module
+    docstring, and return the result. ``timeout_s`` limits the time after
+    the handshake, both phases together; ``None`` means no limit. Raises
+    ``InfrastructureError`` only if the worker fails before model code is
+    loaded.
+
+    The child never learns where the model file lives: its bytes are copied
     into a fresh temporary directory, which becomes the child's working
     directory and is removed afterwards."""
+    from auto_psych_harness.families import get_family
+
     name = Path(job.model_path).name
     workdir = Path(tempfile.mkdtemp(prefix="aph-worker-"))
     shutil.copyfile(job.model_path, workdir / name)  # bytes: the file may not be text
-    child_job = replace(job, model_path=str(workdir / name))
+    child_job = replace(job, model_path=str(workdir / name), predict={})
     receiver, sender = _CONTEXT.Pipe(duplex=False)
     alive_receiver, alive_sender = _CONTEXT.Pipe(duplex=False)
-    process = _CONTEXT.Process(target=_child_main, args=(child_job, sender, alive_receiver), daemon=True)
+    held_out_receiver, held_out_sender = _CONTEXT.Pipe(duplex=False)
+    process = _CONTEXT.Process(target=_child_main, args=(child_job, sender, alive_receiver, held_out_receiver),
+                               daemon=True)
     try:
         try:
             process.start()
@@ -301,6 +347,7 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
             raise InfrastructureError(f"could not start a model worker for {name}: {exc}") from exc
         sender.close()
         alive_receiver.close()
+        held_out_receiver.close()
         try:
             hello = json.loads(_recv(receiver, time.monotonic() + HANDSHAKE_TIMEOUT_S, cap=2**20))
         except (EOFError, ValueError, _Stalled, _TooLarge):
@@ -308,7 +355,8 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
         if not isinstance(hello, dict) or hello.get("handshake") != "ready":
             detail = hello.get("detail") if isinstance(hello, dict) else "no handshake"
             raise InfrastructureError(f"the model worker for {name} failed before loading the model: {detail}")
-        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        start = time.monotonic()
+        deadline = None if timeout_s is None else start + timeout_s
         try:
             payload = _recv(receiver, deadline)
         except _Stalled as exc:
@@ -319,10 +367,31 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
         except EOFError:
             process.join(5)
             return _failure("the model's worker process died", f"exit code {process.exitcode}", "WorkerDied")
-        return _decode(payload, job)
+        result = _decode(payload, len(job.train))
+        if result["status"] != "ok":
+            return result
+        family = get_family(job.family)
+        try:
+            visible = family.check_prediction(result["visible"], len(job.train))
+        except ContractViolation as exc:
+            return _failure(f"its predictions for the visible trials are invalid: {exc}", str(exc),
+                            "ContractViolation")
+        predictions = _held_out_predictions(receiver, held_out_sender, job, deadline)
+        if isinstance(predictions, str):
+            return _failure(HELD_OUT_FAILURE, predictions, "HeldOutFailure")
+        return {
+            "status": "ok",
+            "params": dict(job.params) if job.params is not None else result["params"],
+            "train_loglik": float(np.sum(family.log_prob(job.train.y, visible))),
+            "converged": result["converged"],
+            "note": result["note"],
+            "predictions": predictions,
+            "wall_time_s": time.monotonic() - start,
+        }
     finally:
         _kill_group(process)
         alive_sender.close()
+        held_out_sender.close()
         receiver.close()
         process.join(5)
         shutil.rmtree(workdir, ignore_errors=True)

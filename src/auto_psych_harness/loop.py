@@ -26,8 +26,10 @@ redone, except that a call whose ``agent.json`` exists is not made again (its
 workspace is gated as it stands).
 
 **Model code never runs here.** Validation, fitting and prediction run in a
-model worker (``worker.py``) that receives the visible rows and held-out
-contexts without responses; this process scores the returned predictions.
+model worker (``worker.py``): it fits on the visible rows first, and only
+then receives the held-out contexts (without responses), for which it may
+return numbers only. This process computes the in-sample log-likelihood and
+scores the held-out predictions.
 
 **Failures.** A model's failure rejects the candidate (``attribution.py``).
 Anything else, including an agent outcome of ``limit`` or ``error``, raises

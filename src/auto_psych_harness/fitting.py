@@ -9,7 +9,9 @@ code, and never sees held-out responses. It has a ``name`` and two methods:
 - ``predict(model, params, context, n)``: the family's prediction for ``n``
   trials described by ``context`` (held-out trials come without responses).
 
-The harness, which loads no model code, turns held-out predictions into a
+The harness, which loads no model code, recomputes the in-sample
+log-likelihood from the worker's visible predictions (it does not trust the
+fitter's ``train_loglik``) and turns held-out predictions into a
 ``FitResult`` with ``family.log_prob`` and ``assess``.
 """
 

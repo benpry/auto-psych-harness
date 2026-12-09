@@ -254,7 +254,7 @@ def test_workers_die_when_the_harness_is_killed(write_model, tmp_path):
     script.write_text(f"""
 import numpy as np
 from auto_psych_harness.data import ModelData
-from auto_psych_harness.worker import HELD_OUT_FAILURE, FitJob, run_job
+from auto_psych_harness.worker import FitJob, run_job
 if __name__ == "__main__":
     data = ModelData({{"x": np.zeros(4)}}, np.array([0, 1, 0, 1]), np.array(["a", "a", "b", "b"]))
     run_job(FitJob(model_path={str(model)!r}, contract="predictive", family="bernoulli", fitter="mle",
