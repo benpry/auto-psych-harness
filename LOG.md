@@ -133,3 +133,26 @@ Lessons learned while building the harness. Newest last.
 - **A test for a cleanup line needs a case only that line covers.** Timeouts kill the process
   group twice (explicitly and in `finally`), so only a job that returns normally while leaving a
   subprocess behind fails when the `finally` kill is removed.
+
+## 2026-12-08: fifth review (lockbox resumes, shared processes, task plug-ins, torn lines)
+
+- **Every job that runs model code needs the attempt rule, not just admission.** A zoo model
+  that killed the harness only at lockbox time did so on every resume, and the run never
+  finished. Save results per unit of work as soon as each is known, and mark each job with an
+  attempt count while it runs.
+- **A process shared between jobs is a channel between them.** One model SIGSTOPped the shared
+  fork server; the next candidate's `process.start()` hung and the innocent candidate was blamed.
+  Spawn a fresh interpreter per job (about 0.5 s vs. 0.005 s; the suite went from 1 to 4
+  minutes), and put a deadline on everything the harness waits for, start included. Only a PID
+  namespace truly separates jobs.
+- **Test plug-in paths at the loop level, not just the unit level.** The `module:attribute`
+  family worked in worker tests, but the loop passed the family's name instead of its spec.
+- **Hide what is derived from the response, not just the response.** Let the task declare
+  response-derived columns; drop them from current trials and keep them in history. Rank with
+  ties (`dense`) when several trials share a position.
+- **Do anything that can fail on harness-built data in the main thread.** Pickling in a send
+  thread swallowed the error and the candidate timed out and was blamed.
+- **Atomic writes do not cover appends.** Drop a torn final JSONL line with a warning (and cut it
+  before the next append); raise on corruption anywhere else.
+- **Prompts must take family-specific text from the family**, or a new family silently gets
+  the wrong instructions.
