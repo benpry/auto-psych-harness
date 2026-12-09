@@ -726,6 +726,21 @@ def test_run_passes_contract_options_to_get_contract(cfg, monkeypatch):
         seen.append((name, options))
         return real_get_contract(name)
 
+    seen_jobs = []
+    real_run_job = loop.run_job
+
+    def spy_job(fit_job, *args, **kwargs):
+        seen_jobs.append(fit_job.contract_options)
+        return real_run_job(replace(fit_job, contract_options={}), *args, **kwargs)
+
     monkeypatch.setattr(loop, "get_contract", spy)
-    loop.Run(replace(cfg, contract_options={"alpha": 0.5}), stub(cfg))
+    monkeypatch.setattr(loop, "run_job", spy_job)
+    opened = loop.Run(replace(cfg, contract_options={"alpha": 0.5}), stub(cfg))
     assert seen == [("predictive", {"alpha": 0.5})]
+
+    ws = opened.dir / "test_ws"
+    opened._prepare_workspace(ws, previous=None)
+    assert read_json(ws / "workspace.json")["contract_options"] == {"alpha": 0.5}
+
+    opened._run_job(TOY / "seeds/predictive/bias.py", "seed__bias", "hidden")
+    assert seen_jobs == [{"alpha": 0.5}]

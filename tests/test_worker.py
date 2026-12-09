@@ -631,3 +631,29 @@ def predict(params, context):
         sandbox=True,
     )
     assert collide_res["status"] == "model_failure" and collide_res["error_type"] == "InvalidResult"
+
+
+def test_worker_forwards_contract_options(write_model, logistic_data, monkeypatch):
+    from auto_psych_harness import contracts, worker
+    from auto_psych_harness.modelfile import read_model_file
+
+    default_job = job(write_model(LOGISTIC), logistic_data)
+    assert default_job.contract_options == {}
+
+    seen = []
+    real_get_contract = contracts.get_contract
+
+    def spy(name, **options):
+        seen.append((name, options))
+        return real_get_contract(name)
+
+    monkeypatch.setattr(contracts, "get_contract", spy)
+    worker._plugins(job(write_model(LOGISTIC), logistic_data, contract_options={"alpha": 0.5}))
+    assert seen == [("predictive", {"alpha": 0.5})]
+
+    monkeypatch.undo()
+    model_path = write_model(LOGISTIC)
+    model_file = read_model_file(model_path, contracts.get_contract("predictive"))
+    bad_job = job(model_path, logistic_data, contract_options={"unknown": 1}, model_file=model_file)
+    with pytest.raises(InfrastructureError, match="failed before loading"):
+        run_job(bad_job)

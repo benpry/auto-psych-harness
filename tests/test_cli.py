@@ -126,3 +126,41 @@ def test_a_zoo_model_that_kills_the_harness_during_the_lockbox_is_left_unscored(
     assert scores["round_002__slot_0"]["score"] is None
     assert "lockbox unscored (model failure)" in scores["round_002__slot_0"]["error"]
     assert all(v["score"] is not None for k, v in scores.items() if k != "round_002__slot_0")
+
+
+def test_check_model_forwards_contract_options(tmp_path, monkeypatch, capsys):
+    import pickle
+    import shutil
+
+    from auto_psych_harness import cli
+    from auto_psych_harness.records import write_json
+    from auto_psych_harness.task import copy_task_code, load_task, model_data
+
+    task = load_task(TOY / "task.py")
+    ws = tmp_path / "workspace"
+    (ws / "data").mkdir(parents=True)
+    copied = copy_task_code(TOY / "task.py", ws / "task_code", family=task.family)
+    with (ws / "data/visible_model_data.pkl").open("wb") as handle:
+        pickle.dump(model_data(task, task.load_data()), handle)
+    shutil.copyfile(TOY / "proposals/true_model.py", ws / "model.py")
+    write_json(ws / "workspace.json", {
+        "contract": "predictive",
+        "contract_options": {"alpha": 0.5},
+        "family": task.family,
+        "fitter": {"name": "mle", "n_starts": 2},
+        "model_data": "data/visible_model_data.pkl",
+        "task_module": copied.module,
+        "task_file": f"task_code/{copied.file.name}",
+    })
+
+    seen = []
+    real_get_contract = cli.get_contract
+
+    def spy(name, **options):
+        seen.append((name, options))
+        return real_get_contract(name)
+
+    monkeypatch.setattr(cli, "get_contract", spy)
+    assert main(["check-model", "--workspace", str(ws)]) == 0
+    assert "passed" in capsys.readouterr().out
+    assert seen == [("predictive", {"alpha": 0.5})]
