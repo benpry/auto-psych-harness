@@ -11,7 +11,9 @@ A task is a Python file that defines ``TASK``, an object with
   response (RefBank's ``choice_id``, ``correct``). They are dropped from the
   trials being described, like the response, and kept in history;
 - ``lenses``: optional exploration prompts for explore slots;
-- ``load_data()``: the data table, one row per trial;
+- ``load_data()``: the data table, one row per trial; every response must be
+  valid for the family and its trial (the loop raises ``TaskError`` when the
+  run opens otherwise), so drop trials not modeled (timed-out choices) here;
 - ``context(rows, history)``: what models may read about ``rows`` (given
   without their responses or response-derived columns). ``history`` holds rows with responses; a
   trial's context may use those of its own group that come before it by

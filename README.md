@@ -8,22 +8,48 @@ once.
 The task, the model contract, the fitter and the agent backend are plug-ins chosen in each run's
 config. See `docs/design.md` for the interfaces.
 
-**Status: step 1.** Only the `predictive` contract, the `bernoulli` family, an MLE fitter and a
-stub agent backend exist. There are no real agent CLIs and no sandbox yet.
+**Status: steps 1 to 3 of the build plan are built, and much of step 4's loop (no critic yet).**
+What exists:
+
+- the `predictive` contract; the families `bernoulli`, `categorical_varying`, `poisson`,
+  `negative_binomial` and `sequential_action` (or a task's own, named `module:attribute`); the
+  fitters `mle`, `jax_mle` and `numpyro_nuts`;
+- model workers that fit on visible data and predict held-out trials step by step, in the OS
+  sandbox (`bwrap` on Linux, Seatbelt on macOS); see `docs/sandbox.md`;
+- the agent backends `claude_code`, `codex`, `agy` and `opencode`, sandboxed, with usage limits,
+  token spend and an optional budget, and the `stub` backend for tests;
+- resume, a run manifest with the code commit, and a lockbox scored once.
+
+The `pymc_full` and `sequential_step` contracts and the critic stage are designs only
+(`docs/design.md`).
 
 ## Try it
 
 ```sh
 uv sync
 uv run auto-psych-harness run --config examples/toy_binary/config.yaml   # writes examples/toy_binary/runs/toy
-uv run pytest                                                            # ~4 min (each model job spawns a fresh interpreter)
+uv run pytest -m "not slow"   # the fast suite: 190 tests in about 4 s
+uv run pytest                 # everything: 141 more tests, about 15 min (model workers, the sandbox, the CLI, the loop and MCMC)
 ```
 
 The toy task (`examples/toy_binary/`) has synthetic binary choices generated from a known model,
 two seed models, and stub proposals: the true model (admitted), a duplicate of a seed and a broken
 model (both rejected).
 
+**Calling `run()` from a script.** Model workers are fresh interpreters started as
+`python -m auto_psych_harness.worker`, not `multiprocessing` children, so they never re-import
+your script: it works without an `if __name__ == "__main__":` guard. Keep the guard anyway if
+your script starts processes of its own, or if it may be imported.
+
 ## A new task
 
 Write a `task.py` that defines `TASK` (see `src/auto_psych_harness/task.py`), a `description.md`,
 seed models under `seeds/<contract>/`, and a `config.yaml`. Copy `examples/toy_binary/` to start.
+
+- Modules beside `task.py` (a family named `module:attribute`, helpers) import by name. Model
+  workers and agents get a copy of those `.py` files, never the task directory, so keep data out
+  of them and do not read data when `task.py` is imported.
+- Contexts may hold instances of classes the task defines.
+- Every response must be valid for the task's family (a choice within its trial's option set, a
+  count ≥ 0); the run stops with a `TaskError` otherwise. Drop trials you do not model (timed-out
+  choices, say) in `load_data()`.
