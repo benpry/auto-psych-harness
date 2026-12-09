@@ -37,9 +37,11 @@ class Zoo:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
 
-    def record(self, entry_id: str, model_path: Path, fit: FitResult, origin: dict) -> ZooEntry:
+    def record(self, entry_id: str, source: bytes, fit: FitResult, origin: dict) -> ZooEntry:
+        """Add an entry whose ``model.py`` holds ``source`` (the bytes that were evaluated)."""
+
         def build(staging: Path) -> None:
-            shutil.copyfile(model_path, staging / "model.py")
+            (staging / "model.py").write_bytes(source)
             write_json(staging / "fit.json", fit.to_record())
             write_json(staging / "origin.json", {"entry_id": entry_id, **origin})
 

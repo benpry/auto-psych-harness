@@ -50,8 +50,9 @@ def test_duplicates_are_judged_trial_by_trial_not_by_group_sums():
 def test_zoo_records_atomically_and_drops_an_unfinished_round(tmp_path, write_model):
     zoo = Zoo(tmp_path / "zoo")
     model = write_model('"""h"""\nPARAMS = {}\n')
-    zoo.record("seed__a", model, fit([-1] * 6), {"round": 0})
-    zoo.record("round_001__slot_0", model, fit([-0.5] * 6), {"round": 1})
+    source = model.read_bytes()
+    zoo.record("seed__a", source, fit([-1] * 6), {"round": 0})
+    zoo.record("round_001__slot_0", source, fit([-0.5] * 6), {"round": 1})
     assert [e.entry_id for e in zoo.entries()] == ["round_001__slot_0", "seed__a"]
     assert zoo.fits()["seed__a"].score == -6
     assert zoo.get("seed__a").model_path.read_text() == model.read_text()

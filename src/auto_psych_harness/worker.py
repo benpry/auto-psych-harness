@@ -76,6 +76,7 @@ import numpy as np
 from auto_psych_harness.attribution import model_failure_reason
 from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import ContractViolation, InfrastructureError
+from auto_psych_harness.modelfile import read_model_bytes
 
 PRELOAD = ["auto_psych_harness.worker", "numpy", "pandas", "scipy.optimize"]
 _CONTEXT = multiprocessing.get_context("forkserver")
@@ -98,6 +99,7 @@ class FitJob:
     train: ModelData                          # the visible rows, with responses (phase 1)
     predict: dict[str, tuple[Any, int]]       # split -> (context, number of trials), no responses (phase 2)
     params: dict[str, float] | None = None    # given: skip fitting and predict at these
+    source: bytes | None = None               # the model file's bytes, if already read
 
 
 def _failure(reason: str, detail: str, error_type: str | None) -> dict:
@@ -326,15 +328,23 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
     ``InfrastructureError`` only if the worker fails before model code is
     loaded.
 
-    The child never learns where the model file lives: its bytes are copied
+    The model file's bytes are ``job.source`` or, if that is ``None``, read
+    with ``read_model_bytes`` (an unreadable file is the model's failure).
+    The child never learns where the model file lives: the bytes are written
     into a fresh temporary directory, which becomes the child's working
     directory and is removed afterwards."""
     from auto_psych_harness.families import get_family
 
     name = Path(job.model_path).name
+    source = job.source
+    if source is None:
+        try:
+            source = read_model_bytes(Path(job.model_path))
+        except ContractViolation as exc:
+            return _failure(str(exc), str(exc), "ModelFile")
     workdir = Path(tempfile.mkdtemp(prefix="aph-worker-"))
-    shutil.copyfile(job.model_path, workdir / name)  # bytes: the file may not be text
-    child_job = replace(job, model_path=str(workdir / name), predict={})
+    (workdir / name).write_bytes(source)
+    child_job = replace(job, model_path=str(workdir / name), predict={}, source=None)
     receiver, sender = _CONTEXT.Pipe(duplex=False)
     alive_receiver, alive_sender = _CONTEXT.Pipe(duplex=False)
     held_out_receiver, held_out_sender = _CONTEXT.Pipe(duplex=False)

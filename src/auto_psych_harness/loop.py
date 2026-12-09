@@ -43,11 +43,10 @@ backends replace the stub.
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import pickle
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -61,6 +60,7 @@ from auto_psych_harness.errors import ContractViolation, InfrastructureError
 from auto_psych_harness.families import get_family
 from auto_psych_harness.fitting import FitResult, assess
 from auto_psych_harness.ledger import Ledger
+from auto_psych_harness.modelfile import read_model_file
 from auto_psych_harness.prompts import ledger_digest, proposer_prompt, role_brief, zoo_table
 from auto_psych_harness.ranking import duplicate_of, rank
 from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
@@ -87,13 +87,6 @@ def derived_seed(seed: int, entry_id: str) -> int:
     return int.from_bytes(hashlib.sha256(f"{seed}:{entry_id}".encode()).digest()[:4], "little")
 
 
-def _docstring(path: Path) -> str:
-    try:
-        return ast.get_docstring(ast.parse(path.read_text(encoding="utf-8"))) or ""
-    except (SyntaxError, ValueError):
-        return ""
-
-
 @dataclass(frozen=True)
 class Evaluation:
     """A candidate's gate outcome. ``fit`` is set when the fit ran.
@@ -107,6 +100,7 @@ class Evaluation:
     fit: FitResult | None = None
     detail: str = ""
     error_type: str | None = None   # the exception class, when model code raised
+    source: bytes | None = None     # the model file's bytes, as read once and evaluated
 
     def to_record(self) -> dict:
         return {"admitted": self.admitted, "reason": self.reason, "detail": self.detail,
@@ -164,7 +158,8 @@ class Run:
 
     # -- gates -------------------------------------------------------------
 
-    def _run_job(self, model_path: Path, entry_id: str, split: str, params: dict | None = None) -> dict:
+    def _run_job(self, model_path: Path, entry_id: str, split: str, params: dict | None = None,
+                 source: bytes | None = None) -> dict:
         """Run the model in a worker that gets the visible rows and the
         ``split``'s context, never its responses. Candidates get
         ``model_timeout_s``; seeds are never time-limited. Raises
@@ -175,7 +170,7 @@ class Run:
             model_path=str(model_path), contract=self.contract.name, family=self.family.name,
             fitter=self.cfg.fitter.name, fitter_options=dict(self.cfg.fitter.options),
             seed=derived_seed(self.cfg.split.seed, entry_id), train=self.data["visible"],
-            predict={split: (held_out.context, len(held_out))}, params=params,
+            predict={split: (held_out.context, len(held_out))}, params=params, source=source,
         ), timeout_s=None if entry_id.startswith(SEED_PREFIX) else self.cfg.model_timeout_s)
 
     def _held_out_loglik(self, result: dict, split: str) -> np.ndarray:
@@ -185,15 +180,22 @@ class Run:
         return np.asarray(self.family.log_prob(data.y, prediction), dtype=float)
 
     def evaluate(self, model_path: Path, entry_id: str) -> Evaluation:
-        """Gate one model file: it exists, meets the contract, fits to a
-        trusted and finite held-out log-likelihood, and duplicates no zoo
-        entry. Model code runs only in the worker (``worker.py``); the
-        held-out responses never leave this process. Raises
-        ``InfrastructureError`` for failures not the model's."""
-        if not model_path.exists():
-            return Evaluation(False, f"the agent wrote no {self.contract.model_filename}", "")
-        hypothesis = _docstring(model_path)
-        result = self._run_job(model_path, entry_id, "hidden")
+        """Gate one model file: it is a readable regular file
+        (``modelfile.py``), meets the contract, fits to a trusted and finite
+        held-out log-likelihood, and duplicates no zoo entry. Its bytes are
+        read once; the same bytes go to the worker and, if admitted, to the
+        zoo (``Evaluation.source``). Model code runs only in the worker
+        (``worker.py``); the held-out responses never leave this process.
+        Raises ``InfrastructureError`` for failures not the model's."""
+        try:
+            model_file = read_model_file(model_path)
+        except ContractViolation as exc:
+            return Evaluation(False, str(exc), "", detail=str(exc), error_type="ModelFile")
+        return replace(self._gate(model_path, entry_id, model_file.source, model_file.docstring),
+                       source=model_file.source)
+
+    def _gate(self, model_path: Path, entry_id: str, source: bytes, hypothesis: str) -> Evaluation:
+        result = self._run_job(model_path, entry_id, "hidden", source=source)
         if result["status"] == "model_failure":
             return Evaluation(False, result["reason"], hypothesis, detail=result["detail"],
                               error_type=result.get("error_type"))
@@ -223,10 +225,11 @@ class Run:
                                      f"{self.cfg.duplicate_tolerance} nats per trial on average", hypothesis, fit)
         return Evaluation(True, "", hypothesis, fit)
 
-    def _settle(self, ev: Evaluation, model_path: Path, entry_id: str, where: dict) -> None:
-        """Admit or reject: record the zoo entry (if admitted), then the ledger line."""
+    def _settle(self, ev: Evaluation, entry_id: str, where: dict) -> None:
+        """Admit or reject: record the zoo entry (if admitted, from the bytes
+        that were evaluated), then the ledger line."""
         if ev.admitted:
-            self.zoo.record(entry_id, model_path, ev.fit, {**where, "hypothesis": ev.hypothesis})
+            self.zoo.record(entry_id, ev.source, ev.fit, {**where, "hypothesis": ev.hypothesis})
         self.ledger.append({
             **where,
             "outcome": "admitted" if ev.admitted else "rejected",
@@ -254,7 +257,7 @@ class Run:
         for name, path in sorted(seeds.items()):
             entry_id = f"{SEED_PREFIX}{name}"
             ev = self.evaluate(Path(path).resolve(), entry_id)
-            self._settle(ev, Path(path), entry_id, {"round": 0, "call_id": entry_id, "role": "seed", "lens": None})
+            self._settle(ev, entry_id, {"round": 0, "call_id": entry_id, "role": "seed", "lens": None})
             error_types.append(None if ev.admitted else ev.error_type)
         if error_types and len(set(error_types)) == 1 and error_types[0] is not None:
             raise InfrastructureError(
@@ -320,19 +323,17 @@ class Run:
         where = {"round": r, "slot": s, "role": role, "lens": lens, "target": target}
         assignment = self._assignment(role, target, lens)
         ev = self._attempt(sdir, call_id, self._prompt(assignment), entry_id, previous=None)
-        self._settle(ev, sdir / "workspace" / self.contract.model_filename, entry_id,
-                     {**where, "call_id": call_id, "attempt": "initial"})
+        self._settle(ev, entry_id, {**where, "call_id": call_id, "attempt": "initial"})
         if ev.admitted:
             return
         repair_assignment = role_brief("repair", model_filename=self.contract.model_filename,
                                        reason=ev.reason, original=assignment)
         repair_id = f"{call_id}/repair"
         ev = self._attempt(sdir / "repair", repair_id, self._prompt(repair_assignment), entry_id,
-                           previous=sdir / "workspace" / self.contract.model_filename)
-        self._settle(ev, sdir / "repair" / "workspace" / self.contract.model_filename, entry_id,
-                     {**where, "call_id": repair_id, "attempt": "repair"})
+                           previous=ev.source)
+        self._settle(ev, entry_id, {**where, "call_id": repair_id, "attempt": "repair"})
 
-    def _attempt(self, adir: Path, call_id: str, prompt: str, entry_id: str, previous: Path | None) -> Evaluation:
+    def _attempt(self, adir: Path, call_id: str, prompt: str, entry_id: str, previous: bytes | None) -> Evaluation:
         """One agent call (unless its ``agent.json`` boundary exists) and its gates."""
         workspace = adir / "workspace"
         if not (adir / "agent.json").exists():
@@ -346,7 +347,7 @@ class Run:
             ))
             self._check_outcome(call_id, outcome)
             write_json(adir / "agent.json", {"call_id": call_id, **outcome.to_record()})
-        ev = self.evaluate((workspace / self.contract.model_filename).resolve(), entry_id)
+        ev = self.evaluate(workspace.absolute() / self.contract.model_filename, entry_id)
         write_json(adir / "evaluation.json", ev.to_record())
         return ev
 
@@ -360,7 +361,7 @@ class Run:
         if outcome.status == "error":
             raise InfrastructureError(f"{call_id}: the agent CLI failed: {outcome.detail}")
 
-    def _prepare_workspace(self, workspace: Path, previous: Path | None) -> None:
+    def _prepare_workspace(self, workspace: Path, previous: bytes | None) -> None:
         """The agent's directory: visible data (the table, and the
         ``ModelData`` its models receive, which ``check-model`` reads), the
         zoo's models and the task description. Nothing held out, and no path
@@ -378,8 +379,8 @@ class Run:
             "fitter": {"name": self.cfg.fitter.name, **self.cfg.fitter.options},
             "model_data": "data/visible_model_data.pkl",
         })
-        if previous is not None and previous.exists():
-            shutil.copyfile(previous, workspace / self.contract.model_filename)
+        if previous is not None:  # the rejected model's bytes, for a repair
+            (workspace / self.contract.model_filename).write_bytes(previous)
 
     # -- finishing ---------------------------------------------------------
 
