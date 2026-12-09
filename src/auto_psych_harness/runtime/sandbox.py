@@ -13,7 +13,7 @@ channel, what is isolated and what remains open):
 - **macOS (``/usr/bin/sandbox-exec`` Seatbelt):** a generated SBPL profile that denies all
   file reads and then allows only the system (:data:`MACOS_SYSTEM_READ_PATHS`), the Python
   runtime and venv, the job's own directories, the caller's ``readable_paths`` and, for
-  agents, the CLI binary and its login (:func:`_credential_links`).
+  agents, the CLI binary, its runtime and its login (:func:`_credential_links`).
   ``blocked_paths`` are denied even inside those, except for the job's own nested
   directories. Writes are allowed only in the job's directories. POSIX and System V IPC and
   the user services that can hold data between jobs (:data:`MACOS_DENIED_SERVICES`:
@@ -316,6 +316,26 @@ def _symlinks_on_path(path: str | Path) -> list[Path]:
     return links
 
 
+def _cli_runtime(executable: str, *, user_home: Path | None = None) -> Path | None:
+    """The install prefix of a script CLI's interpreter (``#!/usr/bin/env node`` -> node's), or
+    ``None`` for a binary or a system interpreter."""
+    try:
+        with open(executable, "rb") as fh:
+            first = fh.readline(512)
+    except OSError:
+        return None
+    if not first.startswith(b"#!"):
+        return None
+    words = first[2:].decode("utf-8", errors="replace").split()
+    if not words:
+        return None
+    interpreter = words[1] if Path(words[0]).name == "env" and len(words) > 1 else words[0]
+    try:
+        return _cli_mount_target(interpreter, user_home=user_home)[1]
+    except RuntimeError:
+        return None
+
+
 def _credential_links(
     backend: str,
     *,
@@ -478,8 +498,8 @@ def bwrap_agent_command(
     for src, dst in python_mounts:
         args += ["--ro-bind", str(src), str(dst)]
     executable, cli_mount = _cli_mount_target(cmd[0], user_home=user_home)
-    cli_mounts = [cli_mount] if cli_mount is not None else []
-    for mount in cli_mounts:
+    cli_mounts = [m for m in (cli_mount, _cli_runtime(executable, user_home=user_home)) if m is not None]
+    for mount in _outermost(cli_mounts):
         args += ["--ro-bind", str(mount), str(mount)]
     if shell_dir is not None:
         args += ["--ro-bind", str(Path(shell_dir).resolve()), str(AGENT_SHELL_MOUNT)]
@@ -693,7 +713,7 @@ def seatbelt_agent_command(
     """Wrap a coding agent CLI in macOS ``/usr/bin/sandbox-exec`` (:func:`seatbelt_agent_profile`).
 
     The CLI runs by the path it was found at (a venv's ``python`` keeps its venv); its install
-    prefix and every symbolic link leading to it are readable. Its login files are symbolic links in the private home (:func:`_credential_links`), and
+    prefix, a script CLI's interpreter prefix and every symbolic link leading to it are readable. Its login files are symbolic links in the private home (:func:`_credential_links`), and
     their targets are readable (never writable)."""
     if not Path(sandbox_exec_path).exists():
         raise RuntimeError(f"macOS sandbox tool {sandbox_exec_path!r} does not exist")
@@ -722,7 +742,9 @@ def seatbelt_agent_command(
 
     executable, cli_prefix = _cli_mount_target(cmd[0], user_home=user_home)
     found = cmd[0] if Path(cmd[0]).is_absolute() else shutil.which(cmd[0])
-    cli_paths = [*([cli_prefix] if cli_prefix is not None else []), Path(executable), *_symlinks_on_path(found)]
+    runtime = _cli_runtime(executable, user_home=user_home)
+    cli_paths = [m for m in (cli_prefix, runtime) if m is not None]
+    cli_paths += [Path(executable), *_symlinks_on_path(found)]
     credentials = []
     for src, dst in _credential_links(
         backend, user_home=user_home, sandbox_home=private_home, env=raw_env, platform="darwin"
