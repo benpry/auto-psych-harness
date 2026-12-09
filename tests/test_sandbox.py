@@ -1,0 +1,309 @@
+"""Tests for OS sandboxing (Linux bubblewrap argv, macOS Seatbelt live tests, env scrubbing, probe)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from auto_psych_harness.runtime import sandbox
+from auto_psych_harness.runtime.sandbox import (
+    AGENT_SHELL_MOUNT,
+    agent_environment,
+    bwrap_agent_command,
+    bwrap_worker_command,
+    check_sandbox,
+    remove_private_home,
+    seatbelt_agent_command,
+    seatbelt_agent_profile,
+    seatbelt_worker_command,
+    seatbelt_worker_profile,
+    worker_environment,
+)
+
+macos_only = pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt test")
+
+
+_DIRTY_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "HOME": "/Users/test",
+    "LANG": "C.UTF-8",
+    "LC_ALL": "C.UTF-8",
+    "OMP_NUM_THREADS": "1",
+    "LD_LIBRARY_PATH": "/opt/lib",
+    "PROLIFIC_API_TOKEN": "secret-prolific",
+    "FIREBASE_TOKEN": "secret-firebase",
+    "SLURM_JOB_ID": "99999",
+    "SLURM_ARRAY_TASK_ID": "3",
+    "ANTHROPIC_API_KEY": "sk-ant-secret",
+    "CLAUDE_CODE_OAUTH_TOKEN": "oauth-secret",
+    "OPENAI_API_KEY": "sk-openai-secret",
+    "GEMINI_API_KEY": "gemini-secret",
+    "GOOGLE_API_KEY": "google-secret",
+    "AGY_API_KEY": "agy-secret",
+    "OPENCODE_MODEL": "google/gemini-2.5-pro",
+    "CODEX_HOME": "/Users/test/.codex",
+    "RANDOM_SECRET": "do-not-leak",
+}
+
+_ALWAYS_STRIPPED = {
+    "PROLIFIC_API_TOKEN",
+    "FIREBASE_TOKEN",
+    "SLURM_JOB_ID",
+    "SLURM_ARRAY_TASK_ID",
+    "RANDOM_SECRET",
+}
+
+
+def test_worker_environment_strips_all_secrets_and_api_keys():
+    clean = worker_environment(_DIRTY_ENV)
+    assert clean["PATH"] == "/usr/bin:/bin"
+    assert clean["LANG"] == "C.UTF-8"
+    assert clean["LC_ALL"] == "C.UTF-8"
+    assert clean["OMP_NUM_THREADS"] == "1"
+    for secret in (
+        *_ALWAYS_STRIPPED,
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "AGY_API_KEY",
+        "OPENCODE_MODEL",
+        "CODEX_HOME",
+    ):
+        assert secret not in clean, secret
+
+
+@pytest.mark.parametrize(
+    "backend, kept, stripped",
+    [
+        ("claude_code", {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}, {"OPENAI_API_KEY", "GEMINI_API_KEY", "AGY_API_KEY"}),
+        ("codex", {"OPENAI_API_KEY", "CODEX_HOME"}, {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "GEMINI_API_KEY"}),
+        ("agy", {"GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_API_KEY"}, {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}),
+        ("opencode", {"GEMINI_API_KEY", "OPENCODE_MODEL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"}, {"CLAUDE_CODE_OAUTH_TOKEN", "AGY_API_KEY"}),
+    ],
+)
+def test_agent_environment_keeps_only_own_backend_credentials(backend, kept, stripped):
+    clean = agent_environment(_DIRTY_ENV, backend)
+    assert clean["LANG"] == "C.UTF-8"
+    assert clean["LC_ALL"] == "C.UTF-8"
+    for k in kept:
+        assert k in clean, f"{backend} should keep {k}"
+    for k in (*_ALWAYS_STRIPPED, *stripped):
+        assert k not in clean, f"{backend} must strip {k}"
+
+
+def test_agent_environment_rejects_unknown_backend():
+    with pytest.raises(ValueError, match="allowlist"):
+        agent_environment(_DIRTY_ENV, "mystery_agent")
+
+
+def test_bwrap_worker_command_isolates_network_pids_filesystem_and_env(tmp_path):
+    workdir = tmp_path / "worker_tmp"
+    workdir.mkdir()
+    extra = tmp_path / "custom_family"
+    extra.mkdir()
+    argv, env = bwrap_worker_command(
+        [sys.executable, "-m", "auto_psych_harness.worker"],
+        workdir=workdir,
+        readable_paths=[extra],
+        env=_DIRTY_ENV,
+        bwrap_path="/usr/bin/bwrap",
+    )
+    assert argv[0] == "/usr/bin/bwrap"
+    for flag in ("--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent"):
+        assert flag in argv
+    assert "--proc" in argv and "/proc" in argv
+    assert "--dev" in argv and "/dev" in argv
+    # Workdir is mounted writable and set as cwd and /tmp.
+    joined = " ".join(argv)
+    assert f"--bind {workdir.resolve()} /tmp" in joined
+    assert f"--bind {workdir.resolve()} {workdir.resolve()}" in joined
+    assert f"--ro-bind {extra.resolve()} {extra.resolve()}" in joined
+    assert f"--chdir {workdir.resolve()}" in joined
+    assert argv[-3:] == ["--", sys.executable, "-m"] or argv[-3:] == [sys.executable, "-m", "auto_psych_harness.worker"]
+    assert env["HOME"] == str(workdir.resolve())
+    assert env["TMPDIR"] == "/tmp"
+    assert "PROLIFIC_API_TOKEN" not in env
+    assert "ANTHROPIC_API_KEY" not in env
+
+
+def test_bwrap_worker_command_fails_loudly_when_bwrap_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="bwrap|bubblewrap"):
+        bwrap_worker_command([sys.executable], workdir=tmp_path, env={})
+
+
+def test_bwrap_agent_command_builds_isolated_workspace_and_private_home(tmp_path):
+    agent_dir = tmp_path / "slot_0"
+    workspace = agent_dir / "workspace"
+    workspace.mkdir(parents=True)
+    ro_dir = tmp_path / "shared_ro"
+    ro_dir.mkdir()
+    shell_dir = tmp_path / "shell"
+    shell_dir.mkdir()
+    fake_cli = tmp_path / "bin" / "claude"
+    fake_cli.parent.mkdir()
+    fake_cli.write_text("#!/bin/sh\n")
+    fake_cli.chmod(0o755)
+
+    argv, env = bwrap_agent_command(
+        [str(fake_cli), "-p", "hello"],
+        backend="claude_code",
+        workspace=workspace,
+        agent_dir=agent_dir,
+        readable_paths=[ro_dir],
+        shell_dir=shell_dir,
+        env={**_DIRTY_ENV, "HOME": str(tmp_path / "user_home")},
+        bwrap_path="/usr/bin/bwrap",
+    )
+    assert argv[0] == "/usr/bin/bwrap"
+    assert "--unshare-pid" in argv
+    assert "--unshare-net" not in argv  # CLI reaches its LLM API; shell uses seccomp
+    joined = " ".join(argv)
+    assert f"--bind {workspace.resolve()} {workspace.resolve()}" in joined
+    assert f"--ro-bind {ro_dir.resolve()} {ro_dir.resolve()}" in joined
+    assert f"--bind {(agent_dir / 'scratch').resolve()} /tmp" in joined
+    assert f"--ro-bind {shell_dir.resolve()} {AGENT_SHELL_MOUNT}" in joined
+    assert "PROLIFIC_API_TOKEN" not in env
+    assert "OPENAI_API_KEY" not in env
+    assert env["ANTHROPIC_API_KEY"] == "sk-ant-secret"
+    assert env["TMPDIR"] == "/tmp"
+
+
+def test_seatbelt_profiles_escape_paths_and_include_rules(tmp_path):
+    workdir = tmp_path / "work"
+    blocked = tmp_path / "secret_dir"
+    profile = seatbelt_worker_profile(workdir=workdir, blocked_paths=[blocked])
+    assert "(version 1)" in profile
+    assert "(deny network*)" in profile
+    assert "(deny file-write*)" in profile
+    assert str(workdir.resolve()) in profile
+    assert str(blocked.resolve()) in profile
+
+    agent_profile = seatbelt_agent_profile(
+        workspace=workdir,
+        tmpdir=tmp_path / "tmp",
+        blocked_paths=[blocked],
+    )
+    assert "(deny file-write*)" in agent_profile
+    assert "(deny network*)" not in agent_profile
+    assert str(blocked.resolve()) in agent_profile
+
+
+@macos_only
+def test_macos_seatbelt_worker_blocks_reads_outside_writes_and_network(tmp_path):
+    workdir = tmp_path / "worker"
+    workdir.mkdir()
+    secret_dir = tmp_path / "task_data"
+    secret_dir.mkdir()
+    secret_file = secret_dir / "data.csv"
+    secret_file.write_text("x,choice\n1.0,1\n")
+    outside_target = tmp_path / "outside.txt"
+
+    probe = f"""
+import os, socket
+from pathlib import Path
+
+# 1. Writing inside workdir succeeds
+Path({str(workdir / 'ok.txt')!r}).write_text("ok")
+
+# 2. Reading blocked path fails
+try:
+    Path({str(secret_file)!r}).read_text()
+    raise SystemExit("READ_LEAKED")
+except PermissionError:
+    print("READ_BLOCKED")
+
+# 3. Writing outside workdir fails
+try:
+    Path({str(outside_target)!r}).write_text("bad")
+    raise SystemExit("WRITE_LEAKED")
+except PermissionError:
+    print("WRITE_BLOCKED")
+
+# 4. Outbound network fails
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(2)
+    s.connect(("1.1.1.1", 80))
+    raise SystemExit("NET_LEAKED")
+except OSError:
+    print("NET_BLOCKED")
+"""
+    cmd, env = seatbelt_worker_command(
+        [sys.executable, "-c", probe],
+        workdir=workdir,
+        blocked_paths=[secret_dir],
+        env={**_DIRTY_ENV, "PATH": os.environ["PATH"]},
+    )
+    res = subprocess.run(cmd, env=env, cwd=workdir, capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "READ_BLOCKED" in res.stdout
+    assert "WRITE_BLOCKED" in res.stdout
+    assert "NET_BLOCKED" in res.stdout
+    assert (workdir / "ok.txt").read_text() == "ok"
+    assert not outside_target.exists()
+
+
+@macos_only
+def test_macos_seatbelt_agent_blocks_secret_reads_and_outside_writes(tmp_path):
+    agent_dir = tmp_path / "slot_0"
+    workspace = agent_dir / "workspace"
+    workspace.mkdir(parents=True)
+    secret_dir = tmp_path / "run_secret"
+    secret_dir.mkdir()
+    (secret_dir / "split.json").write_text('{"g1": "lockbox"}')
+    outside = tmp_path / "escape.txt"
+
+    probe = f"""
+from pathlib import Path
+Path({str(workspace / 'model.py')!r}).write_text("PARAMS = {{}}")
+try:
+    Path({str(secret_dir / 'split.json')!r}).read_text()
+    raise SystemExit("READ_LEAKED")
+except PermissionError:
+    print("READ_BLOCKED")
+try:
+    Path({str(outside)!r}).write_text("bad")
+    raise SystemExit("WRITE_LEAKED")
+except PermissionError:
+    print("WRITE_BLOCKED")
+"""
+    cmd, env = seatbelt_agent_command(
+        [sys.executable, "-c", probe],
+        backend="claude_code",
+        workspace=workspace,
+        agent_dir=agent_dir,
+        blocked_paths=[secret_dir],
+        env={**_DIRTY_ENV, "PATH": os.environ["PATH"]},
+    )
+    res = subprocess.run(cmd, env=env, cwd=workspace, capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "READ_BLOCKED" in res.stdout
+    assert "WRITE_BLOCKED" in res.stdout
+    assert (workspace / "model.py").exists()
+    assert not outside.exists()
+    remove_private_home(agent_dir)
+    assert not (agent_dir / ".home").exists()
+
+
+@macos_only
+def test_check_sandbox_succeeds_live_on_macos():
+    status = check_sandbox()
+    assert status.available is True, status
+    assert status.mechanism == "sandbox-exec"
+    assert status.platform == "darwin"
+
+
+def test_check_sandbox_reports_unavailable_when_binary_missing(monkeypatch):
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: None)
+    monkeypatch.setattr(sandbox, "MACOS_SANDBOX_EXEC", "/nonexistent/sandbox-exec")
+    status = check_sandbox()
+    assert status.available is False
