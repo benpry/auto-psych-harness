@@ -74,6 +74,8 @@ SELECTION_RULE = "highest summed log-likelihood on the hidden split"
 UNFINISHED = "the model's evaluation did not finish: the run stopped while gating it"
 UNFINISHED_TYPE = "Unfinished"
 MAX_ATTEMPTS = 2   # evaluations of one model that may start; after that, an unfinished one is final
+LOCKBOX_UNFINISHED = (f"lockbox unscored (model failure): its lockbox job did not finish in "
+                      f"{MAX_ATTEMPTS} attempts")
 
 
 def slot_roles(n_slots: int) -> list[str]:
@@ -466,21 +468,45 @@ class Run:
         """Every zoo entry's lockbox log-likelihood at its visible-split fit:
         the worker predicts the lockbox contexts at the stored parameters, and
         the responses are scored here. A model that fails on the lockbox gets
-        an error, not a score."""
+        an error, not a score.
+
+        Each entry's result is saved in ``final/lockbox/<entry_id>.json`` as
+        soon as it is known, and a marker with the attempt count is written
+        while its job runs. A resumed run reuses saved results and re-runs a
+        job that stopped once; after ``MAX_ATTEMPTS`` unfinished jobs (a model
+        that kills the harness), the entry is recorded as unscored, a model
+        failure, and the lockbox finishes."""
         n = len(self.data["lockbox"])
+        folder = self.dir / "final" / "lockbox"
         scores = {}
         for entry in self.zoo.entries():
-            result = self._run_job(entry.model_path.resolve(), entry.entry_id, "lockbox", params=entry.fit().params)
-            error = result["reason"] if result["status"] == "model_failure" else None
-            score = None
-            if error is None:
-                try:
-                    score = float(self._held_out_loglik(result, "lockbox").sum())
-                except ContractViolation:
-                    error = "its predictions for lockbox trials are invalid"
-            scores[entry.entry_id] = {"score": score, "n_trials": n, "error": error}
+            record = folder / f"{entry.entry_id}.json"
+            marker = folder / f"{entry.entry_id}.scoring.json"
+            if not record.exists():
+                started = read_json(marker)["attempts"] if marker.exists() else 0
+                if started >= MAX_ATTEMPTS:
+                    result = {"score": None, "error": LOCKBOX_UNFINISHED, "attempts": started}
+                else:
+                    write_json(marker, {"entry_id": entry.entry_id, "attempts": started + 1})
+                    try:
+                        result = {**self._lockbox_score(entry), "attempts": started + 1}
+                    except InfrastructureError:
+                        marker.unlink()
+                        raise
+                write_json(record, {"entry_id": entry.entry_id, "n_trials": n, **result})
+                marker.unlink(missing_ok=True)
+            saved = read_json(record)
+            scores[entry.entry_id] = {k: saved[k] for k in ("score", "n_trials", "error", "attempts")}
         return scores
 
+    def _lockbox_score(self, entry) -> dict:
+        result = self._run_job(entry.model_path.resolve(), entry.entry_id, "lockbox", params=entry.fit().params)
+        if result["status"] == "model_failure":
+            return {"score": None, "error": result["reason"]}
+        try:
+            return {"score": float(self._held_out_loglik(result, "lockbox").sum()), "error": None}
+        except ContractViolation:
+            return {"score": None, "error": "its predictions for lockbox trials are invalid"}
 
 def run(cfg: RunConfig, backend: AgentBackend | None = None) -> dict[str, Any]:
     """Run (or resume) the loop described by ``cfg``; return the selected
