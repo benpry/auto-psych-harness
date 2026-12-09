@@ -2,6 +2,7 @@ import json
 import math
 import pickle
 import re
+import threading
 import time
 from dataclasses import replace
 
@@ -234,6 +235,19 @@ def test_a_model_file_that_is_not_utf8_is_rejected_and_a_resumed_run_finishes(cf
     summary, _ = crash_then_resume(cfg, monkeypatch, model)
     line = ledger_by_call(cfg)["round_002/slot_0"]
     assert line["outcome"] == "rejected" and "UTF-8" in line["reason"]
+    assert summary["selected"] == "round_001__slot_0"
+
+
+def test_a_candidate_that_stalls_midway_through_its_reply_is_rejected_and_a_resumed_run_finishes(cfg, monkeypatch):
+    out = []
+    thread = threading.Thread(daemon=True, target=lambda: out.append(crash_then_resume(
+        replace(cfg, model_timeout_s=2), monkeypatch, here("tests/models/stalls_mid_reply.py"))))
+    thread.start()
+    thread.join(120)
+    assert not thread.is_alive(), "the resumed run is blocked"
+    summary, _ = out[0]
+    line = ledger_by_call(cfg)["round_002/slot_0"]
+    assert line["outcome"] == "rejected" and "time limit" in line["reason"]
     assert summary["selected"] == "round_001__slot_0"
 
 
