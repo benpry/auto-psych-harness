@@ -137,7 +137,8 @@ class Run:
             cfg.agent.backend, allow_agent_network_on_macos=cfg.allow_agent_network_on_macos)
         self.task = load_task(cfg.task)
         # Workers and workspaces get this copy of the task's code, never the task directory.
-        self.task_code = copy_task_code(cfg.task, Path(tempfile.mkdtemp(prefix="aph-task-code-")))
+        self.task_code = copy_task_code(cfg.task, Path(tempfile.mkdtemp(prefix="aph-task-code-")),
+                                        family=self.task.family)
         weakref.finalize(self, shutil.rmtree, self.task_code.dir, True)
         self.contract = get_contract(cfg.contract)
         self.family = get_family(self.task.family)

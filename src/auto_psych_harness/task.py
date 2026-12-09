@@ -28,16 +28,19 @@ A task is a Python file that defines ``TASK``, an object with
 name of its own (``task_module_name``) and puts its directory on
 ``sys.path``, so modules beside it (a family named ``module:attr``, helpers)
 import by name. Model workers and agents never see the task directory,
-which holds the data. They get a copy of its code instead: the ``.py`` files
-beside the task file (``copy_task_code``), which ``load_pickle`` uses to
-unpickle contexts holding objects of classes the task defines. Keep data out
-of those ``.py`` files, and do not read data when the task file is imported.
+which holds the data. They get a copy of its code instead: the task file, a
+family module beside it, and the modules beside it that these import
+(``copy_task_code``), which ``load_pickle`` uses to unpickle contexts holding
+objects of classes the task defines. Agents can read that copy, so keep data,
+the true model and its parameters out of it (a data generator belongs outside
+the task directory), and do not read data when the task file is imported.
 
 See ``docs/design.md``.
 """
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import io
@@ -106,8 +109,9 @@ def load_task(path: Path) -> Task:
 @dataclass(frozen=True)
 class TaskCode:
     """A copy of a task's code and no data: ``file`` is the copy of the task
-    file, beside copies of the other ``.py`` files of its directory, and
-    ``module`` the name the harness loaded the task file under."""
+    file, beside copies of the task-local modules it needs
+    (:func:`copy_task_code`), and ``module`` the name the harness loaded the
+    task file under."""
 
     module: str
     file: Path
@@ -117,14 +121,41 @@ class TaskCode:
         return self.file.parent
 
 
-def copy_task_code(task_path: Path, dest: Path) -> TaskCode:
-    """Copy the ``.py`` files beside ``task_path`` (not subdirectories, not
-    data) into ``dest``."""
+def _imported_names(path: Path) -> set[str]:
+    """Top-level names of the absolute imports in ``path`` (``import a.b`` -> ``a``)."""
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_bytes(), filename=str(path))):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names.add(node.module.split(".")[0])
+    return names
+
+
+def copy_task_code(task_path: Path, dest: Path, family: str | None = None) -> TaskCode:
+    """Copy the task's code into ``dest``: the task file, the family's module
+    when ``family`` (``module:attr``) names a module beside it, and every module
+    beside it that these import with an ``import`` statement, transitively.
+
+    Nothing else in the task directory is copied (no data, no subdirectories,
+    no scripts the task does not import, such as a data generator). Whatever
+    is copied is visible to agents and models, so task code must not encode
+    the data or the true model. Modules imported only dynamically
+    (``importlib``) are not found."""
     task_path = Path(task_path).resolve()
+    folder = task_path.parent
     dest.mkdir(parents=True, exist_ok=True)
-    for source in sorted(task_path.parent.glob("*.py")):
-        if source.is_file():
-            shutil.copyfile(source, dest / source.name)
+    pending = [task_path]
+    if family and ":" in family:
+        pending.append(folder / f"{family.split(':')[0]}.py")
+    copied: set[Path] = set()
+    while pending:
+        source = pending.pop()
+        if source in copied or not source.is_file():
+            continue
+        copied.add(source)
+        shutil.copyfile(source, dest / source.name)
+        pending += [folder / f"{name}.py" for name in _imported_names(source)]
     return TaskCode(task_module_name(task_path), dest / task_path.name)
 
 

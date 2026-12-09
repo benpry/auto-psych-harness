@@ -105,12 +105,15 @@ class Task(Protocol):
 - **Task code and task data.** `load_task` loads the task file under a module name of its own
   (`apharness_task_<hash of path>`) and appends its directory to `sys.path`, so modules beside
   it (a family named `module:attr`, helpers) import by name. Model workers and agents never see
-  the task directory. They get a copy of its code: the `.py` files beside the task file, copied
-  once per run into a temp dir (`copy_task_code`). Workers read that copy (read-only) and put it
-  on `sys.path`; workspaces get it as `task_code/`. Both unpickle contexts with
-  `task.load_pickle`, which loads the task file under its module name when the data name a class
-  from it. So keep data out of `.py` files beside the task file, and do not read data when the
-  task file is imported.
+  the task directory. They get a copy of its code, made once per run into a temp dir
+  (`copy_task_code`): the task file, the family's module if it sits beside it, and the modules
+  beside it that these import with `import` statements, transitively (found with `ast`;
+  `importlib` imports are not followed). Nothing else is copied. Workers read that copy
+  (read-only) and put it on `sys.path`; workspaces get it as `task_code/`. Both unpickle
+  contexts with `task.load_pickle`, which loads the task file under its module name when the
+  data name a class from it. **Anything copied as task code is visible to agents**, so task code
+  must not encode the data or the true model (the toy's generator lives in `data_gen/`), and
+  must not read data when imported. The task directory must not hold the venv: it is blocked.
 - `simulate` draws a synthetic dataset with the real design (toy data now; recovery studies
   later). Why a protocol and not a config: what a model reads differs per task, so `context` has
   to be code.

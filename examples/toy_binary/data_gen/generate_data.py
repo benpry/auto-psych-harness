@@ -1,6 +1,6 @@
 """Generate the toy task's ``data.csv`` from the known model (``proposals/true_model.py``).
 
-Run from anywhere: ``uv run python examples/toy_binary/generate_data.py``.
+Run from anywhere: ``uv run python examples/toy_binary/data_gen/generate_data.py``.
 """
 
 from __future__ import annotations

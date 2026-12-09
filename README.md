@@ -47,8 +47,14 @@ Write a `task.py` that defines `TASK` (see `src/auto_psych_harness/task.py`), a 
 seed models under `seeds/<contract>/`, and a `config.yaml`. Copy `examples/toy_binary/` to start.
 
 - Modules beside `task.py` (a family named `module:attribute`, helpers) import by name. Model
-  workers and agents get a copy of those `.py` files, never the task directory, so keep data out
-  of them and do not read data when `task.py` is imported.
+  workers and agents never see the task directory; they get a copy of the task code: `task.py`,
+  the family's module if it sits beside it, and the modules beside it that these import with an
+  `import` statement. **Anything copied as task code is visible to agents**, so task code must not
+  encode the data or the true model; keep scripts such as a data generator out of the task
+  directory's top level (the toy keeps its generator in `data_gen/`), and do not read data when
+  `task.py` is imported.
+- Do not put `task.py` in a directory that holds the venv (or the harness): the task directory is
+  blocked in the sandbox, so the interpreter would become unreadable.
 - Contexts may hold instances of classes the task defines.
 - Every response must be valid for the task's family (a choice within its trial's option set, a
   count ≥ 0); the run stops with a `TaskError` otherwise. Drop trials you do not model (timed-out
