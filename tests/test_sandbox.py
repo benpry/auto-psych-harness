@@ -295,6 +295,45 @@ except PermissionError:
 
 
 @macos_only
+def test_macos_seatbelt_agent_nested_under_blocked_run_dir(tmp_path):
+    """When workspace lives inside a blocked run_dir, the agent can read/write workspace
+    while sibling run_dir files (split.json, zoo/fit.json) remain unreadable."""
+    run_dir = tmp_path / "run"
+    agent_dir = run_dir / "rounds" / "round_001" / "slot_0"
+    workspace = agent_dir / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace / "TASK.md").write_text("task text")
+    (run_dir / "split.json").write_text('{"g1": "lockbox"}')
+    (run_dir / "zoo" / "seed__bias").mkdir(parents=True)
+    (run_dir / "zoo" / "seed__bias" / "fit.json").write_text('{"heldout_pointwise": [-1.0]}')
+
+    probe = f"""
+from pathlib import Path
+assert Path("TASK.md").read_text() == "task text"
+Path("model.py").write_text("PARAMS = {{}}")
+for secret in ({str(run_dir / 'split.json')!r}, {str(run_dir / 'zoo' / 'seed__bias' / 'fit.json')!r}):
+    try:
+        Path(secret).read_text()
+        raise SystemExit("LEAKED:" + secret)
+    except PermissionError:
+        pass
+print("NESTED-OK")
+"""
+    cmd, env = seatbelt_agent_command(
+        [sys.executable, "-c", probe],
+        backend="claude_code",
+        workspace=workspace,
+        agent_dir=agent_dir,
+        blocked_paths=[run_dir],
+        env={**_DIRTY_ENV, "PATH": os.environ["PATH"]},
+    )
+    res = subprocess.run(cmd, env=env, cwd=workspace, capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "NESTED-OK" in res.stdout
+    assert (workspace / "model.py").read_text() == "PARAMS = {}"
+
+
+@macos_only
 def test_check_sandbox_succeeds_live_on_macos():
     status = check_sandbox()
     assert status.available is True, status
