@@ -1,19 +1,31 @@
 """OS-level sandboxing for model workers and coding agents (Linux bubblewrap, macOS Seatbelt).
 
-Two isolation backends share one interface:
+Two isolation backends share one interface (``docs/sandbox.md`` lists, per platform and
+channel, what is isolated and what remains open):
 
 - **Linux (``bwrap`` / bubblewrap):** mount namespace (only explicitly mounted paths exist),
   PID namespace (``--unshare-pid`` hides the harness and sibling jobs and guarantees every
-  descendant dies with the sandbox), and for model workers a network namespace
-  (``--unshare-net``). Agents share the network so the CLI reaches its LLM API, while
-  their shell commands can be wrapped by :mod:`auto_psych_harness.runtime.no_network`.
-- **macOS (``/usr/bin/sandbox-exec`` Seatbelt):** filesystem and network isolation via a
-  generated SBPL profile: model workers get ``(deny network*)``, ``(deny file-write*)``
-  outside their temp dir, and ``(deny file-read*)`` on blocked paths (task data, run_dir);
-  agents get ``(deny file-write*)`` outside their workspace/private tmp/home and
-  ``(deny file-read*)`` on blocked paths (with explicit re-allows for their workspace and
-  private dirs when nested under a blocked ``run_dir``). macOS Seatbelt does not provide
-  PID namespaces; process-group cleanup handles honest models on macOS.
+  descendant dies with the sandbox), IPC and UTS namespaces (``--unshare-ipc``,
+  ``--unshare-uts``: no System V or POSIX IPC object outlives a job), and for model workers a
+  network namespace (``--unshare-net``). Agents share the network so the CLI reaches its LLM
+  API, while their shell commands can be wrapped by
+  :mod:`auto_psych_harness.runtime.no_network`.
+- **macOS (``/usr/bin/sandbox-exec`` Seatbelt):** a generated SBPL profile that denies all
+  file reads and then allows only the system (:data:`MACOS_SYSTEM_READ_PATHS`), the Python
+  runtime and venv, the job's own directories, the caller's ``readable_paths`` and, for
+  agents, the CLI binary and its login (:func:`_credential_links`).
+  ``blocked_paths`` are denied even inside those, except for the job's own nested
+  directories. Writes are allowed only in the job's directories. POSIX and System V IPC and
+  the user services that can hold data between jobs (:data:`MACOS_DENIED_SERVICES`:
+  preferences, pasteboard, notifications) are denied. Model workers get
+  ``(deny network*)``; agents keep the network (Seatbelt cannot separate the CLI from its
+  tool subprocesses, see :func:`agent_network_policy`). Seatbelt provides no PID namespace;
+  process-group cleanup handles honest models on macOS.
+
+Agents get a private ``HOME``. Each CLI's subscription login is exposed there read-only,
+and only that (:func:`_credential_links`): on Linux by read-only bind mounts, on macOS by
+symbolic links into the private home plus read allows for their targets. The credentials
+themselves are never copied.
 
 Both platforms scrub the child environment through strict allowlists (:func:`worker_environment`
 and :func:`agent_environment`), stripping Prolific/Firebase/SLURM variables and unrelated API
@@ -29,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -49,6 +62,39 @@ HOME_NAME = ".home"
 AGENT_SHELL_MOUNT = Path("/.agent_shell")
 HOME_REMOVAL_ATTEMPTS = 6
 HOME_REMOVAL_BACKOFF_SECS = 1.0
+
+# macOS: everything a sandboxed process may read besides the job's own paths, the Python
+# runtime and (for agents) the CLI. ``/`` itself is readable and the root symbolic links
+# can be followed; nothing under ``/Users``, ``/Volumes``, ``/opt`` or ``/private/var/folders``.
+MACOS_SYSTEM_READ_PATHS = (
+    "/System",
+    "/usr/lib",
+    "/usr/libexec",
+    "/usr/share",
+    "/usr/bin",
+    "/usr/sbin",
+    "/bin",
+    "/sbin",
+    "/dev",
+    "/private/etc",
+    "/private/var/db/timezone",
+    "/private/var/select",
+    "/Library/Apple",
+)
+MACOS_ROOT_LINKS = ("/etc", "/var", "/tmp")
+# macOS user services that keep data a later job could read: preferences (``defaults``),
+# the pasteboard, notifyd state, distributed notifications and LaunchServices registrations.
+MACOS_DENIED_SERVICES = (
+    "com.apple.cfprefsd.daemon",
+    "com.apple.cfprefsd.agent",
+    "com.apple.pasteboard.1",
+    "com.apple.system.notification_center",
+    "com.apple.distributed_notifications@Uv3",
+    "com.apple.distributed_notifications@1v3",
+    "com.apple.lsd.modifydb",
+    "com.apple.coreservices.launchservicesd",
+)
+HOMEBREW_WRAPPERS = ".homebrew-command-wrappers"
 
 # Minimal environment for model workers: no API keys, no Prolific/Firebase/SLURM vars.
 WORKER_ENV_NAMES = frozenset(
@@ -167,6 +213,37 @@ def agent_environment(env: Mapping[str, str], backend: str) -> dict[str, str]:
     }
 
 
+def agent_network_policy(
+    backend: str, *, allow_agent_network_on_macos: bool, platform: str = sys.platform
+) -> dict:
+    """Check that the run may use agent ``backend`` here, and return the provenance record
+    for ``run.json``.
+
+    On macOS, Seatbelt cannot block network for an agent's tool subprocesses while its CLI
+    still reaches the LLM API, so a real (non-stub) agent's shell commands always have the
+    network there. Such runs are refused (``ValueError``) unless the config sets
+    ``allow_agent_network_on_macos: true``; with it, a ``UserWarning`` is issued and the
+    record says so (``agent_network_unenforceable``)."""
+    unenforceable = platform == "darwin" and backend != "stub"
+    if unenforceable and not allow_agent_network_on_macos:
+        raise ValueError(
+            f"agent backend {backend!r} on macOS: the sandbox cannot block network for the "
+            f"agent's shell commands; run on Linux, or set allow_agent_network_on_macos: true"
+        )
+    if unenforceable:
+        warnings.warn(
+            f"agent backend {backend!r} on macOS: the agent's shell commands have unrestricted "
+            f"network (allow_agent_network_on_macos: true)",
+            UserWarning,
+            stacklevel=2,
+        )
+    return {
+        "platform": platform,
+        "allow_agent_network_on_macos": allow_agent_network_on_macos,
+        "agent_network_unenforceable": unenforceable,
+    }
+
+
 def _outside_system_dirs(path: Path) -> bool:
     return not any(path.is_relative_to(d) for d in SYSTEM_DIRS)
 
@@ -210,13 +287,67 @@ def _cli_mount_target(executable: str, *, user_home: Path | None = None) -> tupl
     if not found or not Path(found).exists():
         raise RuntimeError(f"CLI executable {executable!r} not found on PATH")
     resolved = Path(found).resolve()
-    prefix = resolved.parent.parent if resolved.parent.name == "bin" else resolved.parent
+    # bin/<cli> -> its install prefix; a Homebrew cask wrapper script -> the cask's version dir.
+    up = resolved.parent.name in ("bin", HOMEBREW_WRAPPERS)
+    prefix = resolved.parent.parent if up else resolved.parent
     if user_home is not None:
         home = Path(user_home).resolve()
         if prefix == home / ".local" or home.is_relative_to(prefix):
             prefix = resolved.parent
     mount = prefix if _outside_system_dirs(prefix) else None
     return str(resolved), mount
+
+
+def _symlinks_on_path(path: str | Path) -> list[Path]:
+    """Every symbolic link met while resolving ``path``; Seatbelt must let each be read for an
+    ``exec`` of ``path`` to succeed."""
+    links: list[Path] = []
+    current = Path(os.path.abspath(path))
+    for _ in range(40):  # the kernel's own symlink limit
+        for i in range(1, len(current.parts) + 1):
+            prefix = Path(*current.parts[:i])
+            if prefix.is_symlink():
+                links.append(prefix)
+                target = prefix.parent / os.readlink(prefix)
+                current = Path(os.path.normpath(target.joinpath(*current.parts[i:])))
+                break
+        else:
+            break
+    return links
+
+
+def _credential_links(
+    backend: str,
+    *,
+    user_home: Path,
+    sandbox_home: Path,
+    env: Mapping[str, str],
+    platform: str = sys.platform,
+) -> list[tuple[Path, Path]]:
+    """``(host path, path inside the sandbox)`` for the files a CLI's subscription login
+    needs, and only those (``docs/sandbox.md``). Missing host paths are left out.
+
+    - ``claude_code``: nothing when ``CLAUDE_CODE_OAUTH_TOKEN`` or ``ANTHROPIC_API_KEY`` is
+      set; else the login keychain directory (macOS) or ``~/.claude/.credentials.json``.
+    - ``codex``: ``$CODEX_HOME/auth.json`` (default ``~/.codex``), at ``~/.codex/auth.json``.
+    - ``agy``: the login keychain directory (macOS only).
+    - ``opencode``: ``~/.local/share/opencode/auth.json``, under the agent's ``XDG_DATA_HOME``.
+    """
+    links: list[tuple[Path, Path]] = []
+    keychains = Path("Library") / "Keychains"
+    if backend == "claude_code":
+        if not (env.get("CLAUDE_CODE_OAUTH_TOKEN") or env.get("ANTHROPIC_API_KEY")):
+            rel = keychains if platform == "darwin" else Path(".claude") / ".credentials.json"
+            links.append((user_home / rel, sandbox_home / rel))
+    elif backend == "agy" and platform == "darwin":
+        links.append((user_home / keychains, sandbox_home / keychains))
+    elif backend == "codex":
+        codex_home = Path(env["CODEX_HOME"]) if env.get("CODEX_HOME") else user_home / ".codex"
+        links.append((codex_home / "auth.json", sandbox_home / ".codex" / "auth.json"))
+    elif backend == "opencode":
+        data_home = Path(env.get("XDG_DATA_HOME") or sandbox_home / ".local" / "share")
+        links.append((user_home / ".local" / "share" / "opencode" / "auth.json", data_home / "opencode" / "auth.json"))
+    return [(src.resolve(), dst) for src, dst in links if src.exists()]
 
 
 def _bwrap_system_args() -> list[str]:
@@ -267,7 +398,7 @@ def bwrap_worker_command(
     env: Mapping[str, str] | None = None,
     bwrap_path: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
-    """Wrap a model worker command in Linux bubblewrap (network, PID, and filesystem isolated)."""
+    """Wrap a model worker command in Linux bubblewrap (network, PID, IPC, UTS, and filesystem isolated)."""
     bwrap = bwrap_path or shutil.which("bwrap")
     if not bwrap:
         raise RuntimeError(
@@ -282,7 +413,8 @@ def bwrap_worker_command(
     venv_bin = str(Path(sys.prefix) / "bin")
     clean_env["PATH"] = f"{venv_bin}:{clean_env.get('PATH', '/usr/bin:/bin')}"
 
-    args = [bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent"]
+    args = [bwrap, "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-net",
+            "--die-with-parent"]
     args += _bwrap_system_args()
     args += ["--bind", str(workdir), "/tmp"]
     python_mounts = _python_install_mounts()
@@ -312,7 +444,8 @@ def bwrap_agent_command(
     shell_dir: Path | None = None,
     bwrap_path: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
-    """Wrap a coding agent CLI in Linux bubblewrap (PID + filesystem isolated; private home/tmp)."""
+    """Wrap a coding agent CLI in Linux bubblewrap (PID, IPC, UTS and filesystem isolated; private
+    home/tmp holding only the CLI's login files, bound read-only: :func:`_credential_links`)."""
     bwrap = bwrap_path or shutil.which("bwrap")
     if not bwrap:
         raise RuntimeError(
@@ -329,7 +462,7 @@ def bwrap_agent_command(
     scratch.mkdir(parents=True, exist_ok=True)
     private_home.mkdir(parents=True, exist_ok=True)
 
-    args = [bwrap, "--unshare-user", "--unshare-pid", "--die-with-parent"]
+    args = [bwrap, "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent"]
     args += _bwrap_system_args()
     resolver = Path("/etc/resolv.conf").resolve()
     if resolver.exists() and _outside_system_dirs(resolver):
@@ -345,8 +478,9 @@ def bwrap_agent_command(
     for src, dst in python_mounts:
         args += ["--ro-bind", str(src), str(dst)]
     executable, cli_mount = _cli_mount_target(cmd[0], user_home=user_home)
-    if cli_mount is not None:
-        args += ["--ro-bind", str(cli_mount), str(cli_mount)]
+    cli_mounts = [cli_mount] if cli_mount is not None else []
+    for mount in cli_mounts:
+        args += ["--ro-bind", str(mount), str(mount)]
     if shell_dir is not None:
         args += ["--ro-bind", str(Path(shell_dir).resolve()), str(AGENT_SHELL_MOUNT)]
 
@@ -354,7 +488,7 @@ def bwrap_agent_command(
         *map(Path, SYSTEM_DIRS),
         *(dst for _, dst in python_mounts),
         *ro_paths,
-        *([cli_mount] if cli_mount is not None else []),
+        *cli_mounts,
     ]
     args += _bwrap_mask_args(blocked_paths, mounted_roots)
     # Bind writable workspace and extra dirs AFTER blocked_paths masks so a workspace nested
@@ -374,6 +508,12 @@ def bwrap_agent_command(
     clean_env["XDG_CONFIG_HOME"] = str(user_home / ".config")
     if backend != "opencode":
         clean_env["XDG_DATA_HOME"] = str(user_home / ".local" / "share")
+    if backend == "codex":
+        clean_env["CODEX_HOME"] = str(user_home / ".codex")
+    for src, dst in _credential_links(
+        backend, user_home=user_home, sandbox_home=user_home, env=raw_env, platform="linux"
+    ):
+        args += ["--ro-bind-try", str(src), str(dst)]
 
     args += ["--chdir", str(workspace), "--", executable, *cmd[1:]]
     return args, clean_env
@@ -411,25 +551,82 @@ def _ancestors(paths: Sequence[Path]) -> list[str]:
     return out
 
 
+def _python_read_paths() -> list[Path]:
+    """The Python runtime, venv and harness package, as both their real and linked paths."""
+    return [path for pair in _python_install_mounts() for path in pair]
+
+
+def _sbpl_read_allow(path: Path) -> str:
+    kind = "subpath" if Path(path).is_dir() else "literal"
+    return " ".join(f"({kind} {_sbpl_quote(v)})" for v in _path_variants([path]))
+
+
+def _seatbelt_profile(
+    *,
+    readable: Sequence[Path],
+    writable: Sequence[Path],
+    blocked: Sequence[Path],
+    allow_network: bool,
+    dev_writable: Sequence[str],
+    listable: Sequence[Path] = (),
+) -> str:
+    """SBPL profile shared by workers and agents: reads denied except the system, ``readable``
+    and ``writable``; ``listable`` directories (and the harness package's import root) may be
+    listed but nothing in them read;
+    ``blocked`` denied even inside those; writes only in ``writable``; no POSIX/System V IPC
+    and no :data:`MACOS_DENIED_SERVICES`. Later rules win in SBPL."""
+    lines = ["(version 1)", "(allow default)"]
+    if not allow_network:
+        lines.append("(deny network*)")
+    lines += [
+        "(deny file-write*)",
+        "(allow file-write* " + " ".join(f"(literal {_sbpl_quote(d)})" for d in dev_writable) + ")",
+        "(deny file-read*)",
+        '(allow file-read* (literal "/"))',
+        "(allow file-read-metadata " + " ".join(f"(literal {_sbpl_quote(l)})" for l in MACOS_ROOT_LINKS) + ")",
+    ]
+    for p in MACOS_SYSTEM_READ_PATHS:
+        lines.append(f"(allow file-read* (subpath {_sbpl_quote(p)}))")
+    for p in readable:
+        lines.append(f"(allow file-read* {_sbpl_read_allow(p)})")
+    # The harness package's import root (``src/`` in an editable install) must be listable.
+    package_root = Path(auto_psych_harness.__file__).resolve().parent.parent
+    for p in _path_variants([package_root, *listable]):
+        lines.append(f"(allow file-read-data file-read-metadata (literal {_sbpl_quote(p)}))")
+    for p in _path_variants(blocked):
+        lines.append(f"(deny file-read* (subpath {_sbpl_quote(p)}))")
+    # stat (not list) the ancestors of every allowed path, e.g. a workspace under a blocked run_dir.
+    for anc in _ancestors([*readable, *writable]):
+        lines.append(f"(allow file-read-metadata (literal {_sbpl_quote(anc)}))")
+    for p in _path_variants(writable):
+        lines.append(f"(allow file-read* (subpath {_sbpl_quote(p)}))")
+        lines.append(f"(allow file-write* (subpath {_sbpl_quote(p)}))")
+    lines.append("(deny ipc-posix* ipc-sysv*)")
+    lines.append(
+        "(deny mach-lookup " + " ".join(f"(global-name {_sbpl_quote(n)})" for n in MACOS_DENIED_SERVICES) + ")"
+    )
+    return "\n".join(lines) + "\n"
+
+
 def seatbelt_worker_profile(
     *,
     workdir: Path,
     blocked_paths: Sequence[Path] = (),
+    readable_paths: Sequence[Path] = (),
+    start_dir: Path | None = None,
 ) -> str:
-    """macOS Seatbelt profile for a model worker: no network, writes only in ``workdir``, blocked reads denied."""
-    lines = [
-        "(version 1)",
-        "(allow default)",
-        "(deny network*)",
-        "(deny file-write*)",
-        '(allow file-write* (literal "/dev/null") (literal "/dev/zero"))',
-    ]
-    for p in _path_variants(blocked_paths):
-        lines.append(f"(deny file-read* (subpath {_sbpl_quote(p)}))")
-    for p in _path_variants([workdir]):
-        lines.append(f"(allow file-read* (subpath {_sbpl_quote(p)}))")
-        lines.append(f"(allow file-write* (subpath {_sbpl_quote(p)}))")
-    return "\n".join(lines) + "\n"
+    """macOS Seatbelt profile for a model worker: no network; reads only the system, the Python
+    runtime and venv, ``readable_paths`` (the task's code) and ``workdir``; writes only in
+    ``workdir``; ``blocked_paths`` unreadable; no IPC or stash services. ``start_dir``, the
+    directory the worker starts in, may be listed (Python needs ``getcwd``) but not read."""
+    return _seatbelt_profile(
+        readable=[*_python_read_paths(), *readable_paths],
+        writable=[workdir],
+        blocked=blocked_paths,
+        allow_network=False,
+        dev_writable=("/dev/null", "/dev/zero"),
+        listable=[start_dir] if start_dir is not None else [],
+    )
 
 
 def seatbelt_agent_profile(
@@ -441,29 +638,16 @@ def seatbelt_agent_profile(
     extra_writable: Sequence[Path] = (),
     readable_paths: Sequence[Path] = (),
 ) -> str:
-    """macOS Seatbelt profile for a coding agent: writes only in workspace/tmp/extra, blocked reads denied."""
-    writable = [workspace, tmpdir, *extra_writable]
-    lines = [
-        "(version 1)",
-        "(allow default)",
-    ]
-    if not allow_network:
-        lines.append("(deny network*)")
-    lines += [
-        "(deny file-write*)",
-        '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty"))',
-    ]
-    for p in _path_variants(blocked_paths):
-        lines.append(f"(deny file-read* (subpath {_sbpl_quote(p)}))")
-    # Allow stat/metadata on ancestors of allowed dirs (e.g. when workspace sits under blocked run_dir).
-    for anc in _ancestors([*writable, *readable_paths]):
-        lines.append(f"(allow file-read-metadata (literal {_sbpl_quote(anc)}))")
-    for p in _path_variants(readable_paths):
-        lines.append(f"(allow file-read* (subpath {_sbpl_quote(p)}))")
-    for p in _path_variants(writable):
-        lines.append(f"(allow file-read* (subpath {_sbpl_quote(p)}))")
-        lines.append(f"(allow file-write* (subpath {_sbpl_quote(p)}))")
-    return "\n".join(lines) + "\n"
+    """macOS Seatbelt profile for a coding agent: reads only the system, the Python runtime and
+    venv, ``readable_paths`` (the CLI, its login, the caller's) and its writable dirs; writes
+    only in workspace/tmp/extra; ``blocked_paths`` unreadable; no IPC or stash services."""
+    return _seatbelt_profile(
+        readable=[*_python_read_paths(), *readable_paths],
+        writable=[workspace, tmpdir, *extra_writable],
+        blocked=blocked_paths,
+        allow_network=allow_network,
+        dev_writable=("/dev/null", "/dev/zero", "/dev/tty"),
+    )
 
 
 def seatbelt_worker_command(
@@ -471,10 +655,14 @@ def seatbelt_worker_command(
     *,
     workdir: Path,
     blocked_paths: Sequence[Path] = (),
+    readable_paths: Sequence[Path] = (),
     env: Mapping[str, str] | None = None,
     sandbox_exec_path: str = MACOS_SANDBOX_EXEC,
 ) -> tuple[list[str], dict[str, str]]:
-    """Wrap a model worker command in macOS ``/usr/bin/sandbox-exec``."""
+    """Wrap a model worker command in macOS ``/usr/bin/sandbox-exec`` (:func:`seatbelt_worker_profile`).
+
+    The harness's current directory is made listable, because ``worker.run_job`` starts the
+    worker there on macOS; a worker started in ``workdir`` would not need it."""
     if not Path(sandbox_exec_path).exists():
         raise RuntimeError(f"macOS sandbox tool {sandbox_exec_path!r} does not exist")
     workdir = Path(workdir).resolve()
@@ -483,7 +671,9 @@ def seatbelt_worker_command(
     clean_env["HOME"] = str(workdir)
     clean_env["TMPDIR"] = str(workdir)
     clean_env["PYTHONPYCACHEPREFIX"] = str(workdir / ".pycache")
-    profile = seatbelt_worker_profile(workdir=workdir, blocked_paths=blocked_paths)
+    profile = seatbelt_worker_profile(
+        workdir=workdir, blocked_paths=blocked_paths, readable_paths=readable_paths, start_dir=Path.cwd()
+    )
     return [sandbox_exec_path, "-p", profile, *cmd], clean_env
 
 
@@ -500,11 +690,16 @@ def seatbelt_agent_command(
     allow_network: bool = True,
     sandbox_exec_path: str = MACOS_SANDBOX_EXEC,
 ) -> tuple[list[str], dict[str, str]]:
-    """Wrap a coding agent CLI in macOS ``/usr/bin/sandbox-exec``."""
+    """Wrap a coding agent CLI in macOS ``/usr/bin/sandbox-exec`` (:func:`seatbelt_agent_profile`).
+
+    The CLI runs by the path it was found at (a venv's ``python`` keeps its venv); its install
+    prefix and every symbolic link leading to it are readable. Its login files are symbolic links in the private home (:func:`_credential_links`), and
+    their targets are readable (never writable)."""
     if not Path(sandbox_exec_path).exists():
         raise RuntimeError(f"macOS sandbox tool {sandbox_exec_path!r} does not exist")
     raw_env = os.environ if env is None else env
     clean_env = agent_environment(raw_env, backend)
+    user_home = Path(raw_env.get("HOME") or Path.home())
     workspace = Path(workspace).resolve()
     agent_dir = Path(agent_dir).resolve()
     scratch = agent_dir / SCRATCH_NAME
@@ -522,6 +717,20 @@ def seatbelt_agent_command(
     clean_env["XDG_CONFIG_HOME"] = str(private_home / ".config")
     if backend != "opencode":
         clean_env["XDG_DATA_HOME"] = str(private_home / ".local" / "share")
+    if backend == "codex":
+        clean_env["CODEX_HOME"] = str(private_home / ".codex")
+
+    executable, cli_prefix = _cli_mount_target(cmd[0], user_home=user_home)
+    found = cmd[0] if Path(cmd[0]).is_absolute() else shutil.which(cmd[0])
+    cli_paths = [*([cli_prefix] if cli_prefix is not None else []), Path(executable), *_symlinks_on_path(found)]
+    credentials = []
+    for src, dst in _credential_links(
+        backend, user_home=user_home, sandbox_home=private_home, env=raw_env, platform="darwin"
+    ):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if not dst.is_symlink():
+            dst.symlink_to(src)
+        credentials.append(src)
 
     profile = seatbelt_agent_profile(
         workspace=workspace,
@@ -529,9 +738,9 @@ def seatbelt_agent_command(
         blocked_paths=blocked_paths,
         allow_network=allow_network,
         extra_writable=[private_home, *extra_writable],
-        readable_paths=readable_paths,
+        readable_paths=[*cli_paths, *credentials, *readable_paths],
     )
-    return [sandbox_exec_path, "-p", profile, *cmd], clean_env
+    return [sandbox_exec_path, "-p", profile, str(found), *cmd[1:]], clean_env
 
 
 def wrap_worker_command(
@@ -557,7 +766,7 @@ def wrap_worker_command(
     if sys.platform == "darwin":
         try:
             return seatbelt_worker_command(
-                cmd, workdir=workdir, blocked_paths=blocked_paths, env=env
+                cmd, workdir=workdir, blocked_paths=blocked_paths, readable_paths=readable_paths, env=env
             )
         except RuntimeError as exc:
             raise InfrastructureError(str(exc)) from exc

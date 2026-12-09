@@ -287,15 +287,22 @@ class CodexBackend(CliAgentBackend):
 
 
 class AgyBackend(CliAgentBackend):
-    """Antigravity CLI (``agy -p --output-format stream-json ...``)."""
+    """Antigravity CLI (``agy --output-format stream-json ... -p <prompt>``).
+
+    agy's ``-p``/``--print`` takes the prompt as its value (``agy --help``), so the prompt
+    always follows ``-p`` as the last argument, after every other flag. agy reads stdin only
+    with ``--input-format stream-json``, so even a large prompt stays on the command line.
+    """
 
     name = "agy"
     default_binary = "agy"
 
+    def uses_stdin(self, call: AgentCall) -> bool:
+        return False
+
     def argv(self, call: AgentCall) -> list[str]:
         cmd = [
             self.binary,
-            "-p",
             "--output-format",
             "stream-json",
             "--dangerously-skip-permissions",
@@ -304,9 +311,7 @@ class AgyBackend(CliAgentBackend):
         if call.model:
             cmd += ["--model", call.model]
         cmd += list(self.extra_args)
-        if not self.uses_stdin(call):
-            cmd.append(call.prompt)
-        return cmd
+        return [*cmd, "-p", call.prompt]
 
     def parse_output(self, stdout: str, stderr: str, returncode: int) -> AgentOutcome:
         return limits.parse_agy_output(stdout, stderr, returncode)
