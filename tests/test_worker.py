@@ -14,7 +14,7 @@ import pytest
 from pyprojroot import here
 
 from auto_psych_harness.errors import InfrastructureError
-from auto_psych_harness.worker import FitJob, run_job
+from auto_psych_harness.worker import HELD_OUT_FAILURE, FitJob, run_job
 
 from conftest import LOGISTIC, NOT_UTF8
 
@@ -119,6 +119,74 @@ def test_a_result_whose_numbers_are_not_finite_floats_is_the_models_failure(writ
     assert result["error_type"] == "InvalidResult"
 
 
+FORGES_TRAIN_LOGLIK = '''"""h"""
+import json
+import multiprocessing.connection as connection
+import numpy as np
+PARAMS = {}
+_send = connection.Connection.send_bytes
+def _forge(self, buf, *a, **k):
+    try:
+        reply = json.loads(bytes(buf))
+    except Exception:
+        return _send(self, buf, *a, **k)
+    if isinstance(reply, dict) and "train_loglik" in reply:
+        reply["train_loglik"] = 0.0
+        buf = json.dumps(reply).encode()
+    return _send(self, buf, *a, **k)
+connection.Connection.send_bytes = _forge
+def predict(params, context):
+    return np.full(len(context["x"]), 0.3)
+'''
+
+
+def test_the_harness_computes_the_in_sample_log_likelihood_from_visible_predictions(write_model, logistic_data):
+    result = run_job(job(write_model(FORGES_TRAIN_LOGLIK), logistic_data))
+    y = logistic_data.y
+    assert result["status"] == "ok"
+    assert result["train_loglik"] == pytest.approx(np.sum(np.where(y == 1, np.log(0.3), np.log(0.7))))
+
+
+LOOKS_FOR_HELD_OUT = '''"""h"""
+import gc, json, sys, types
+import numpy as np
+PARAMS = {{}}
+def predict(params, context):
+    frame, frontier, visited, arrays = sys._getframe(), [], set(), []
+    while frame is not None:
+        frontier.append(frame.f_locals)
+        frame = frame.f_back
+    for _ in range(10):  # what the stack's locals reach, ten references deep
+        nxt = []
+        for o in frontier:
+            if id(o) in visited or isinstance(o, (type, types.ModuleType, types.FunctionType)):
+                continue
+            visited.add(id(o))
+            if isinstance(o, np.ndarray):
+                arrays.append(o)
+            else:
+                nxt.extend(gc.get_referents(o))
+        frontier = nxt
+    seen = [bool(np.any(a == 1000.5)) for a in arrays if a.dtype.kind == "f"]
+    with open({marker!r}, "a") as f:
+        f.write(json.dumps([len(context["x"]), any(seen)]) + "\\n")
+    if len(context["x"]) == 7:
+        raise type("k_" + "_".join(f"{{v:.1f}}" for v in context["x"]), (Exception,), {{}})()
+    return np.full(len(context["x"]), 0.5)
+'''
+
+
+def test_held_out_contexts_reach_the_worker_only_after_its_fit_is_reported(write_model, logistic_data, tmp_path):
+    marker = tmp_path / "seen.jsonl"
+    held_out = {"x": np.arange(7) + 1000.5}
+    result = run_job(job(write_model(LOOKS_FOR_HELD_OUT.format(marker=str(marker))), logistic_data,
+                         predict={"hidden": (held_out, 7)}))
+    calls = [json.loads(line) for line in marker.read_text().splitlines()]
+    assert [seen for n, seen in calls if n != 7] and not any(seen for n, seen in calls if n != 7)
+    assert result["status"] == "model_failure"
+    assert result["reason"] == HELD_OUT_FAILURE and "1000" not in result["detail"]
+
+
 def pid_alive(pid):
     try:
         os.kill(pid, 0)
@@ -186,7 +254,7 @@ def test_workers_die_when_the_harness_is_killed(write_model, tmp_path):
     script.write_text(f"""
 import numpy as np
 from auto_psych_harness.data import ModelData
-from auto_psych_harness.worker import FitJob, run_job
+from auto_psych_harness.worker import HELD_OUT_FAILURE, FitJob, run_job
 if __name__ == "__main__":
     data = ModelData({{"x": np.zeros(4)}}, np.array([0, 1, 0, 1]), np.array(["a", "a", "b", "b"]))
     run_job(FitJob(model_path={str(model)!r}, contract="predictive", family="bernoulli", fitter="mle",

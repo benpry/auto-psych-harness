@@ -193,6 +193,25 @@ def test_workspaces_and_prompts_hold_no_hidden_or_lockbox_data(cfg):
             assert set(pickle.load(handle).groups) == visible
 
 
+ROUTES = {
+    "exception class name": "tests/models/exception_named_by_context.py",
+    "forged parameter names": "tests/models/params_named_by_context.py",
+    "forged fit note": "tests/models/note_names_context.py",
+}
+
+
+@pytest.mark.parametrize("route", sorted(ROUTES))
+def test_model_code_cannot_pass_held_out_contexts_to_agents(cfg, route):
+    """Text a model makes from held-out contexts (an exception's class name,
+    parameter names, the fit's note) never reaches a prompt or workspace."""
+    proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here(ROUTES[route])}
+    run(cfg, backend=StubAgentBackend(proposals))
+    hidden = sentinels(cfg, "hidden")
+    for path, text in workspace_texts(cfg):
+        leaked = held_out_traces(text, hidden)
+        assert not leaked, f"{path} holds hidden data: {leaked[:3]}"
+
+
 def test_the_leak_detector_finds_each_held_out_split_on_its_own(cfg):
     run(cfg)
     for name in ("hidden", "lockbox"):
