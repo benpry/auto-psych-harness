@@ -614,8 +614,7 @@ def denied(label, fn):
 
 home = Path({user_home!r})
 for label, path in (("ssh", home / ".ssh"), ("documents", home / "Documents"), ("run_dir", Path({run_dir!r}))):
-    if path.exists() or label == "run_dir":
-        denied(label, lambda path=path: os.listdir(path))
+    denied(label, lambda path=path: os.listdir(path))
 denied("split", lambda: Path({split!r}).read_bytes())
 denied("data_copy", lambda: Path({data_copy!r}).read_bytes())
 assert Path({plugin!r}).read_text() == "FAMILY = 1\\n"
