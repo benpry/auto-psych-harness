@@ -270,6 +270,7 @@ split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
 duplicate_tolerance: 0.001  # nats: mean absolute pointwise held-out difference
 model_timeout_s: 600        # per candidate worker job, both phases; seeds have none
 budget_usd: null            # optional ceiling across agent calls
+max_call_usd: null          # most one agent call may cost; required with budget_usd and a real agent
 sandbox: true               # model workers and CLI agents in the OS sandbox
 allow_agent_network_on_macos: false  # let real agents run on macOS (their shell has network)
 prices:                     # USD per 1M tokens for models not in MODEL_PRICES (or to override)
@@ -328,11 +329,13 @@ entries after the best in rotation by round.
   `run.json["spend"]`. A call's cost is the one the CLI reports, else an estimate from the
   config's `prices`, then `MODEL_PRICES` (`runtime/spend.py`); an unknown price is marked
   (`price_unknown`, `cost_usd: null`), never logged as $0. Budgets fail closed: a run with
-  `budget_usd` whose real agent model has no price (or no model named, the CLI's default) is
-  refused when it opens (`require_priced_model`), and before each call `check_budget` stops
-  the run (`InfrastructureError`) if the spend so far plus an estimate for the next call (the
-  costliest call so far, which also stands in for any call of unknown cost) would exceed the
-  budget. A call already running is not stopped, so that one call can still overshoot.
+  `budget_usd` and a real agent is refused when it opens (`require_priced_model`) if its model
+  has no price (or none is named, the CLI's default) or `max_call_usd` is unset. Before each
+  call `check_budget` stops the run (`InfrastructureError`) if the spend so far plus an
+  estimate of the next call would exceed the budget. The estimate is `max_call_usd` until a
+  call has cost something, then the costliest call so far; a call of unknown cost (no usage
+  reported, as after a timeout) is charged `max_call_usd`. A call already running is not
+  stopped, so that one call can still overshoot if it costs more than its estimate.
 
 ## Gates and failure attribution
 
@@ -368,8 +371,8 @@ platform and channel, with the open channels, is [`docs/sandbox.md`](sandbox.md)
 - **Workers:** readable: the run's copy of the task code and the import roots of custom
   `module:attr` plug-ins outside blocked paths. Blocked: the task directory and the run
   directory. Writable: only the worker's temp dir, where it starts. No network, no POSIX or
-  System V IPC (an IPC namespace on Linux; denied on macOS, where only a new System V key's
-  existence still leaks).
+  System V IPC (an IPC namespace on Linux; denied on macOS, where a System V key's existence
+  and semaphore count still leak), no keychain on macOS.
 - **Agents:** readable: the CLI's install (and a script CLI's interpreter), its login files
   only (read-only, in a private `$HOME`), the workspace (which holds `task_code/` and
   the visible data, so `auto-psych-harness check-model` works there). Blocked: the task
@@ -377,8 +380,11 @@ platform and channel, with the open channels, is [`docs/sandbox.md`](sandbox.md)
   AgentBackend.
 - **Environments** are allow-lists: workers get no keys; an agent gets the shared names plus
   its backend's own variables by exact name (`BACKEND_ENV`).
-- **macOS is weaker:** no PID namespace (a model can signal the harness or leave an orphan),
-  agents' network, and metadata of allowed paths' ancestors.
+- **macOS is weaker:** no PID namespace (a model can signal the harness or leave an orphan,
+  and sandboxed code can read the arguments and environments, secrets included, of the user's
+  other processes), agents' network (TCP and UDP; Unix sockets only to the resolver), the
+  keychain from agents, and metadata of allowed paths' ancestors. **macOS runs are for
+  development and stub agents; real-agent runs belong on Linux.**
 
 ## Planned
 

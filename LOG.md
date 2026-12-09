@@ -323,3 +323,20 @@ design.md now states the current design only. Background that used to sit there:
 - **An allow-list can already cover a new need; test it before building.** `check-model` in the
   agent sandbox already worked (venv and package are on the allow-list, `task_code/` is in the
   workspace); the new test is a regression test, not a RED one.
+
+## 2026-12-09: integration review fixes
+
+- **Copy only the task code that is imported.** Copying every `.py` beside `task.py` shipped the
+  toy's `generate_data.py` (true parameters, seed) to agents, who regenerated the full data,
+  held-out splits included. Task code is now `task.py`, its task-local family and what they
+  import (an `ast` walk); anything copied is visible to agents, so generators live elsewhere.
+- **A Seatbelt sandbox does not hide other processes.** `KERN_PROCARGS2` returns most of the
+  user's processes' argv and environment, and no rule tried blocks it without breaking Python.
+  macOS is for development and stub agents; real agents run on Linux.
+- **Allowing network allows Unix sockets too.** The agent profile reached the ssh-agent. Deny
+  outbound Unix sockets and allow only the resolver's (`/var/run/mDNSResponder`), without
+  which DNS fails; put each allowed path in its own rule (two `path-literal`s in one
+  `remote` matched nothing).
+- **Estimate the first call before any cost exists.** A budget whose estimate is the
+  costliest call so far starts at $0, and calls without usage counted as $0; a required
+  `max_call_usd` bounds both.

@@ -9,6 +9,11 @@ The threat is leakage of hidden or lockbox data, directly (reading a file) or ac
 model that sees held-out responses step by step stashes them for a later model or agent). The
 Linux sandbox is the reference. The macOS sandbox is weaker, and this page says where.
 
+**On macOS, sandboxed code (an agent's tool commands, and model workers too) may be able to read
+secrets from the environments of the user's other processes** (API keys and tokens passed in
+environment variables, through `KERN_PROCARGS2`; see open channels). macOS runs are for
+development and stub agents. Real-agent runs belong on Linux.
+
 ## Linux (bubblewrap)
 
 | Channel | Model worker | Agent |
@@ -26,10 +31,10 @@ Linux sandbox is the reference. The macOS sandbox is weaker, and this page says 
 |---|---|---|
 | File reads | Denied by default. Allowed: `/` itself, the system (`MACOS_SYSTEM_READ_PATHS`: `/System`, `/usr/{lib,libexec,share,bin,sbin}`, `/bin`, `/sbin`, `/dev`, `/private/etc`, the time-zone database, `/private/var/select`, `/Library/Apple`), the Python runtime, venv and harness package, the task's plug-in dirs, its temp dir. `blocked_paths` are denied even inside those. Ancestors of allowed paths can be `stat`ed, not listed. The harness package's import root (`src/` in an editable install) can be listed, not read. The worker starts in its temp dir. | The same, plus the CLI's install prefix, a script CLI's interpreter prefix, every symbolic link on the way to the CLI, the CLI's login (below), the caller's `readable_paths`, the workspace, private `$HOME` and `TMPDIR`. |
 | File writes | Its temp dir, `/dev/null`, `/dev/zero`. | Workspace, private `$HOME` and `TMPDIR`, backend state dirs, `/dev/null`, `/dev/zero`, `/dev/tty`. |
-| Network | `(deny network*)`: TCP, UDP and Unix-domain sockets, localhost included. | Unrestricted, for the CLI and its tool commands alike: Seatbelt cannot tell them apart. Real agents are refused on macOS unless the config sets `allow_agent_network_on_macos: true` (`agent_network_policy`), which warns and is recorded in `run.json`. |
+| Network | `(deny network*)`: TCP, UDP and Unix-domain sockets, localhost included. | Unrestricted TCP and UDP, for the CLI and its tool commands alike: Seatbelt cannot tell them apart. Outbound Unix-domain sockets are denied except the resolver's (`/var/run/mDNSResponder`), so no ssh-agent, gpg-agent, Docker or other local socket server; the CLIs need none (their status commands work). Real agents are refused on macOS unless the config sets `allow_agent_network_on_macos: true` (`agent_network_policy`), which warns and is recorded in `run.json`. |
 | IPC | `(deny ipc-posix* ipc-sysv*)`: no POSIX shared memory or semaphores; no attaching to, reading or setting System V objects. | Same. |
-| User services | Denied lookups (`MACOS_DENIED_SERVICES`): preferences (`cfprefsd`, so no `defaults write`), the pasteboard, notifyd state, distributed notifications, LaunchServices registration. Spotlight answers only for files the sandbox may read. `launchctl setenv` is refused to sandboxed processes. | Same. The keychain service stays reachable, for logins. |
-| Processes | No PID namespace (see open channels). | Same. |
+| User services | Denied lookups (`MACOS_DENIED_SERVICES`): preferences (`cfprefsd`, so no `defaults write`), the pasteboard, notifyd state, distributed notifications, LaunchServices registration; and the keychain and its dialogs (`MACOS_KEYCHAIN_SERVICES`: `SecurityServer`, `securityd`, `security.agent`, `secd`). Spotlight answers only for files the sandbox may read. `launchctl setenv` is refused to sandboxed processes. | The same except the keychain: its services, SecurityAgent's dialogs included, stay reachable, for logins. |
+| Processes | No PID namespace: the user's processes are visible, with their arguments and environments (see open channels). | Same. |
 | Environment | Allowlist; no API keys. | Allowlist plus the backend's own variables by exact name (`BACKEND_ENV`: its API key or token, and what the harness sets for the CLI); no whole prefixes such as `CLAUDE_CODE_*`. |
 
 ## CLI logins inside the sandbox
@@ -70,9 +75,17 @@ Caveats:
   signal them (stop the harness, say), and leave a double-forked orphan running after its job.
   Such an orphan can pass data to a later job by signals or by its own process title. Only
   Linux closes this.
+- **macOS: other processes' arguments and environments.** `sysctl(KERN_PROCARGS2)` returns
+  the argv and environment of most of the user's processes, so sandboxed code can read API
+  keys and tokens that other programs hold in their environments. Seatbelt rules tried
+  (2026-12-09) do not block it: `(deny process-info* (target others))`, `(deny sysctl-read
+  (sysctl-name "kern.procargs2"))` and the `kern.proc` name prefix or regex leave it readable,
+  and denying all `sysctl-read` or `process-info*` breaks Python. Only Linux (PID namespace)
+  closes this; hence real agents belong on Linux.
 - **macOS: System V key existence.** Seatbelt does not check the creation of a new System V
   object. A job can create objects under chosen keys; a later job tests each key
-  (`IPC_CREAT | IPC_EXCL` fails on an existing one), which leaks one bit per key. The
+  (`IPC_CREAT | IPC_EXCL` fails on an existing one, and `semget` with too many semaphores
+  fails on a smaller set), which leaks each key's existence and its semaphore count. The
   harness does not remove such objects after a job: it cannot tell a job's objects from
   other programs' (macOS records no creator for semaphores or message queues, and the user's
   own apps hold semaphores), so removing what appeared during a job could delete another
@@ -80,6 +93,14 @@ Caveats:
 - **macOS: agents' network.** See the network row; the opt-in is explicit and recorded.
 - **macOS: metadata.** Ancestors of allowed paths can be `stat`ed (size and times, not
   contents or listings).
+- **macOS: the keychain from agents.** Agents keep the keychain services for their logins, so
+  their tool commands can query the login keychain and raise SecurityAgent dialogs (a
+  `security add-generic-password` opens one). Workers cannot reach these services.
 - **Linux: agents' network.** Without `network: false` the agent's shell has the host's
-  network; with it, only on x86-64 (the seccomp filter refuses to install elsewhere).
+  network; with it, only on x86-64 (the seccomp filter refuses to install elsewhere), and only
+  for shells the CLI starts through `SHELL` / `CLAUDE_CODE_SHELL`, which the harness points at
+  the filtered wrapper. `codex`, `agy` and `opencode` may ignore those variables and start
+  their own shell, unfiltered.
 - **Both: credentials** are readable by the agent's own tool commands (above).
+- **Both: the task directory must not hold the venv** (or the harness): it is blocked, so the
+  interpreter would be unreadable, or (if the venv were allowed inside it) the block would leak.
