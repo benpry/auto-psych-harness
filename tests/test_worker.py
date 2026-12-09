@@ -479,3 +479,12 @@ def test_worker_resolves_relative_cwd_family_import_before_chdir(write_model, lo
         sandbox=True,
     )
     assert result["status"] == "ok", result
+
+
+def test_plugin_import_paths_skips_cwd_for_builtin_plugins(write_model, logistic_data, tmp_path, monkeypatch):
+    from auto_psych_harness.worker import _plugin_import_paths
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend("")
+    paths = _plugin_import_paths(job(write_model(LOGISTIC), logistic_data), blocked=())
+    assert paths == []

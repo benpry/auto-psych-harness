@@ -235,6 +235,30 @@ print(json.dumps({
     assert outcome.usage.input_tokens == 10
 
 
+def test_cli_backend_large_stdin_does_not_deadlock_before_timeout(tmp_path):
+    """A >256 KiB prompt to a CLI that ignores stdin and floods stdout must time out promptly."""
+    import threading
+
+    fake_bin = _write_fake_bin(
+        tmp_path,
+        "ignoring_codex",
+        """
+import sys, time
+sys.stdout.write("x" * 262144 + "\\n")
+sys.stdout.flush()
+time.sleep(60)
+""",
+    )
+    backend = CodexBackend(binary=str(fake_bin), sandbox=False)
+    call = _make_call(tmp_path, prompt="p" * 262_144, timeout_s=0.5)
+    result = []
+    t = threading.Thread(target=lambda: result.append(backend.run(call)), daemon=True)
+    t.start()
+    t.join(timeout=5.0)
+    assert not t.is_alive(), "CliAgentBackend deadlocked writing large stdin before timeout_s"
+    assert result[0].status == "timeout"
+
+
 @macos_only
 def test_sandboxed_cli_backend_blocks_secret_reads_and_outside_writes(tmp_path):
     run_dir = tmp_path / "run"

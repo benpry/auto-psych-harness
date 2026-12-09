@@ -177,6 +177,66 @@ def test_bwrap_agent_command_builds_isolated_workspace_and_private_home(tmp_path
     assert env["TMPDIR"] == "/tmp"
 
 
+def test_bwrap_worker_command_masks_blocked_paths_under_mounted_ancestors(tmp_path):
+    workdir = tmp_path / "worker_tmp"
+    workdir.mkdir()
+    ancestor = tmp_path / "repo"
+    secret_dir = ancestor / "task_data"
+    secret_dir.mkdir(parents=True)
+    secret_file = ancestor / "secret.csv"
+    secret_file.write_text("x,choice\n1,1\n")
+    missing = ancestor / "does_not_exist"
+
+    argv, _ = bwrap_worker_command(
+        [sys.executable, "-m", "auto_psych_harness.worker"],
+        workdir=workdir,
+        readable_paths=[ancestor],
+        blocked_paths=[secret_dir, secret_file, missing],
+        env=_DIRTY_ENV,
+        bwrap_path="/usr/bin/bwrap",
+    )
+    joined = " ".join(argv)
+    ro_anc = f"--ro-bind {ancestor.resolve()} {ancestor.resolve()}"
+    mask_dir = f"--tmpfs {secret_dir.resolve()}"
+    mask_file = f"--ro-bind /dev/null {secret_file.resolve()}"
+    assert ro_anc in joined
+    assert mask_dir in joined and joined.index(mask_dir) > joined.index(ro_anc)
+    assert mask_file in joined and joined.index(mask_file) > joined.index(ro_anc)
+    assert str(missing.resolve()) not in joined
+
+
+def test_wrap_agent_command_on_linux_masks_blocked_paths_and_rebinds_nested_workspace(tmp_path, monkeypatch):
+    run_dir = tmp_path / "run"
+    agent_dir = run_dir / "rounds" / "round_001" / "slot_0"
+    workspace = agent_dir / "workspace"
+    workspace.mkdir(parents=True)
+    fake_cli = tmp_path / "bin" / "claude"
+    fake_cli.parent.mkdir()
+    fake_cli.write_text("#!/bin/sh\n")
+    fake_cli.chmod(0o755)
+
+    monkeypatch.setattr(sandbox.sys, "platform", "linux")
+    real_which = shutil.which
+    monkeypatch.setattr(sandbox.shutil, "which", lambda n: "/usr/bin/bwrap" if n == "bwrap" else real_which(n))
+
+    argv, _ = sandbox.wrap_agent_command(
+        [str(fake_cli), "-p", "hi"],
+        backend="claude_code",
+        workspace=workspace,
+        agent_dir=agent_dir,
+        readable_paths=[tmp_path],
+        blocked_paths=[run_dir],
+        env={**_DIRTY_ENV, "HOME": str(tmp_path / "user_home")},
+    )
+    joined = " ".join(argv)
+    ro_parent = f"--ro-bind {tmp_path.resolve()} {tmp_path.resolve()}"
+    mask_run = f"--tmpfs {run_dir.resolve()}"
+    bind_ws = f"--bind {workspace.resolve()} {workspace.resolve()}"
+    assert ro_parent in joined
+    assert mask_run in joined and joined.index(mask_run) > joined.index(ro_parent)
+    assert bind_ws in joined and joined.index(bind_ws) > joined.index(mask_run)
+
+
 def test_seatbelt_profiles_escape_paths_and_include_rules(tmp_path):
     workdir = tmp_path / "work"
     blocked = tmp_path / "secret_dir"

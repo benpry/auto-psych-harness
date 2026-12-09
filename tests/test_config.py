@@ -119,3 +119,24 @@ def test_budget_usd_and_sandbox_defaults_and_overrides(tmp_path):
     custom_cfg = load_config(write(tmp_path, budget_usd=12.5, sandbox=False))
     assert custom_cfg.budget_usd == 12.5
     assert custom_cfg.sandbox is False
+
+
+def test_malformed_yaml_raises_value_error(tmp_path):
+    path = tmp_path / "broken.yaml"
+    path.write_text("schema_version: 1\nagent: [unclosed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="YAML"):
+        load_config(path)
+
+
+@pytest.mark.parametrize(
+    "changes, match",
+    [
+        ({"contract": ["predictive"]}, "contract"),
+        ({"label": ["exploratory"]}, "label"),
+        ({"fitter": {"name": ["mle"]}}, "fitter"),
+        ({"agent": {"backend": ["stub"]}}, "backend"),
+    ],
+)
+def test_unhashable_fields_raise_value_error(tmp_path, changes, match):
+    with pytest.raises(ValueError, match=match):
+        load_config(write(tmp_path, **changes))

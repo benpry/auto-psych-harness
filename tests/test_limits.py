@@ -71,6 +71,26 @@ def test_claude_rate_limit_event_with_epoch_resets_at():
     assert outcome.limit.resets_at == expected_iso
 
 
+def test_claude_transient_rate_limit_before_successful_result_is_completed():
+    stdout = _ndjson(
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "rejected", "resetsAt": 1796800000},
+        },
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "Recovered and wrote model.py",
+            "usage": {"input_tokens": 25, "output_tokens": 10},
+        },
+    )
+    outcome = parse_claude_output(stdout, "", 0)
+    assert outcome.status == "completed"
+    assert outcome.limit is None
+    assert outcome.usage.input_tokens == 25
+
+
 def test_claude_billing_error_is_non_waitable_limit():
     stdout = _ndjson(
         {
