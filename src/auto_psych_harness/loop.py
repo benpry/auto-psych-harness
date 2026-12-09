@@ -65,7 +65,7 @@ from auto_psych_harness.prompts import ledger_digest, proposer_prompt, role_brie
 from auto_psych_harness.ranking import duplicate_of, rank
 from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
 from auto_psych_harness.split import split_groups
-from auto_psych_harness.task import load_task, model_data
+from auto_psych_harness.task import load_task, model_data, reveal_steps
 from auto_psych_harness.worker import FitJob, run_job
 from auto_psych_harness.zoo import Zoo
 
@@ -154,16 +154,18 @@ class Run:
                 "harness_version": version("auto-psych-harness"),
             })
         which = groups.map(assignment)
-        self.visible_rows = df[which == "visible"].reset_index(drop=True)
-        self.data = {s: model_data(self.task, df[which == s].reset_index(drop=True))
-                     for s in ("visible", "hidden", "lockbox")}
+        rows = {s: df[which == s].reset_index(drop=True) for s in ("visible", "hidden", "lockbox")}
+        self.visible_rows = rows["visible"]
+        self.data = {s: model_data(self.task, rows[s]) for s in rows}  # held-out contexts here never reach models
+        self.steps = {s: reveal_steps(self.task, rows[s]) for s in ("hidden", "lockbox")}
 
     # -- gates -------------------------------------------------------------
 
     def _run_job(self, model_path: Path, entry_id: str, split: str, params: dict | None = None,
                  model_file: ModelFile | None = None) -> dict:
-        """Run the model in a worker that gets the visible rows and the
-        ``split``'s context, never its responses. Candidates get
+        """Run the model in a worker that gets the visible rows and then the
+        ``split``'s trials step by step (``reveal_steps``), never a response
+        of a trial it has yet to predict. Candidates get
         ``model_timeout_s``; seeds are never time-limited. Raises
         ``InfrastructureError`` only if the worker fails before loading the
         model; anything later comes back as a model failure."""
@@ -172,7 +174,7 @@ class Run:
             model_path=str(model_path), contract=self.contract.name, family=self.family.name,
             fitter=self.cfg.fitter.name, fitter_options=dict(self.cfg.fitter.options),
             seed=derived_seed(self.cfg.split.seed, entry_id), train=self.data["visible"],
-            predict={split: (held_out.context, len(held_out))}, params=params, model_file=model_file,
+            predict={split: self.steps[split]}, params=params, model_file=model_file,
         ), timeout_s=None if entry_id.startswith(SEED_PREFIX) else self.cfg.model_timeout_s)
 
     def _held_out_loglik(self, result: dict, split: str) -> np.ndarray:

@@ -19,6 +19,7 @@ class ToyBinaryTask:
     name = "toy_binary"
     group_column = "stimulus"
     response_column = "choice"
+    order_column = None
     family = "bernoulli"
     lenses = (
         "Consider that more than one feature of the stimulus may matter.",
@@ -28,7 +29,8 @@ class ToyBinaryTask:
     def load_data(self) -> pd.DataFrame:
         return pd.read_csv(HERE / "data.csv", dtype={"stimulus": str})
 
-    def context(self, rows: pd.DataFrame) -> dict[str, np.ndarray]:
+    def context(self, rows: pd.DataFrame, history: pd.DataFrame) -> dict[str, np.ndarray]:
+        """Each stimulus's features; trials do not depend on each other, so ``history`` is unused."""
         return {"x": rows["x"].to_numpy(float), "z": rows["z"].to_numpy(float)}
 
     def description(self) -> str:
@@ -40,7 +42,7 @@ class ToyBinaryTask:
 
     def simulate(self, model, params, rng: np.random.Generator) -> pd.DataFrame:
         design = self.load_data()
-        design[self.response_column] = model.sample(params, self.context(design), len(design), rng)
+        design[self.response_column] = model.sample(params, self.context(design, design), len(design), rng)
         return design
 
 

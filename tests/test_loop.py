@@ -501,7 +501,7 @@ spec.loader.exec_module(base)
 
 
 class NoX(base.ToyBinaryTask):
-    def context(self, rows):
+    def context(self, rows, history):
         return {{"z": rows["z"].to_numpy(float)}}
 
 

@@ -15,14 +15,20 @@ from pyprojroot import here
 
 from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import InfrastructureError
+from auto_psych_harness.task import Step
 from auto_psych_harness.worker import HELD_OUT_FAILURE, FitJob, run_job
 
 from conftest import LOGISTIC, NOT_UTF8, within
 
 
+def one_step(context, n):
+    """A held-out split revealed in one step."""
+    return [Step(context, n, np.arange(n))]
+
+
 def job(path, data, **changes):
     fields = dict(model_path=str(path), contract="predictive", family="bernoulli", fitter="mle",
-                  fitter_options={}, seed=0, train=data, predict={"hidden": (data.context, len(data))})
+                  fitter_options={}, seed=0, train=data, predict={"hidden": one_step(data.context, len(data))})
     return FitJob(**{**fields, **changes})
 
 
@@ -81,7 +87,7 @@ def predict(params, context):
 def test_predictions_may_have_a_different_size_on_each_trial(write_model):
     visible, held_out = ragged_data(0), ragged_data(1, n=45)
     model = write_model(RAGGED_MODEL.replace("WRONG_SIZE", "False"))
-    result = run_job(job(model, visible, family="stub_family:RAGGED", predict={"hidden": (held_out.context, 45)}))
+    result = run_job(job(model, visible, family="stub_family:RAGGED", predict={"hidden": one_step(held_out.context, 45)}))
     assert result["status"] == "ok", result
     np.testing.assert_array_equal(result["sizes"]["hidden"], held_out.context["k"])
     np.testing.assert_allclose(result["predictions"]["hidden"],
@@ -92,7 +98,7 @@ def test_predictions_may_have_a_different_size_on_each_trial(write_model):
 def test_a_held_out_prediction_of_the_wrong_size_is_rejected(write_model):
     visible, held_out = ragged_data(0), ragged_data(1, n=45)
     model = write_model(RAGGED_MODEL.replace("WRONG_SIZE", "True"))
-    result = run_job(job(model, visible, family="stub_family:RAGGED", predict={"hidden": (held_out.context, 45)}))
+    result = run_job(job(model, visible, family="stub_family:RAGGED", predict={"hidden": one_step(held_out.context, 45)}))
     assert result["status"] == "model_failure" and result["reason"] == HELD_OUT_FAILURE
 
 
@@ -217,7 +223,7 @@ def test_held_out_contexts_reach_the_worker_only_after_its_fit_is_reported(write
     marker = tmp_path / "seen.jsonl"
     held_out = {"x": np.arange(7) + 1000.5}
     result = run_job(job(write_model(LOOKS_FOR_HELD_OUT.format(marker=str(marker))), logistic_data,
-                         predict={"hidden": (held_out, 7)}))
+                         predict={"hidden": one_step(held_out, 7)}))
     calls = [json.loads(line) for line in marker.read_text().splitlines()]
     assert [seen for n, seen in calls if n != 7] and not any(seen for n, seen in calls if n != 7)
     assert result["status"] == "model_failure"
@@ -316,11 +322,13 @@ def test_workers_die_when_the_harness_is_killed(write_model, tmp_path):
     script.write_text(f"""
 import numpy as np
 from auto_psych_harness.data import ModelData
+from auto_psych_harness.task import Step
 from auto_psych_harness.worker import FitJob, run_job
 if __name__ == "__main__":
     data = ModelData({{"x": np.zeros(4)}}, np.array([0, 1, 0, 1]), np.array(["a", "a", "b", "b"]))
     run_job(FitJob(model_path={str(model)!r}, contract="predictive", family="bernoulli", fitter="mle",
-                   fitter_options={{}}, seed=0, train=data, predict={{"hidden": (data.context, 4)}}))
+                   fitter_options={{}}, seed=0, train=data,
+                   predict={{"hidden": [Step(data.context, 4, np.arange(4))]}}))
 """)
     harness = subprocess.Popen([sys.executable, str(script)])
     try:

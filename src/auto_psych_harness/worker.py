@@ -13,11 +13,18 @@ works in two phases.
   is the only phase whose text may reach agents. The harness computes the
   in-sample log-likelihood from the visible predictions and responses, so the
   model cannot forge it.
-- **Phase 2 (held out).** Only after phase 1's reply does the harness send
-  the held-out contexts (never their responses). The child replies with
-  numbers only: one byte ``1`` and then exactly the little-endian float64
-  values the family's ``prediction_sizes`` asks for (the harness computes
-  them from the context; one per trial for ``bernoulli``), split after split. Anything else (an error, a wrong size,
+- **Phase 2 (held out), step by step.** Only after phase 1's reply does the
+  harness reveal held-out trials, in the causal order of
+  ``task.reveal_steps``: at step t it sends the context of every held-out
+  group's t-th trial, which the task built from the responses of steps
+  before t, and nothing else. The child replies with numbers only: one byte
+  ``1`` and then exactly the little-endian float64 values the family's
+  ``prediction_sizes`` asks for (the harness computes them from the
+  context; one per trial for ``bernoulli``). Only then does the harness send
+  step t + 1, whose contexts may hold step t's responses. So when the model
+  predicts a held-out trial it has seen the visible data, and the contexts
+  of held-out trials at the same or earlier steps; never the response of a
+  trial at that step or a later one. Anything else (an error, a wrong size,
   death, the time limit) rejects the candidate with the fixed reason
   ``HELD_OUT_FAILURE``. Nothing the model makes in phase 2 except its
   predictions, which the harness scores, can reach an agent, so model code
@@ -79,6 +86,7 @@ from auto_psych_harness.attribution import model_failure_reason
 from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import ContractViolation, InfrastructureError
 from auto_psych_harness.modelfile import ModelFile, read_model_file
+from auto_psych_harness.task import Step
 
 PRELOAD = ["auto_psych_harness.worker", "numpy", "pandas", "scipy.optimize"]
 _CONTEXT = multiprocessing.get_context("forkserver")
@@ -110,7 +118,7 @@ class FitJob:
     fitter_options: dict
     seed: int
     train: ModelData                          # the visible rows, with responses (phase 1)
-    predict: dict[str, tuple[Any, int]]       # split -> (context, number of trials), no responses (phase 2)
+    predict: dict[str, list[Step]]            # split -> its reveal steps (phase 2; see task.reveal_steps)
     params: dict[str, float] | None = None    # given: skip fitting and predict at these
     model_file: ModelFile | None = None       # the model file as the harness read it, if it did
 
@@ -151,18 +159,13 @@ def fit_visible(job: FitJob, contract: Any, family: Any, fitter: Any) -> tuple[d
     return reply, model, fit.params
 
 
-def predict_held_out(model: Any, params: dict, fitter: Any, predict: dict[str, tuple[Any, int]]) -> bytes:
-    """Phase 2, in the child: ``b"\\x01"`` and the flat float64 predictions
-    of each split in turn, or ``b"\\x00"`` if anything fails. The harness
-    checks the count against the sizes it computes itself."""
+def predict_step(model: Any, params: dict, fitter: Any, context: Any, n: int) -> bytes:
+    """One phase-2 step, in the child: ``b"\\x01"`` and the flat float64
+    predictions for the step's ``n`` trials, or ``b"\\x00"`` if anything
+    fails. The harness checks the count against the sizes it computes."""
     try:
-        parts = []
-        for context, n in predict.values():
-            prediction = np.asarray(fitter.predict(model, params, context, n), dtype="<f8")
-            if prediction.ndim != 1:
-                return b"\x00"
-            parts.append(prediction.tobytes())
-        return b"\x01" + b"".join(parts)
+        prediction = np.asarray(fitter.predict(model, params, context, n), dtype="<f8")
+        return b"\x01" + prediction.tobytes() if prediction.ndim == 1 else b"\x00"
     except BaseException:  # noqa: BLE001
         return b"\x00"
 
@@ -203,7 +206,8 @@ def _child_main(job: FitJob, conn, alive, held_out) -> None:
     conn.send_bytes(payload.encode("utf-8"))
     if model is None:
         return
-    conn.send_bytes(predict_held_out(model, params, plugins[2], held_out.recv()))
+    while (step := held_out.recv()) is not None:
+        conn.send_bytes(predict_step(model, params, plugins[2], *step))
     conn.close()
 
 
@@ -318,27 +322,39 @@ def _send_quietly(conn, obj: Any) -> None:
 
 def _held_out_predictions(receiver, held_out, job: FitJob, family: Any,
                           deadline: float | None) -> tuple[dict, dict] | str:
-    """Phase 2: send the held-out contexts, read back exactly the number of
-    floats the family's ``prediction_sizes`` gives for them. Returns the flat
-    predictions and the sizes per split, or a harness-only detail."""
-    sizes = {split: np.asarray(family.prediction_sizes(context, n), dtype=int)
-             for split, (context, n) in job.predict.items()}
-    threading.Thread(target=_send_quietly, args=(held_out, dict(job.predict)), daemon=True).start()
-    totals = [int(v.sum()) for v in sizes.values()]
-    expected = 1 + 8 * sum(totals)
-    try:
-        payload = _recv(receiver, deadline, cap=expected)
-    except _Stalled:
-        return "phase 2: the time limit passed"
-    except _TooLarge:
-        return "phase 2: the reply announced the wrong size"
-    except EOFError:
-        return "phase 2: the worker died"
-    if len(payload) != expected or payload[:1] != b"\x01":
-        return f"phase 2: a reply of {len(payload)} bytes, not a success of {expected}"
-    values = np.frombuffer(payload, dtype="<f8", offset=1).astype(float)
-    bounds = np.cumsum([0, *totals])
-    return {split: values[bounds[i]:bounds[i + 1]] for i, split in enumerate(job.predict)}, sizes
+    """Phase 2: for each split, reveal its steps one at a time (send a
+    step's context and size, then read back exactly the number of floats the
+    family's ``prediction_sizes`` gives for it, before sending the next).
+    Returns the flat predictions and the sizes per split, in the split's
+    trial order, or a harness-only detail."""
+    predictions, sizes = {}, {}
+    for split, steps in job.predict.items():
+        n_split = sum(step.n for step in steps)
+        trial_values: list = [None] * n_split
+        trial_sizes = np.zeros(n_split, dtype=int)
+        for t, step in enumerate(steps):
+            step_sizes = np.asarray(family.prediction_sizes(step.context, step.n), dtype=int)
+            threading.Thread(target=_send_quietly, args=(held_out, (step.context, step.n)), daemon=True).start()
+            expected = 1 + 8 * int(step_sizes.sum())
+            try:
+                payload = _recv(receiver, deadline, cap=expected)
+            except _Stalled:
+                return f"phase 2, {split} step {t}: the time limit passed"
+            except _TooLarge:
+                return f"phase 2, {split} step {t}: the reply announced the wrong size"
+            except EOFError:
+                return f"phase 2, {split} step {t}: the worker died"
+            if len(payload) != expected or payload[:1] != b"\x01":
+                return f"phase 2, {split} step {t}: a reply of {len(payload)} bytes, not a success of {expected}"
+            values = np.frombuffer(payload, dtype="<f8", offset=1).astype(float)
+            bounds = np.cumsum([0, *step_sizes])
+            for j, i in enumerate(step.index):
+                trial_values[i] = values[bounds[j]:bounds[j + 1]]
+            trial_sizes[step.index] = step_sizes
+        predictions[split] = np.concatenate(trial_values) if n_split else np.zeros(0)
+        sizes[split] = trial_sizes
+    _send_quietly(held_out, None)
+    return predictions, sizes
 
 
 def run_job(job: FitJob, timeout_s: float | None = None) -> dict:

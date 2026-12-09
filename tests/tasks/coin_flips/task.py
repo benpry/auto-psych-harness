@@ -33,9 +33,8 @@ class CoinFlips:
             "y": rng.integers(0, 2, games * trials),
         })
 
-    def context(self, rows: pd.DataFrame, history: pd.DataFrame | None = None) -> dict:
+    def context(self, rows: pd.DataFrame, history: pd.DataFrame) -> dict:
         """Each trial's game, position, and its game's earlier responses (from ``history``)."""
-        history = rows if history is None else history
         earlier = [history[(history["game"] == g) & (history["t"] < t)].sort_values("t")["y"].tolist()
                    for g, t in zip(rows["game"], rows["t"])]
         return {"game": rows["game"].to_numpy(object), "t": rows["t"].to_numpy(int), "history": earlier}
