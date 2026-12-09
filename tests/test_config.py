@@ -75,8 +75,47 @@ def test_the_resolved_config_serializes_to_plain_json(tmp_path):
         ({"schema_version": 2}, "schema_version"),
         ({"surprise": 1}, "surprise"),
         ({"slots": 0}, "slots"),
+        ({"rounds": True}, "rounds"),
+        ({"slots": True}, "slots"),
+        ({"sandbox": "yes"}, "sandbox"),
+        ({"budget_usd": True}, "budget_usd"),
+        ({"budget_usd": 0}, "budget_usd"),
+        ({"budget_usd": -5.0}, "budget_usd"),
+        ({"budget_usd": float("inf")}, "budget_usd"),
     ],
 )
 def test_invalid_configs_are_refused(tmp_path, changes, match):
     with pytest.raises(ValueError, match=match):
         load_config(write(tmp_path, **changes))
+
+
+@pytest.mark.parametrize("content", ["", "- a\n- b\n", "just a string\n"])
+def test_non_dict_yaml_raises_value_error(tmp_path, content):
+    path = tmp_path / "bad.yaml"
+    path.write_text(content)
+    with pytest.raises(ValueError, match="mapping"):
+        load_config(path)
+
+
+@pytest.mark.parametrize("missing", ["run_dir", "task", "contract", "agent", "rounds", "slots"])
+def test_missing_required_keys_raise_value_error(tmp_path, missing):
+    raw = {k: v for k, v in BASE.items() if k != missing}
+    path = tmp_path / "missing.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=missing):
+        load_config(path)
+
+
+def test_missing_agent_backend_raises_value_error(tmp_path):
+    path = write(tmp_path, agent={"model": "x"})
+    with pytest.raises(ValueError, match="backend"):
+        load_config(path)
+
+
+def test_budget_usd_and_sandbox_defaults_and_overrides(tmp_path):
+    default_cfg = load_config(write(tmp_path))
+    assert default_cfg.budget_usd is None
+    assert default_cfg.sandbox is True
+    custom_cfg = load_config(write(tmp_path, budget_usd=12.5, sandbox=False))
+    assert custom_cfg.budget_usd == 12.5
+    assert custom_cfg.sandbox is False
