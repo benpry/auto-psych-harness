@@ -94,6 +94,17 @@ MACOS_DENIED_SERVICES = (
     "com.apple.lsd.modifydb",
     "com.apple.coreservices.launchservicesd",
 )
+# The keychain and its dialogs (SecurityAgent): agents need them for CLI logins, workers do not.
+MACOS_KEYCHAIN_SERVICES = (
+    "com.apple.SecurityServer",
+    "com.apple.securityd",
+    "com.apple.security.agent",
+    "com.apple.security.agent.login",
+    "com.apple.secd",
+)
+# The only Unix-domain socket an agent may connect to: the resolver, which the CLI needs to look
+# up its API host. Every other local socket server (ssh-agent, gpg-agent, Docker) is denied.
+MACOS_RESOLVER_SOCKET = Path("/var/run/mDNSResponder")
 HOMEBREW_WRAPPERS = ".homebrew-command-wrappers"
 
 # Minimal environment for model workers: no API keys, no Prolific/Firebase/SLURM vars.
@@ -587,14 +598,20 @@ def _seatbelt_profile(
     blocked: Sequence[Path],
     allow_network: bool,
     dev_writable: Sequence[str],
+    denied_services: Sequence[str] = MACOS_DENIED_SERVICES,
 ) -> str:
     """SBPL profile shared by workers and agents: reads denied except the system, ``readable``
     and ``writable``; the harness package's import root may be listed but nothing in it read;
     ``blocked`` denied even inside those; writes only in ``writable``; no POSIX/System V IPC
-    and no :data:`MACOS_DENIED_SERVICES`. Later rules win in SBPL."""
+    and no ``denied_services``. With ``allow_network``, outbound Unix-domain sockets are still
+    denied except :data:`MACOS_RESOLVER_SOCKET`. Later rules win in SBPL."""
     lines = ["(version 1)", "(allow default)"]
     if not allow_network:
         lines.append("(deny network*)")
+    else:
+        lines.append("(deny network-outbound (remote unix-socket))")
+        for v in _path_variants([MACOS_RESOLVER_SOCKET]):
+            lines.append(f"(allow network-outbound (remote unix-socket (path-literal {_sbpl_quote(v)})))")
     lines += [
         "(deny file-write*)",
         "(allow file-write* " + " ".join(f"(literal {_sbpl_quote(d)})" for d in dev_writable) + ")",
@@ -620,7 +637,7 @@ def _seatbelt_profile(
         lines.append(f"(allow file-write* (subpath {_sbpl_quote(p)}))")
     lines.append("(deny ipc-posix* ipc-sysv*)")
     lines.append(
-        "(deny mach-lookup " + " ".join(f"(global-name {_sbpl_quote(n)})" for n in MACOS_DENIED_SERVICES) + ")"
+        "(deny mach-lookup " + " ".join(f"(global-name {_sbpl_quote(n)})" for n in denied_services) + ")"
     )
     return "\n".join(lines) + "\n"
 
@@ -633,13 +650,15 @@ def seatbelt_worker_profile(
 ) -> str:
     """macOS Seatbelt profile for a model worker: no network; reads only the system, the Python
     runtime and venv, ``readable_paths`` (the task's code) and ``workdir`` (where the worker
-    starts); writes only in ``workdir``; ``blocked_paths`` unreadable; no IPC or stash services."""
+    starts); writes only in ``workdir``; ``blocked_paths`` unreadable; no IPC, stash services
+    or keychain (:data:`MACOS_KEYCHAIN_SERVICES`)."""
     return _seatbelt_profile(
         readable=[*_python_read_paths(), *readable_paths],
         writable=[workdir],
         blocked=blocked_paths,
         allow_network=False,
         dev_writable=("/dev/null", "/dev/zero"),
+        denied_services=(*MACOS_DENIED_SERVICES, *MACOS_KEYCHAIN_SERVICES),
     )
 
 
@@ -654,7 +673,8 @@ def seatbelt_agent_profile(
 ) -> str:
     """macOS Seatbelt profile for a coding agent: reads only the system, the Python runtime and
     venv, ``readable_paths`` (the CLI, its login, the caller's) and its writable dirs; writes
-    only in workspace/tmp/extra; ``blocked_paths`` unreadable; no IPC or stash services."""
+    only in workspace/tmp/extra; ``blocked_paths`` unreadable; no IPC or stash services; no
+    Unix-domain sockets but the resolver's."""
     return _seatbelt_profile(
         readable=[*_python_read_paths(), *readable_paths],
         writable=[workspace, tmpdir, *extra_writable],
