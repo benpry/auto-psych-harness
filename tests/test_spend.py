@@ -12,7 +12,8 @@ from auto_psych_harness.config import load_config
 from auto_psych_harness.errors import InfrastructureError
 from auto_psych_harness.loop import run
 from auto_psych_harness.records import SCHEMA_VERSION, read_json, read_jsonl
-from auto_psych_harness.runtime.spend import SpendTracker, estimate_cost
+from auto_psych_harness.runtime import spend
+from auto_psych_harness.runtime.spend import ModelPrice, SpendTracker, estimate_cost
 
 TOY = here("examples/toy_binary")
 
@@ -95,7 +96,7 @@ def test_spend_tracker_check_budget_raises_when_ceiling_reached(tmp_path):
         status="completed",
         usage=TokenUsage(input_tokens=10_000, output_tokens=1_000, cost_usd=1.50),
     )
-    tracker.check_budget(2.0)  # under budget
+    tracker.check_budget(3.0)  # $1.50 spent + $1.50 for the next call fits
     tracker.check_budget(None)  # unlimited
     with pytest.raises(InfrastructureError, match="budget"):
         tracker.check_budget(1.50)
@@ -128,12 +129,69 @@ def test_loop_records_spend_in_jsonl_and_run_json_and_enforces_budget(tmp_path):
     with pytest.raises(InfrastructureError, match="budget"):
         run(cfg, backend=backend)
 
-    # First call spends $0.30 (< $0.50), second call spends $0.30 (total $0.60 >= $0.50),
-    # third call must NOT launch.
-    assert len(backend.calls) == 2
+    # The first call spends $0.30. A second call, estimated at the costliest call so far
+    # ($0.30), would bring the total to $0.60 > $0.50, so it must NOT launch.
+    assert len(backend.calls) == 1
     usage_rows = read_jsonl(cfg.run_dir / "token_usage.jsonl")
-    assert len(usage_rows) == 2
+    assert len(usage_rows) == 1
     manifest = read_json(cfg.run_dir / "run.json")
-    assert manifest["spend"]["n_calls"] == 2
-    assert manifest["spend"]["total_cost_usd"] == pytest.approx(0.60)
-    assert manifest["spend"]["total_tokens"] == 2400
+    assert manifest["spend"]["n_calls"] == 1
+    assert manifest["spend"]["total_cost_usd"] == pytest.approx(0.30)
+    assert manifest["spend"]["total_tokens"] == 1200
+
+
+def test_require_priced_model_refuses_a_budgeted_run_on_an_unpriced_model():
+    """With a budget, a model without a known price would count as $0, so the run must not start."""
+    with pytest.raises(ValueError, match="gemini-4-neon-high"):
+        spend.require_priced_model("agy", "gemini-4-neon-high", budget_usd=5.0)
+    with pytest.raises(ValueError, match="price"):
+        spend.require_priced_model("claude_code", None, budget_usd=5.0)  # the CLI's default model
+    spend.require_priced_model("agy", "gemini-4-neon-high", budget_usd=None)  # no budget, nothing to enforce
+    spend.require_priced_model("stub", None, budget_usd=5.0)  # stub agents cost nothing
+    spend.require_priced_model("claude_code", "claude-sonnet-4-6", budget_usd=5.0)
+    spend.require_priced_model(
+        "agy", "gemini-4-neon-high", budget_usd=5.0,
+        prices={"gemini-4-neon-high": ModelPrice(2.0, 12.0)},
+    )
+
+
+def test_spend_tracker_prices_unlisted_models_from_config_prices(tmp_path):
+    tracker = SpendTracker(tmp_path, prices={"gemini-4-neon-high": ModelPrice(2.0, 12.0)})
+    entry = tracker.record(
+        call_id="round_001/slot_0",
+        backend="agy",
+        model="gemini-4-neon-high",
+        status="completed",
+        usage=TokenUsage(input_tokens=1_000_000, output_tokens=0),
+    )
+    assert entry["cost_usd"] == pytest.approx(2.0)
+    assert entry["price_unknown"] is False
+
+
+def _record_cost(tracker, call_id, cost=None, missing=False):
+    tracker.record(
+        call_id=call_id,
+        backend="claude_code",
+        model="claude-sonnet-4-6",
+        status="completed",
+        usage=TokenUsage(cost_usd=cost, usage_missing=missing),
+    )
+
+
+def test_check_budget_stops_before_a_call_that_would_overshoot(tmp_path):
+    tracker = SpendTracker(tmp_path)
+    _record_cost(tracker, "c1", 0.30)
+    tracker.check_budget(0.70)  # $0.30 + $0.30 estimate fits
+    _record_cost(tracker, "c2", 0.30)
+    with pytest.raises(InfrastructureError, match="budget"):
+        tracker.check_budget(0.70)  # $0.60 + $0.30 estimate does not
+
+
+def test_check_budget_counts_a_call_of_unknown_cost_at_the_estimate(tmp_path):
+    tracker = SpendTracker(tmp_path)
+    _record_cost(tracker, "c1", 0.40)
+    _record_cost(tracker, "c2", missing=True)  # the CLI reported no usage
+    # $0.40 + $0.40 (unknown call, at the estimate) + $0.40 (next call) = $1.20.
+    with pytest.raises(InfrastructureError, match="budget"):
+        tracker.check_budget(1.0)
+    tracker.check_budget(1.25)

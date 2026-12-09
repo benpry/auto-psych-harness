@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -454,3 +456,370 @@ def test_check_sandbox_reports_unavailable_when_binary_missing(monkeypatch):
     monkeypatch.setattr(sandbox, "MACOS_SANDBOX_EXEC", "/nonexistent/sandbox-exec")
     status = check_sandbox()
     assert status.available is False
+
+
+
+# ── Linux: IPC and UTS namespaces ──────────────────────────────────────────
+
+
+def test_bwrap_commands_unshare_ipc_and_uts(tmp_path):
+    """A model must not leave a System V / POSIX IPC object for a later job to read."""
+    agent_dir = tmp_path / "slot_0"
+    workspace = agent_dir / "workspace"
+    workspace.mkdir(parents=True)
+    worker_argv, _ = bwrap_worker_command(
+        [sys.executable], workdir=tmp_path / "w", env=_DIRTY_ENV, bwrap_path="/usr/bin/bwrap"
+    )
+    agent_argv, _ = bwrap_agent_command(
+        ["/bin/echo"], backend="claude_code", workspace=workspace, agent_dir=agent_dir,
+        env={**_DIRTY_ENV, "HOME": str(tmp_path / "user_home")}, bwrap_path="/usr/bin/bwrap",
+    )
+    for argv in (worker_argv, agent_argv):
+        for flag in ("--unshare-ipc", "--unshare-uts", "--unshare-pid"):
+            assert flag in argv
+
+
+# ── Agent network on macOS ─────────────────────────────────────────────────
+
+
+def test_agent_network_policy_refuses_real_agents_on_macos_without_opt_in():
+    with pytest.raises(ValueError, match="allow_agent_network_on_macos"):
+        sandbox.agent_network_policy("claude_code", allow_agent_network_on_macos=False, platform="darwin")
+
+
+def test_agent_network_policy_records_and_warns_when_macos_opt_in_is_set():
+    with pytest.warns(UserWarning, match="network"):
+        record = sandbox.agent_network_policy("codex", allow_agent_network_on_macos=True, platform="darwin")
+    assert record == {
+        "platform": "darwin",
+        "allow_agent_network_on_macos": True,
+        "agent_network_unenforceable": True,
+    }
+
+
+def test_agent_network_policy_allows_stub_agents_on_macos_and_any_agent_on_linux():
+    assert sandbox.agent_network_policy("stub", allow_agent_network_on_macos=False, platform="darwin") == {
+        "platform": "darwin",
+        "allow_agent_network_on_macos": False,
+        "agent_network_unenforceable": False,
+    }
+    assert sandbox.agent_network_policy("agy", allow_agent_network_on_macos=False, platform="linux")[
+        "agent_network_unenforceable"
+    ] is False
+
+
+# ── CLI credentials in the private home ────────────────────────────────────
+
+
+def _fake_user_home(tmp_path: Path) -> Path:
+    home = tmp_path / "user_home"
+    for rel in (".codex/auth.json", ".codex/config.toml", ".claude/.credentials.json",
+                ".local/share/opencode/auth.json", "Library/Keychains/login.keychain-db", ".ssh/id_ed25519"):
+        (home / rel).parent.mkdir(parents=True, exist_ok=True)
+        (home / rel).write_text("not-a-real-credential")
+    return home
+
+
+def _agent_dirs(tmp_path: Path) -> tuple[Path, Path]:
+    agent_dir = tmp_path / "run" / "rounds" / "round_001" / "slot_0"
+    workspace = agent_dir / "workspace"
+    workspace.mkdir(parents=True)
+    return agent_dir, workspace
+
+
+def _regular_files(root: Path) -> list[Path]:
+    return [p for p in root.rglob("*") if p.is_file() and not p.is_symlink()]
+
+
+def test_seatbelt_codex_sees_only_its_auth_file_through_a_symlink(tmp_path):
+    home = _fake_user_home(tmp_path)
+    agent_dir, workspace = _agent_dirs(tmp_path)
+    cmd, env = seatbelt_agent_command(
+        ["/bin/echo"], backend="codex", workspace=workspace, agent_dir=agent_dir,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
+    )
+    private_home = agent_dir / ".home"
+    link = private_home / ".codex" / "auth.json"
+    assert link.is_symlink() and link.resolve() == (home / ".codex" / "auth.json").resolve()
+    assert env["CODEX_HOME"] == str(private_home / ".codex")
+    profile = cmd[2]
+    assert f'(literal "{(home / ".codex" / "auth.json").resolve()}")' in profile
+    assert str((home / ".codex" / "config.toml").resolve()) not in profile
+    assert str((home / ".ssh").resolve()) not in profile
+    assert not (private_home / "Library").exists()
+    assert _regular_files(agent_dir) == []  # credentials are linked, never copied
+
+
+def test_seatbelt_claude_and_agy_see_the_login_keychain_unless_claude_has_a_token(tmp_path):
+    home = _fake_user_home(tmp_path)
+    keychains = (home / "Library" / "Keychains").resolve()
+    for backend, extra_env, expect in (
+        ("claude_code", {}, True),
+        ("claude_code", {"CLAUDE_CODE_OAUTH_TOKEN": "tok"}, False),
+        ("agy", {}, True),
+    ):
+        agent_dir, workspace = _agent_dirs(tmp_path / f"{backend}-{expect}")
+        cmd, _ = seatbelt_agent_command(
+            ["/bin/echo"], backend=backend, workspace=workspace, agent_dir=agent_dir,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(home), **extra_env},
+        )
+        link = agent_dir / ".home" / "Library" / "Keychains"
+        assert link.is_symlink() is expect, (backend, extra_env)
+        assert (str(keychains) in cmd[2]) is expect
+        assert not (agent_dir / ".home" / ".codex").exists()
+        remove_private_home(agent_dir)
+        assert (keychains / "login.keychain-db").exists()  # removal never follows the link
+
+
+def test_bwrap_agent_binds_only_backend_credentials_read_only(tmp_path):
+    home = _fake_user_home(tmp_path)
+    expected = {
+        "codex": (home / ".codex" / "auth.json", home / ".codex" / "auth.json"),
+        "claude_code": (home / ".claude" / ".credentials.json", home / ".claude" / ".credentials.json"),
+    }
+    for backend, (src, dst) in expected.items():
+        agent_dir, workspace = _agent_dirs(tmp_path / backend)
+        argv, env = bwrap_agent_command(
+            ["/bin/echo"], backend=backend, workspace=workspace, agent_dir=agent_dir,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(home)}, bwrap_path="/usr/bin/bwrap",
+        )
+        joined = " ".join(argv)
+        ro = f"--ro-bind-try {src.resolve()} {dst.resolve()}"
+        home_bind = f"--bind {(agent_dir / '.home').resolve()} {home.resolve()}"
+        assert ro in joined and joined.index(ro) > joined.index(home_bind)
+        assert str((home / ".ssh").resolve()) not in joined
+        assert str((home / ".codex" / "config.toml").resolve()) not in joined
+    agent_dir, workspace = _agent_dirs(tmp_path / "codex_env")
+    _, codex_env = bwrap_agent_command(
+        ["/bin/echo"], backend="codex", workspace=workspace, agent_dir=agent_dir,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(home), "CODEX_HOME": "/elsewhere"},
+        bwrap_path="/usr/bin/bwrap",
+    )
+    assert codex_env["CODEX_HOME"] == str(home.resolve() / ".codex")
+
+
+# ── macOS: allow-listed reads (live) ───────────────────────────────────────
+
+
+_READ_PROBE = """
+import os, socket, sys
+from pathlib import Path
+
+def denied(label, fn):
+    try:
+        fn()
+    except OSError:
+        return
+    print("LEAK:" + label)   # never print what was read
+
+home = Path({user_home!r})
+for label, path in (("ssh", home / ".ssh"), ("documents", home / "Documents"), ("run_dir", Path({run_dir!r}))):
+    if path.exists() or label == "run_dir":
+        denied(label, lambda path=path: os.listdir(path))
+denied("split", lambda: Path({split!r}).read_bytes())
+denied("data_copy", lambda: Path({data_copy!r}).read_bytes())
+assert Path({plugin!r}).read_text() == "FAMILY = 1\\n"
+import numpy, scipy.optimize, jax.numpy as jnp
+assert float(jnp.ones(3).sum()) == 3.0
+print("PROBE-DONE")
+"""
+
+
+def _read_fixture(tmp_path: Path) -> dict[str, str]:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "split.json").write_text('{"groups": {"g1": "lockbox"}}')
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "data_copy.csv").write_text("x,choice\n1.0,1\n")
+    plugin = tmp_path / "task_code"
+    plugin.mkdir()
+    (plugin / "fam.py").write_text("FAMILY = 1\n")
+    return {
+        "user_home": str(Path.home()),
+        "run_dir": str(run_dir),
+        "split": str(run_dir / "split.json"),
+        "data_copy": str(elsewhere / "data_copy.csv"),
+        "plugin": str(plugin / "fam.py"),
+    }
+
+
+def _host_env() -> dict[str, str]:
+    return {"PATH": os.environ["PATH"], "HOME": str(Path.home()), "USER": os.environ.get("USER", ""),
+            "LOGNAME": os.environ.get("USER", "")}
+
+
+@pytest.mark.slow
+@macos_only
+def test_macos_worker_reads_are_allow_listed(tmp_path):
+    paths = _read_fixture(tmp_path)
+    workdir = tmp_path / "worker"
+    probe = _READ_PROBE.format(**paths) + """
+for family, addr in ((socket.AF_INET, ("127.0.0.1", 9)), (socket.AF_UNIX, "/var/run/mDNSResponder")):
+    s = socket.socket(family, socket.SOCK_STREAM)
+    s.settimeout(2)
+    denied("net", lambda: s.connect(addr))
+"""
+    cmd, env = seatbelt_worker_command(
+        [sys.executable, "-c", probe], workdir=workdir,
+        blocked_paths=[Path(paths["run_dir"])], readable_paths=[Path(paths["plugin"]).parent], env=_host_env(),
+    )
+    res = subprocess.run(cmd, env=env, cwd=workdir, capture_output=True, text=True, timeout=120)
+    assert "LEAK" not in res.stdout, res.stdout
+    assert res.returncode == 0 and "PROBE-DONE" in res.stdout, res.stderr[-2000:]
+
+
+@pytest.mark.slow
+@macos_only
+def test_macos_agent_shell_reads_are_allow_listed(tmp_path):
+    paths = _read_fixture(tmp_path)
+    agent_dir = Path(paths["run_dir"]) / "rounds" / "round_001" / "slot_0"
+    workspace = agent_dir / "workspace"
+    workspace.mkdir(parents=True)
+    cmd, env = seatbelt_agent_command(
+        [sys.executable, "-c", _READ_PROBE.format(**paths)], backend="claude_code", workspace=workspace,
+        agent_dir=agent_dir, blocked_paths=[Path(paths["run_dir"])],
+        readable_paths=[Path(paths["plugin"]).parent], env=_host_env(),
+    )
+    res = subprocess.run(cmd, env=env, cwd=workspace, capture_output=True, text=True, timeout=120)
+    remove_private_home(agent_dir)
+    assert "LEAK" not in res.stdout, res.stdout
+    assert res.returncode == 0 and "PROBE-DONE" in res.stdout, res.stderr[-2000:]
+
+
+# ── macOS: no stash between jobs (live) ────────────────────────────────────
+
+
+_STASH_PROBE = r"""
+import _posixshmem, ctypes, mmap, os, subprocess, sys
+TAG, KEY, MODE = {tag!r}, {key!r}, sys.argv[1]
+libc = ctypes.CDLL(None, use_errno=True)
+libc.shmat.restype = ctypes.c_void_p
+notify = ctypes.CDLL("/usr/lib/system/libsystem_notify.dylib")
+
+def attempt(label, fn):
+    try:
+        value = fn()
+    except Exception:
+        return
+    if value:
+        print("READ:%s:%s" % (label, value))
+
+def write_posix():
+    fd = _posixshmem.shm_open("/" + TAG, os.O_CREAT | os.O_RDWR, 0o600)
+    os.ftruncate(fd, 16)
+    mmap.mmap(fd, 16)[:5] = b"HELLO"
+def read_posix():
+    return mmap.mmap(_posixshmem.shm_open("/" + TAG, os.O_RDWR, 0o600), 16)[:5].decode()
+
+def write_sysv():
+    shmid = libc.shmget(KEY, 16, 0o1666)
+    addr = libc.shmat(shmid, None, 0)
+    if addr in (None, ctypes.c_void_p(-1).value):
+        raise OSError(ctypes.get_errno(), "shmat")
+    ctypes.memmove(addr, b"HELLO", 5)
+def read_sysv():
+    addr = libc.shmat(libc.shmget(KEY, 0, 0), None, 0)
+    if addr in (None, ctypes.c_void_p(-1).value):
+        raise OSError(ctypes.get_errno(), "shmat")
+    return ctypes.string_at(addr, 5).decode()
+
+def write_defaults():
+    subprocess.run(["/usr/bin/defaults", "write", TAG, "k", "HELLO"], capture_output=True, timeout=10)
+def read_defaults():
+    return subprocess.run(["/usr/bin/defaults", "read", TAG, "k"], capture_output=True, text=True, timeout=10).stdout.strip()
+
+def write_pasteboard():
+    subprocess.run(["/usr/bin/pbcopy", "-pboard", "ruler"], input=b"HELLO", capture_output=True, timeout=10)
+def read_pasteboard():
+    return subprocess.run(["/usr/bin/pbpaste", "-pboard", "ruler"], capture_output=True, text=True, timeout=10).stdout.strip()
+
+def write_notify():
+    token = ctypes.c_int()
+    if notify.notify_register_check(TAG.encode(), ctypes.byref(token)) == 0:
+        notify.notify_set_state(token, ctypes.c_uint64(0x48454C4C4F))  # "HELLO"
+def read_notify():
+    token, state = ctypes.c_int(), ctypes.c_uint64()
+    if notify.notify_register_check(TAG.encode(), ctypes.byref(token)) != 0:
+        raise OSError("notify")
+    notify.notify_get_state(token, ctypes.byref(state))
+    return "HELLO" if state.value == 0x48454C4C4F else ""
+
+for name in ("posix", "sysv", "defaults", "pasteboard", "notify"):
+    if MODE == "write":
+        attempt(name, globals()["write_" + name])
+    else:
+        attempt(name, globals()["read_" + name])
+print("STASH-DONE")
+"""
+
+
+def _clean_host_stash(tag: str, key: int) -> None:
+    import _posixshmem
+
+    try:
+        _posixshmem.shm_unlink("/" + tag)
+    except OSError:
+        pass
+    subprocess.run(["/usr/bin/ipcrm", "-M", str(key)], capture_output=True)
+    subprocess.run(["/usr/bin/defaults", "delete", tag], capture_output=True)
+    subprocess.run(["/usr/bin/pbcopy", "-pboard", "ruler"], input=b"", capture_output=True)
+
+
+def _run_stash_job(kind: str, probe: str, mode: str, tmp_path: Path) -> str:
+    job = tmp_path / f"{kind}-{mode}"
+    if kind == "worker":
+        cmd, env = seatbelt_worker_command([sys.executable, "-c", probe, mode], workdir=job, env=_host_env())
+        cwd = job
+    else:
+        workspace = job / "workspace"
+        workspace.mkdir(parents=True)
+        cmd, env = seatbelt_agent_command([sys.executable, "-c", probe, mode], backend="codex",
+                                          workspace=workspace, agent_dir=job, env=_host_env())
+        cwd = workspace
+    res = subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, text=True, timeout=120)
+    assert "STASH-DONE" in res.stdout, res.stderr[-2000:]
+    return res.stdout
+
+
+@pytest.mark.slow
+@macos_only
+@pytest.mark.parametrize("reader", ["worker", "agent"])
+def test_macos_stash_written_by_a_model_is_unreadable_in_the_next_job(tmp_path, reader):
+    tag = f"aph-stash-{uuid.uuid4().hex[:12]}"
+    key = 0x41500000 + int(uuid.uuid4().hex[:4], 16)
+    probe = _STASH_PROBE.format(tag=tag, key=key)
+    try:
+        _run_stash_job("worker", probe, "write", tmp_path)
+        out = _run_stash_job(reader, probe, "read", tmp_path)
+    finally:
+        _clean_host_stash(tag, key)
+    assert "READ:" not in out, out
+
+
+# ── macOS: subscription logins inside the sandbox (live, real CLIs) ────────
+
+
+_STATUS_COMMANDS = {
+    "claude_code": (["claude", "auth", "status"], lambda out: json.loads(out).get("loggedIn") is True),
+    "codex": (["codex", "login", "status"], lambda out: out.strip().startswith("Logged in")),
+    "agy": (["agy", "models"], lambda out: "Please sign in" not in out and "gemini" in out),
+}
+
+
+@pytest.mark.slow
+@macos_only
+@pytest.mark.parametrize("backend", sorted(_STATUS_COMMANDS))
+def test_macos_sandboxed_cli_keeps_its_subscription_login(tmp_path, backend):
+    argv, logged_in = _STATUS_COMMANDS[backend]
+    if shutil.which(argv[0]) is None:
+        pytest.skip(f"{argv[0]} is not installed")
+    env = _host_env()
+    host = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+    if not logged_in(host.stdout + host.stderr):
+        pytest.skip(f"{argv[0]} is not logged in on this host")
+    agent_dir, workspace = _agent_dirs(tmp_path)
+    cmd, sb_env = seatbelt_agent_command(argv, backend=backend, workspace=workspace, agent_dir=agent_dir, env=env)
+    res = subprocess.run(cmd, env=sb_env, cwd=workspace, capture_output=True, text=True, timeout=60)
+    remove_private_home(agent_dir)
+    assert logged_in(res.stdout + res.stderr), res.stderr[-1000:]
