@@ -74,12 +74,36 @@ def ledger(cfg):
     return {e["call_id"]: e for e in Ledger(cfg.run_dir / "ledger.jsonl").entries()}
 
 
-def test_only_the_task_dirs_python_files_are_copied_as_its_code(tmp_path):
+def test_the_task_code_is_the_task_file_its_family_and_the_local_modules_they_import(tmp_path):
     from auto_psych_harness.task import copy_task_code
 
-    code = copy_task_code(LOCAL / "task.py", tmp_path / "code")
+    code = copy_task_code(LOCAL / "task.py", tmp_path / "code", family="local_family:LOCAL_BERNOULLI")
     assert sorted(p.name for p in code.dir.iterdir()) == ["local_family.py", "task.py"]
     assert code.file == code.dir / "task.py"
+
+
+def test_a_generator_script_beside_the_task_is_not_task_code(tmp_path):
+    """Scripts beside ``task.py`` that it does not import (a data generator holding the true
+    parameters, say) are not copied: agents would see them."""
+    from auto_psych_harness.task import copy_task_code
+
+    task = tmp_path / "task"
+    task.mkdir()
+    (task / "task.py").write_text("import json\nimport helper\nfrom stimuli import STIMULI\nFAMILY = 'fam:F'\n")
+    (task / "helper.py").write_text("from . import nothing_relative\nimport deeper.part\n")
+    (task / "deeper.py").write_text("X = 1\n")
+    (task / "stimuli.py").write_text("STIMULI = []\n")
+    (task / "fam.py").write_text("F = None\n")
+    (task / "generate_data.py").write_text("TRUE_PARAMS = {'beta': 1.5}\n")
+    (task / "unrelated.py").write_text("import helper\n")
+    code = copy_task_code(task / "task.py", tmp_path / "code", family="fam:F")
+    assert sorted(p.name for p in code.dir.iterdir()) == ["deeper.py", "fam.py", "helper.py", "stimuli.py", "task.py"]
+    builtin = copy_task_code(task / "task.py", tmp_path / "code2", family="bernoulli")
+    assert sorted(p.name for p in builtin.dir.iterdir()) == ["deeper.py", "helper.py", "stimuli.py", "task.py"]
+
+
+def test_the_toy_task_directory_holds_no_data_generator():
+    assert sorted(p.name for p in TOY.glob("*.py")) == ["task.py"]
 
 
 @pytest.mark.slow
@@ -164,3 +188,33 @@ def test_check_model_runs_inside_the_agent_sandbox(tmp_path):
             assert out.returncode == 0 and expect in out.stdout, out.stdout + out.stderr[-2000:]
         else:
             assert out.returncode != 0 and "READ-TASK-DATA" not in out.stdout, out.stdout
+
+
+FINDS_GENERATOR = '''"""Fails if the task's data generator is importable or in the workspace."""
+import importlib.util
+from pathlib import Path
+
+import numpy as np
+
+PARAMS = {}
+assert importlib.util.find_spec("generate_data") is None, "generator importable"
+
+
+def predict(params, context):
+    return np.full(len(context.x), 0.5)
+'''
+
+
+@pytest.mark.slow
+def test_a_generator_beside_the_task_reaches_neither_workspaces_nor_workers(tmp_path):
+    from auto_psych_harness.agents import StubAgentBackend
+
+    task_dir = tmp_path / "task"
+    shutil.copytree(LOCAL, task_dir)
+    (task_dir / "generate_data.py").write_text("TRUE_PARAMS = {'beta': 1.5}\n")
+    proposals = {"round_001/slot_0": write(tmp_path, "finds.py", FINDS_GENERATOR)}
+    cfg = local_cfg(tmp_path, proposals, task_dir=task_dir)
+    run(cfg, backend=StubAgentBackend(proposals))
+    assert ledger(cfg)["round_001/slot_0"]["outcome"] == "admitted", ledger(cfg)["round_001/slot_0"]
+    workspace = cfg.run_dir / "rounds/round_001/slot_0/workspace"
+    assert not list(workspace.rglob("generate_data.py"))
