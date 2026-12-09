@@ -14,9 +14,10 @@ few at a time (each group's next trial, in order). Compute each trial's predicti
 entry in `context` only, never from other trials in the same call.
 
 The harness owns the likelihood: it scores your predictions against the responses and fits `PARAMS`
-by maximum likelihood. Do not read the responses, data files, or anything outside `context` in
-`predict`. The prediction must be valid (finite, in range) at every parameter value within the
-bounds. Use `numpy` and `scipy` only.
+(along with any family nuisance parameters). Do not read the responses, data files, or anything
+outside `context` in `predict`. The prediction must be valid (finite, in range) at every parameter
+value within the bounds. Use `numpy` / `scipy` (or `jax.numpy` when using `jax_mle` or
+`numpyro_nuts`).
 
 Before you finish, run the self-check from your workspace:
 

@@ -52,19 +52,42 @@ class PredictiveModel:
     module: types.ModuleType
     family: Any
 
+    @property
+    def all_param_bounds(self) -> dict[str, tuple[float, float]]:
+        """Model parameter bounds combined with the response family's nuisance parameter bounds."""
+        return {**self.param_bounds, **getattr(self.family, "nuisance_param_bounds", {})}
+
+    def model_params(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        """Only the model's own declared ``PARAMS`` (excluding family nuisance parameters)."""
+        return {k: params[k] for k in self.param_bounds}
+
+    def predict_raw(self, params: Mapping[str, Any], context: Any) -> Any:
+        """Unchecked prediction from ``module.predict``; preserves JAX tracers for autodiff."""
+        return self.module.predict(self.model_params(params), context)
+
     def predict(self, params: Mapping[str, float], context: Any, n: int) -> np.ndarray:
         """The checked prediction for ``n`` trials: a flat float array (see ``families.py``)."""
         sizes = self.family.prediction_sizes(context, n)
-        return self.family.check_prediction(self.module.predict(dict(params), context), sizes)
+        return self.family.check_prediction(self.predict_raw(params, context), sizes)
 
     def pointwise_loglik(self, params: Mapping[str, float], data: ModelData) -> np.ndarray:
         sizes = self.family.prediction_sizes(data.context, len(data))
         return self.family.log_prob(data.y, self.predict(params, data.context, len(data)), sizes,
                                     nuisance(self.family, params))
 
+    def pointwise_loglik_jax(self, params: Mapping[str, Any], data: ModelData) -> Any:
+        """Pointwise log-likelihood without NumPy conversion, for JAX autodiff and NumPyro."""
+        sizes = self.family.prediction_sizes(data.context, len(data))
+        raw = self.predict_raw(params, data.context)
+        return self.family.log_prob(data.y, raw, sizes, nuisance(self.family, params))
+
     def sample(self, params: Mapping[str, float], context: Any, n: int, rng: np.random.Generator) -> np.ndarray:
         """Responses drawn from the model for ``n`` trials."""
-        return self.family.sample(self.predict(params, context, n), self.family.prediction_sizes(context, n), rng)
+        pred = self.predict(params, context, n)
+        sizes = self.family.prediction_sizes(context, n)
+        if getattr(self.family, "nuisance_params", ()):
+            return self.family.sample(pred, sizes, rng, nuisance(self.family, params))
+        return self.family.sample(pred, sizes, rng)
 
 
 def load_module(path: Path) -> tuple[types.ModuleType, str]:
@@ -122,7 +145,7 @@ def _bounds(module: types.ModuleType, filename: str) -> dict[str, tuple[float, f
     for name, value in params.items():
         try:
             low, high = (float(v) for v in value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ContractViolation(f"PARAMS[{name!r}] must be a (low, high) pair of numbers; got {value!r}") from None
         if not (math.isfinite(low) and math.isfinite(high)):
             raise ContractViolation(f"PARAMS[{name!r}] bounds must be finite; got {value!r}")
@@ -137,7 +160,7 @@ class PredictiveContract:
 
     name = "predictive"
     model_filename = "model.py"
-    fitters = ("mle",)
+    fitters = ("mle", "jax_mle", "numpyro_nuts")
 
     @staticmethod
     def declared_params(tree: ast.Module, filename: str) -> tuple[str, ...]:
@@ -159,6 +182,12 @@ class PredictiveContract:
         if list(bounds) != list(declared):
             raise ContractViolation(f"PARAMS must not change after its dict literal: the file declares "
                                     f"{list(declared)}, but PARAMS holds {list(bounds)} when it runs")
+        collision = sorted(set(bounds) & set(getattr(family, "nuisance_params", ())))
+        if collision:
+            raise ContractViolation(
+                f"PARAMS cannot declare family nuisance parameter(s) {', '.join(collision)}; "
+                f"the {family.name!r} family fits them automatically"
+            )
         if not callable(getattr(module, "predict", None)):
             raise ContractViolation(f"{path.name} must define predict(params, context)")
         model = PredictiveModel(path, docstring.strip(), bounds, module, family)
@@ -188,7 +217,7 @@ class PredictiveContract:
             "parameters:",
         ]
         for name, value in fit.params.items():
-            low, high = model.param_bounds[name]
+            low, high = model.all_param_bounds[name]
             at_bound = " (AT BOUND)" if np.isclose(value, low) or np.isclose(value, high) else ""
             lines.append(f"  {name} = {value:.4g}  in [{low:g}, {high:g}]{at_bound}")
         return "\n".join(lines)
