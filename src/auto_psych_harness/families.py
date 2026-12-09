@@ -39,7 +39,7 @@ class Bernoulli:
     def check_prediction(self, prediction: Any, n: int) -> np.ndarray:
         try:
             p = np.asarray(prediction, dtype=float)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ContractViolation(
                 f"the prediction must be an array of numbers (P(y = 1) per trial); {exc}"
             ) from None

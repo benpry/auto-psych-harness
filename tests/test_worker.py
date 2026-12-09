@@ -23,7 +23,7 @@ def job(path, data, **changes):
     return FitJob(**{**fields, **changes})
 
 
-def test_a_job_fits_in_a_child_process_and_returns_plain_predictions(write_model, logistic_data, tmp_path):
+def test_a_job_fits_in_a_child_process_and_returns_float_predictions(write_model, logistic_data, tmp_path):
     marker = tmp_path / "pid.txt"
     source = LOGISTIC + f'\nimport os\nopen({str(marker)!r}, "w").write(str(os.getpid()))\n'
     result = run_job(job(write_model(source), logistic_data))
@@ -31,7 +31,7 @@ def test_a_job_fits_in_a_child_process_and_returns_plain_predictions(write_model
     assert int(marker.read_text()) != os.getpid()
     assert abs(result["params"]["beta"] - 2.0) < 0.6
     assert result["converged"] is True and np.isfinite(result["train_loglik"])
-    assert isinstance(result["predictions"]["hidden"], list)
+    assert result["predictions"]["hidden"].dtype == np.float64
     assert len(result["predictions"]["hidden"]) == len(logistic_data)
 
 

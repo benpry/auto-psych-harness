@@ -29,10 +29,12 @@ Model code cannot forge that message, because it has not been loaded yet.
   turns that into an infrastructure error.
 
 The result is read as JSON, never unpickled: the model controls the child and
-could otherwise send objects that run code in the parent. A successful result
-has ``status: ok`` and ``params``, ``train_loglik``, ``converged``, ``note``,
-``predictions`` (one list per requested split) and ``wall_time_s``. A model
-failure has ``reason`` (which may reach agents and never describes held-out
+could otherwise send objects that run code in the parent. Its exact shape is
+checked: parameters and wall time must be finite floats, the in-sample
+log-likelihood a float, and each split's predictions one float per trial;
+anything else is the model's failure. A successful result has ``status: ok``
+and ``params``, ``train_loglik``, ``converged``, ``note``, ``predictions`` (a
+float array per requested split) and ``wall_time_s``. A model failure has ``reason`` (which may reach agents and never describes held-out
 rows), ``detail`` (harness only) and ``error_type``.
 
 On timeout, or whenever ``run_job`` returns or raises, the child's whole
@@ -44,6 +46,7 @@ The step-2 sandbox adds filesystem and network isolation around this child.
 from __future__ import annotations
 
 import json
+import math
 import multiprocessing
 import os
 import shutil
@@ -165,7 +168,21 @@ def _child_main(job: FitJob, conn, alive) -> None:
     conn.close()
 
 
+def _real(value: Any, finite: bool = True) -> bool:
+    """A JSON number that is a float (not a bool, not too big for one), and finite if asked."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        value = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(value) or not finite
+
+
 def _well_formed(result: Any, job: FitJob) -> bool:
+    """The exact shape of a result: parameters and wall time are finite
+    floats, the in-sample log-likelihood is a float (it may be ``-inf``), and
+    each split's predictions are a list of one float per trial."""
     if not isinstance(result, dict):
         return False
     status = result.get("status")
@@ -178,13 +195,16 @@ def _well_formed(result: Any, job: FitJob) -> bool:
     params, predictions = result.get("params"), result.get("predictions")
     return (
         isinstance(params, dict)
-        and all(isinstance(k, str) and isinstance(v, (int, float)) for k, v in params.items())
-        and isinstance(result.get("train_loglik"), (int, float))
+        and all(isinstance(k, str) and _real(v) for k, v in params.items())
+        and _real(result.get("train_loglik"), finite=False)
         and isinstance(result.get("converged"), bool)
         and isinstance(result.get("note"), str)
-        and isinstance(result.get("wall_time_s"), (int, float))
+        and _real(result.get("wall_time_s"))
         and isinstance(predictions, dict)
         and set(predictions) == set(job.predict)
+        and all(isinstance(predictions[s], list) and len(predictions[s]) == n
+                and all(_real(v, finite=False) for v in predictions[s])
+                for s, (_, n) in job.predict.items())
     )
 
 
@@ -208,6 +228,11 @@ def _decode(payload: bytes, job: FitJob) -> dict:
         return _failure(INVALID_RESULT, f"unexpected result shape: {str(result)[:200]}", "InvalidResult")
     if result["status"] == "error":
         return _failure("the model's worker reported an error", result["detail"], "WorkerError")
+    if result["status"] == "ok":
+        result["params"] = {k: float(v) for k, v in result["params"].items()}
+        result["train_loglik"] = float(result["train_loglik"])
+        result["wall_time_s"] = float(result["wall_time_s"])
+        result["predictions"] = {s: np.asarray(v, dtype=float) for s, v in result["predictions"].items()}
     return result
 
 
