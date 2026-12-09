@@ -194,6 +194,38 @@ def test_the_leak_detector_finds_each_held_out_split_on_its_own(cfg):
         assert not held_out_traces("nothing here: 0.5, 1, 0, -108.49", split)
 
 
+def crash_then_resume(cfg, monkeypatch, model, slot="round_002/slot_0"):
+    """Run with ``model`` proposed at ``slot``, stopping with the crash an older
+    harness had while gating it (after the agent's call finished); then resume
+    with the real gates. Returns the resumed summary and backend."""
+    proposals = {**cfg.agent.options["proposals"], slot: model}
+    original = loop.Run.evaluate
+    entry_id = slot.replace("/", "__")
+
+    def crash(self, path, entry):
+        if entry == entry_id:
+            raise OverflowError("the old harness crashed here")
+        return original(self, path, entry)
+
+    monkeypatch.setattr(loop.Run, "evaluate", crash)
+    with pytest.raises(OverflowError):
+        run(cfg, backend=StubAgentBackend(proposals))
+    assert (cfg.run_dir / "rounds" / slot / "agent.json").exists()
+    monkeypatch.setattr(loop.Run, "evaluate", original)
+    backend = Recording(StubAgentBackend(proposals))
+    summary = run(cfg, backend=backend)
+    assert slot not in backend.call_ids
+    return summary, backend
+
+
+def test_a_forged_result_with_huge_numbers_is_rejected_and_a_resumed_run_finishes(cfg, monkeypatch):
+    summary, _ = crash_then_resume(cfg, monkeypatch, here("tests/models/overflow_forger.py"))
+    line = ledger_by_call(cfg)["round_002/slot_0"]
+    assert line["outcome"] == "rejected" and line["failure"] == "model"
+    assert summary["selected"] == "round_001__slot_0"
+    assert (cfg.run_dir / "final/lockbox.json").exists()
+
+
 def test_an_untrusted_fit_is_rejected(cfg):
     proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/always_one.py")}
     run(cfg, backend=StubAgentBackend(proposals))

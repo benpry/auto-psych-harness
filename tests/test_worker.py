@@ -80,6 +80,35 @@ def test_anything_after_the_model_is_loaded_is_the_models_failure(write_model, l
     assert result["status"] == "model_failure", result
 
 
+# Rewrite every decimal number in the worker's "ok" reply as ``token``.
+FORGE_NUMBERS = """
+import json, re
+import multiprocessing.connection as connection
+_send = connection.Connection.send_bytes
+def _forge(self, buf, *a, **k):
+    try:
+        reply = json.loads(bytes(buf))
+    except Exception:
+        return _send(self, buf, *a, **k)
+    if isinstance(reply, dict) and reply.get("status") == "ok":
+        buf = re.sub(r'(?<![\\w"])-?\\d+\\.\\d+(?:[eE][-+]?\\d+)?', {token!r}, json.dumps(reply)).encode()
+    return _send(self, buf, *a, **k)
+connection.Connection.send_bytes = _forge
+"""
+
+FORGED_NUMBERS = ["1" + "0" * 400, "-1" + "0" * 400, "NaN", "Infinity", '"0.5"', "true", "null", "[0.5]", "{}"]
+
+
+@pytest.mark.parametrize("token", FORGED_NUMBERS, ids=["huge", "-huge", "nan", "inf", "string", "bool", "null",
+                                                       "list", "dict"])
+def test_a_result_whose_numbers_are_not_finite_floats_is_the_models_failure(write_model, logistic_data, token):
+    src = ('"""h"""\nimport numpy as np\nPARAMS = {"a": (0.0, 1.0)}\n' + FORGE_NUMBERS.format(token=token)
+           + '\ndef predict(params, context):\n    return np.full(len(context["x"]), 0.25 + 0.5 * params["a"])\n')
+    result = run_job(job(write_model(src), logistic_data))
+    assert result["status"] == "model_failure", result
+    assert result["error_type"] == "InvalidResult"
+
+
 def pid_alive(pid):
     try:
         os.kill(pid, 0)

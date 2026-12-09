@@ -23,6 +23,7 @@ def test_bernoulli_is_registered():
         ([0.5, 1.5, 0.5], r"\[0, 1\]"),
         ([[0.5], [0.5], [0.5]], "length 3"),
         ("abc", "array of numbers"),
+        ([10**400, 0.5, 0.5], "array of numbers"),
     ],
 )
 def test_bernoulli_rejects_invalid_predictions(prediction, match):
