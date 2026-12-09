@@ -28,15 +28,24 @@ def predict(params, context):
 '''
 
 JAX_CATEGORICAL = '''
-"""Softmax over variable-length options in JAX."""
+"""Vectorized softmax over variable-length options in JAX."""
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 PARAMS = {"beta": (0.0, 6.0)}
 
 
 def predict(params, context):
-    return [jax.nn.softmax(params["beta"] * jnp.asarray(u)) for u in context["utilities"]]
+    utils = context["utilities"]
+    sizes = [len(u) for u in utils]
+    seg = np.repeat(np.arange(len(sizes)), sizes)
+    flat_u = jnp.asarray(np.concatenate(utils))
+    logits = params["beta"] * flat_u
+    max_per = jax.ops.segment_max(logits, seg, num_segments=len(sizes))
+    exps = jnp.exp(logits - max_per[seg])
+    denom = jax.ops.segment_sum(exps, seg, num_segments=len(sizes))
+    return exps / denom[seg]
 '''
 
 JAX_COUNT = '''
@@ -205,6 +214,26 @@ def test_numpyro_nuts_recovers_bernoulli_and_returns_posterior_mean_predictions(
     fresh = get_fitter("numpyro_nuts")
     np.testing.assert_allclose(fresh.predict(model, {"beta": 1.5}, {"x": test_x}, len(test_x)),
                                1.0 / (1.0 + np.exp(-1.5 * test_x)))
+
+    # Determinism given seed
+    fit_again = get_fitter("numpyro_nuts", num_warmup=200, num_samples=250, num_chains=2).fit(model, logistic_data, seed=0)
+    assert fit_again == fit
+
+
+def test_numpyro_nuts_recovers_poisson(write_model):
+    rng = np.random.default_rng(12)
+    n = 250
+    x = rng.normal(size=n)
+    ctx = {"x": x}
+    fam = get_family("poisson")
+    model = _load(write_model, JAX_COUNT, ModelData(ctx, np.zeros(n, dtype=int), np.array(["g"] * n)), fam, "pois.py")
+    y = model.sample({"a": 1.0, "b": -0.5}, ctx, n, rng)
+    fit = get_fitter("numpyro_nuts", num_warmup=200, num_samples=250, num_chains=2).fit(
+        model, ModelData(ctx, y, np.array(["g"] * n)), seed=0
+    )
+    assert fit.converged
+    assert abs(fit.params["a"] - 1.0) < 0.2
+    assert abs(fit.params["b"] - (-0.5)) < 0.2
 
 
 def test_numpyro_nuts_recovers_categorical_varying_and_negative_binomial(write_model):

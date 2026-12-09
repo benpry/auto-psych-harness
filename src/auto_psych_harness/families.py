@@ -79,7 +79,7 @@ def _starts(sizes: np.ndarray) -> np.ndarray:
 
 def _flatten_jax(prediction: Any, sizes: np.ndarray, jnp: Any) -> Any:
     if len(sizes) == 0:
-        return jnp.zeros(0, dtype=float)
+        return jnp.zeros(0)
     if _is_jax_value(prediction) or isinstance(prediction, np.ndarray):
         arr = jnp.asarray(prediction)
         return arr if arr.ndim == 1 else arr.reshape(-1)
@@ -119,9 +119,14 @@ def _check_ragged_simplex(prediction: Any, sizes: np.ndarray, what: str) -> np.n
     sizes = np.asarray(sizes, dtype=int)
     n = len(sizes)
     total = int(sizes.sum())
-    if isinstance(prediction, np.ndarray) and prediction.ndim == 1 and len(prediction) == total:
+    is_flat_array = (
+        (isinstance(prediction, np.ndarray) or _is_jax_value(prediction))
+        and getattr(prediction, "ndim", None) == 1
+        and len(prediction) == total
+    )
+    if is_flat_array:
         try:
-            flat = prediction.astype(float)
+            flat = np.asarray(prediction, dtype=float)
         except (TypeError, ValueError, OverflowError) as exc:
             raise ContractViolation(f"the prediction must be one probability vector per {what}; {exc}") from None
     else:
@@ -254,7 +259,7 @@ class CategoricalVarying:
             import jax.numpy as jnp
 
             if len(sizes) == 0:
-                return jnp.zeros(0, dtype=float)
+                return jnp.zeros(0)
             flat = _flatten_jax(prediction, sizes, jnp)
             p_chosen = flat[idx]
             positive = p_chosen > 0
@@ -301,8 +306,8 @@ class Poisson:
             import jax.numpy as jnp
             import jax.scipy.special as jsp
 
-            y_arr = jnp.asarray(np.asarray(y, dtype=float))
             lam = jnp.asarray(prediction)
+            y_arr = jnp.asarray(np.asarray(y), dtype=lam.dtype)
             valid = lam > 0
             safe_lam = jnp.where(valid, lam, 1.0)
             return jnp.where(valid, y_arr * jnp.log(safe_lam) - safe_lam - jsp.gammaln(y_arr + 1.0), -jnp.inf)
@@ -349,9 +354,12 @@ class NegativeBinomial:
             import jax.numpy as jnp
             import jax.scipy.special as jsp
 
-            y_arr = jnp.asarray(np.asarray(y, dtype=float))
             mu = jnp.asarray(prediction)
             r_arr = jnp.asarray(r)
+            dtype = jnp.result_type(mu, r_arr, jnp.float32)
+            mu = jnp.asarray(mu, dtype=dtype)
+            r_arr = jnp.asarray(r_arr, dtype=dtype)
+            y_arr = jnp.asarray(np.asarray(y), dtype=dtype)
             valid = (mu > 0) & (r_arr > 0)
             safe_mu = jnp.where(valid, mu, 1.0)
             safe_r = jnp.where(valid, r_arr, 1.0)
@@ -430,7 +438,7 @@ class SequentialAction:
             import jax.numpy as jnp
 
             if len(sizes) == 0:
-                return jnp.zeros(0, dtype=float)
+                return jnp.zeros(0)
             flat = _flatten_jax(prediction, sizes, jnp)
             p_chosen = flat[idx]
             if self.lapse > 0.0:

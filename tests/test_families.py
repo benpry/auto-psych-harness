@@ -106,6 +106,10 @@ def test_categorical_varying_check_prediction_accepts_ragged_and_flat():
     # 2-D array works when option sizes are equal.
     equal_flat = fam.check_prediction(np.array([[0.3, 0.7], [0.6, 0.4]]), np.array([2, 2]))
     np.testing.assert_allclose(equal_flat, [0.3, 0.7, 0.6, 0.4])
+    # Flat 1-D JAX array is accepted too.
+    import jax.numpy as jnp
+
+    np.testing.assert_allclose(fam.check_prediction(jnp.asarray(flat), sizes), flat, rtol=1e-6)
 
 
 @pytest.mark.parametrize(
