@@ -103,4 +103,4 @@ Caveats:
   their own shell, unfiltered.
 - **Both: credentials** are readable by the agent's own tool commands (above).
 - **Both: the task directory must not hold the venv** (or the harness): it is blocked, so the
-  interpreter would be unreadable, or (if the venv were allowed inside it) the block would leak.
+  interpreter would be unreadable inside the sandbox.
