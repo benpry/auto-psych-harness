@@ -130,6 +130,23 @@ def _all_param_bounds(model: Any) -> Mapping[str, tuple[float, float]]:
     return getattr(model, "all_param_bounds", model.param_bounds)
 
 
+def _positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer; got {value!r}")
+    return value
+
+
+def _open_unit_prob(name: str, value: Any) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not (0.0 < value < 1.0)
+    ):
+        raise ValueError(f"{name} must be a finite number strictly between 0 and 1; got {value!r}")
+    return float(value)
+
+
 def _require_jax(fitter_name: str):
     try:
         import jax
@@ -166,8 +183,8 @@ class MLEFitter:
     predictive_draws = 1
 
     def __init__(self, n_starts: int = 4, maxiter: int = 500) -> None:
-        self.n_starts = n_starts
-        self.maxiter = maxiter
+        self.n_starts = _positive_int("n_starts", n_starts)
+        self.maxiter = _positive_int("maxiter", maxiter)
 
     def fit(self, model: Any, train: ModelData, *, seed: int) -> Fit:
         param_bounds = _all_param_bounds(model)
@@ -205,8 +222,8 @@ class JaxMLEFitter:
     predictive_draws = 1
 
     def __init__(self, n_starts: int = 4, maxiter: int = 500) -> None:
-        self.n_starts = n_starts
-        self.maxiter = maxiter
+        self.n_starts = _positive_int("n_starts", n_starts)
+        self.maxiter = _positive_int("maxiter", maxiter)
 
     def fit(self, model: Any, train: ModelData, *, seed: int) -> Fit:
         jax, jnp = _require_jax(self.name)
@@ -369,11 +386,18 @@ class NumPyroNUTSFitter:
         target_accept_prob: float = 0.85,
         predictive_draws: int | None = None,
     ) -> None:
+        num_warmup = _positive_int("num_warmup", num_warmup)
+        num_samples = _positive_int("num_samples", num_samples)
+        num_chains = _positive_int("num_chains", num_chains)
+        target_accept_prob = _open_unit_prob("target_accept_prob", target_accept_prob)
+        max_draws = num_samples * num_chains
         if predictive_draws is None:
-            predictive_draws = min(DEFAULT_PREDICTIVE_DRAWS, num_samples * num_chains)
-        if not 1 <= predictive_draws <= num_samples * num_chains:
+            predictive_draws = min(DEFAULT_PREDICTIVE_DRAWS, max_draws)
+        else:
+            predictive_draws = _positive_int("predictive_draws", predictive_draws)
+        if predictive_draws > max_draws:
             raise ValueError(f"predictive_draws must be between 1 and num_samples * num_chains "
-                             f"({num_samples * num_chains}); got {predictive_draws}")
+                             f"({max_draws}); got {predictive_draws}")
         self.num_warmup = num_warmup
         self.num_samples = num_samples
         self.num_chains = num_chains
