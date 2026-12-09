@@ -131,13 +131,6 @@ class CliAgentBackend:
         except OSError as exc:
             return AgentOutcome(status="error", detail=f"could not launch {self.binary!r}: {exc}")
 
-        if stdin_bytes is not None and proc.stdin is not None:
-            try:
-                proc.stdin.write(stdin_bytes)
-                proc.stdin.close()
-            except OSError:
-                pass
-
         log_lock = threading.Lock()
         with log_path.open("w", encoding="utf-8") as log_file:
             def _pump(stream, sink: list[str], write_log: bool) -> None:
@@ -155,10 +148,28 @@ class CliAgentBackend:
                     except OSError:
                         pass
 
+            def _feed_stdin() -> None:
+                if proc.stdin is None or stdin_bytes is None:
+                    return
+                try:
+                    proc.stdin.write(stdin_bytes)
+                    proc.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+
             t_out = threading.Thread(target=_pump, args=(proc.stdout, stdout_chunks, True), daemon=True)
             t_err = threading.Thread(target=_pump, args=(proc.stderr, stderr_chunks, False), daemon=True)
             t_out.start()
             t_err.start()
+            t_in: threading.Thread | None = None
+            if stdin_bytes is not None and proc.stdin is not None:
+                t_in = threading.Thread(target=_feed_stdin, daemon=True)
+                t_in.start()
 
             timed_out = False
             try:
@@ -174,6 +185,8 @@ class CliAgentBackend:
                 except subprocess.TimeoutExpired:
                     pass
             finally:
+                if t_in is not None:
+                    t_in.join(timeout=2)
                 t_out.join(timeout=5)
                 t_err.join(timeout=5)
                 if self.sandbox:

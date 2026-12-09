@@ -405,11 +405,6 @@ def _plugin_import_paths(job: FitJob, blocked: Sequence[Path]) -> list[Path]:
             parent = Path(spec.origin).resolve().parent
             if not _is_blocked(parent) and parent not in paths:
                 paths.append(parent)
-    # Also preserve relative cwd if it was explicitly on sys.path and not blocked.
-    if "" in sys.path or "." in sys.path:
-        cwd = Path.cwd().resolve()
-        if not _is_blocked(cwd) and cwd not in paths:
-            paths.append(cwd)
     return paths
 
 

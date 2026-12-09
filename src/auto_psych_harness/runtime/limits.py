@@ -215,10 +215,10 @@ def parse_claude_output(stdout: str, stderr: str, returncode: int) -> AgentOutco
                 usage=usage,
                 detail=str(result_event.get("result") or error_detail or stderr.strip()[:400]),
             )
-        if limit is not None:
-            return AgentOutcome(status="limit", limit=limit, usage=usage, detail=error_detail)
         if result_event.get("subtype") == "success" and returncode == 0:
             return AgentOutcome(status="completed", usage=usage)
+        if limit is not None:
+            return AgentOutcome(status="limit", limit=limit, usage=usage, detail=error_detail)
         return AgentOutcome(
             status="error",
             usage=usage,

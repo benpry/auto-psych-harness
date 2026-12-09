@@ -224,11 +224,42 @@ def _bwrap_system_args() -> list[str]:
     return args
 
 
+def _bwrap_mask_args(blocked_paths: Sequence[Path], mounted_roots: Sequence[Path]) -> list[str]:
+    """Return bwrap flags masking any existing ``blocked_paths`` under ``mounted_roots``.
+
+    Directories are masked with ``--tmpfs <dir>`` and files with ``--ro-bind /dev/null <file>``.
+    Non-existent blocked paths are skipped (bwrap requires an existing mount point).
+    """
+    roots = [Path(r).resolve() for r in mounted_roots if Path(r).exists()]
+    candidates: list[Path] = []
+    for p in blocked_paths:
+        rp = Path(p).resolve()
+        if not rp.exists():
+            continue
+        if any(rp == root or rp.is_relative_to(root) for root in roots):
+            if rp not in candidates:
+                candidates.append(rp)
+    # Sort shallowest first so an ancestor directory mask subsumes nested paths.
+    candidates.sort(key=lambda p: len(p.parts))
+    masked_dirs: list[Path] = []
+    args: list[str] = []
+    for rp in candidates:
+        if any(rp.is_relative_to(d) for d in masked_dirs):
+            continue
+        if rp.is_dir():
+            args += ["--tmpfs", str(rp)]
+            masked_dirs.append(rp)
+        else:
+            args += ["--ro-bind", "/dev/null", str(rp)]
+    return args
+
+
 def bwrap_worker_command(
     cmd: Sequence[str],
     *,
     workdir: Path,
     readable_paths: Sequence[Path] = (),
+    blocked_paths: Sequence[Path] = (),
     env: Mapping[str, str] | None = None,
     bwrap_path: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
@@ -250,12 +281,16 @@ def bwrap_worker_command(
     args = [bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent"]
     args += _bwrap_system_args()
     args += ["--bind", str(workdir), "/tmp"]
-    args += ["--bind", str(workdir), str(workdir)]
-    for src, dst in _python_install_mounts():
+    python_mounts = _python_install_mounts()
+    for src, dst in python_mounts:
         args += ["--ro-bind", str(src), str(dst)]
-    for path in _outermost(readable_paths):
-        if path.exists():
-            args += ["--ro-bind", str(path), str(path)]
+    ro_paths = [p for p in _outermost(readable_paths) if p.exists()]
+    for path in ro_paths:
+        args += ["--ro-bind", str(path), str(path)]
+    mounted_roots = [*map(Path, SYSTEM_DIRS), *(dst for _, dst in python_mounts), *ro_paths]
+    args += _bwrap_mask_args(blocked_paths, mounted_roots)
+    # Bind workdir after any masks so the worker's own temp dir is always writable.
+    args += ["--bind", str(workdir), str(workdir)]
     args += ["--chdir", str(workdir), "--", *cmd]
     return args, clean_env
 
@@ -268,6 +303,7 @@ def bwrap_agent_command(
     agent_dir: Path,
     env: Mapping[str, str] | None = None,
     readable_paths: Sequence[Path] = (),
+    blocked_paths: Sequence[Path] = (),
     extra_writable: Sequence[Path] = (),
     shell_dir: Path | None = None,
     bwrap_path: str | None = None,
@@ -297,20 +333,31 @@ def bwrap_agent_command(
 
     args += ["--bind", str(private_home), str(user_home)]
     args += ["--bind", str(scratch), "/tmp"]
-    for path in _outermost(readable_paths):
-        if path.exists():
-            args += ["--ro-bind", str(path), str(path)]
-    for path in _outermost([workspace, *extra_writable]):
-        path.mkdir(parents=True, exist_ok=True)
-        args += ["--bind", str(path), str(path)]
+    ro_paths = [p for p in _outermost(readable_paths) if p.exists()]
+    for path in ro_paths:
+        args += ["--ro-bind", str(path), str(path)]
 
-    for src, dst in _python_install_mounts():
+    python_mounts = _python_install_mounts()
+    for src, dst in python_mounts:
         args += ["--ro-bind", str(src), str(dst)]
     executable, cli_mount = _cli_mount_target(cmd[0])
     if cli_mount is not None:
         args += ["--ro-bind", str(cli_mount), str(cli_mount)]
     if shell_dir is not None:
         args += ["--ro-bind", str(Path(shell_dir).resolve()), str(AGENT_SHELL_MOUNT)]
+
+    mounted_roots = [
+        *map(Path, SYSTEM_DIRS),
+        *(dst for _, dst in python_mounts),
+        *ro_paths,
+        *([cli_mount] if cli_mount is not None else []),
+    ]
+    args += _bwrap_mask_args(blocked_paths, mounted_roots)
+    # Bind writable workspace and extra dirs AFTER blocked_paths masks so a workspace nested
+    # under a masked run_dir (e.g. run_dir/rounds/.../workspace) remains accessible.
+    for path in _outermost([workspace, *extra_writable]):
+        path.mkdir(parents=True, exist_ok=True)
+        args += ["--bind", str(path), str(path)]
 
     clean_env["HOME"] = str(user_home)
     clean_env["TMPDIR"] = "/tmp"
@@ -495,7 +542,11 @@ def wrap_worker_command(
     if sys.platform == "linux":
         try:
             return bwrap_worker_command(
-                cmd, workdir=workdir, readable_paths=readable_paths, env=env
+                cmd,
+                workdir=workdir,
+                readable_paths=readable_paths,
+                blocked_paths=blocked_paths,
+                env=env,
             )
         except RuntimeError as exc:
             raise InfrastructureError(str(exc)) from exc
@@ -532,6 +583,7 @@ def wrap_agent_command(
                 agent_dir=agent_dir,
                 env=env,
                 readable_paths=readable_paths,
+                blocked_paths=blocked_paths,
                 extra_writable=extra_writable,
                 shell_dir=shell_dir,
             )

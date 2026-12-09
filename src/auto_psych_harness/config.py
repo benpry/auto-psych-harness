@@ -97,7 +97,10 @@ def load_config(path: Path) -> RunConfig:
     """Read and check a run config; raises ``ValueError`` naming the problem."""
     path = Path(path).resolve()
     text = path.read_text(encoding="utf-8")
-    raw = yaml.safe_load(text)
+    try:
+        raw = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{path}: invalid YAML: {exc}") from exc
     if not isinstance(raw, dict):
         raise ValueError(f"{path}: config must be a YAML mapping, got {type(raw).__name__}")
     root = path.parent
@@ -106,12 +109,12 @@ def load_config(path: Path) -> RunConfig:
         raise ValueError(f"{path}: unknown config keys {sorted(unknown)}")
     if raw.get("schema_version") != SCHEMA_VERSION or isinstance(raw.get("schema_version"), bool):
         raise ValueError(f"{path}: schema_version must be {SCHEMA_VERSION}")
-    if raw.get("label") not in LABELS:
+    if not isinstance(raw.get("label"), str) or raw.get("label") not in LABELS:
         raise ValueError(f"{path}: label must be one of {LABELS}; got {raw.get('label')!r}")
     missing = [k for k in REQUIRED_KEYS if k not in raw or raw[k] is None]
     if missing:
         raise ValueError(f"{path}: missing required config keys {missing}")
-    if raw["contract"] not in CONTRACTS:
+    if not isinstance(raw["contract"], str) or raw["contract"] not in CONTRACTS:
         raise ValueError(f"{path}: unknown contract {raw['contract']!r}; known: {sorted(CONTRACTS)}")
     fitter_raw = raw.get("fitter")
     if fitter_raw is not None and not isinstance(fitter_raw, dict):
@@ -119,7 +122,7 @@ def load_config(path: Path) -> RunConfig:
     fitter_dict = dict(fitter_raw or {})
     fitter = FitterConfig(name=fitter_dict.pop("name", "mle"), options=fitter_dict)
     allowed = CONTRACTS[raw["contract"]].fitters
-    if fitter.name not in allowed:
+    if not isinstance(fitter.name, str) or fitter.name not in allowed:
         raise ValueError(f"{path}: fitter {fitter.name!r} cannot fit {raw['contract']!r} models; use one of {allowed}")
     if not isinstance(raw["agent"], dict):
         raise ValueError(f"{path}: agent must be a mapping")
