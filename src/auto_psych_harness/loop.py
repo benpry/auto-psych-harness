@@ -44,6 +44,7 @@ backends replace the stub.
 from __future__ import annotations
 
 import hashlib
+import math
 import pickle
 import shutil
 from dataclasses import dataclass, replace
@@ -190,7 +191,8 @@ class Run:
             fitter=self.cfg.fitter.name, fitter_options=dict(self.cfg.fitter.options),
             seed=derived_seed(self.cfg.split.seed, entry_id), train=self.data["visible"],
             predict={split: self.steps[split]}, params=params, model_file=model_file,
-        ), timeout_s=None if entry_id.startswith(SEED_PREFIX) else self.cfg.model_timeout_s)
+        ), timeout_s=None if entry_id.startswith(SEED_PREFIX) else self.cfg.model_timeout_s,
+            sandbox=self.cfg.sandbox, blocked_paths=(self.cfg.task.parent, self.dir))
 
     def _held_out_loglik(self, result: dict, split: str) -> np.ndarray:
         """Score the worker's predictions for ``split`` here, where the responses are."""
@@ -531,9 +533,12 @@ class Run:
         if result["status"] == "model_failure":
             return {"score": None, "error": result["reason"]}
         try:
-            return {"score": float(self._held_out_loglik(result, "lockbox").sum()), "error": None}
+            score = float(self._held_out_loglik(result, "lockbox").sum())
         except ContractViolation:
             return {"score": None, "error": "its predictions for lockbox trials are invalid"}
+        if not math.isfinite(score):
+            return {"score": None, "error": "the lockbox log-likelihood is not finite"}
+        return {"score": score, "error": None}
 
 def run(cfg: RunConfig, backend: AgentBackend | None = None) -> dict[str, Any]:
     """Run (or resume) the loop described by ``cfg``; return the selected

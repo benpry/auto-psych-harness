@@ -530,10 +530,10 @@ def test_the_lockbox_is_scored_exactly_once(cfg, monkeypatch):
     lockbox_jobs = []
     original = loop.run_job
 
-    def counting(job, timeout_s=None):
+    def counting(job, timeout_s=None, **kwargs):
         if "lockbox" in job.predict:
             lockbox_jobs.append(job.model_path)
-        return original(job, timeout_s)
+        return original(job, timeout_s, **kwargs)
 
     monkeypatch.setattr(loop, "run_job", counting)
     with pytest.raises(KeyboardInterrupt):
@@ -553,10 +553,10 @@ def test_the_lockbox_is_scored_exactly_once(cfg, monkeypatch):
 def test_an_infrastructure_failure_raises_and_leaves_the_round_unrecorded(cfg, monkeypatch):
     original = loop.run_job
 
-    def flaky(job, timeout_s=None):
+    def flaky(job, timeout_s=None, **kwargs):
         if "workspace" in job.model_path:
             raise InfrastructureError("the model worker failed before loading the model: OSError: disk full")
-        return original(job, timeout_s)
+        return original(job, timeout_s, **kwargs)
 
     monkeypatch.setattr(loop, "run_job", flaky)
     with pytest.raises(InfrastructureError, match="disk full"):
