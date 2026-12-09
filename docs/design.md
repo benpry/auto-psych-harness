@@ -108,7 +108,10 @@ class Task(Protocol):
   the task directory. They get a copy of its code, made once per run into a temp dir
   (`copy_task_code`): the task file, the family's module if it sits beside it, and the modules
   beside it that these import with `import` statements, transitively (found with `ast`;
-  `importlib` imports are not followed). Nothing else is copied. Workers read that copy
+  `importlib` imports are not followed). Nothing else is copied: no packages or other
+  subdirectories, no data. A module the task needs but that was not copied fails loudly: the
+  worker cannot load the task code before its handshake (`InfrastructureError`), and
+  `check-model` raises an `ImportError`. Workers read that copy
   (read-only) and put it on `sys.path`; workspaces get it as `task_code/`. Both unpickle
   contexts with `task.load_pickle`, which loads the task file under its module name when the
   data name a class from it. **Anything copied as task code is visible to agents**, so task code
@@ -288,7 +291,7 @@ entries after the best in rotation by round.
 <run_dir>/
   run.json                  label, resolved config, config_hash, data_hash, code_commit,
                             split sizes, predictive_draws, harness version, spend,
-                            agent_network
+                            agent_network, task_code (copied file -> sha256)
   split.json                group -> visible | hidden | lockbox
   token_usage.jsonl         one record per agent call
   ledger.jsonl              one line per seed or candidate attempt
@@ -332,8 +335,8 @@ entries after the best in rotation by round.
   `budget_usd` and a real agent is refused when it opens (`require_priced_model`) if its model
   has no price (or none is named, the CLI's default) or `max_call_usd` is unset. Before each
   call `check_budget` stops the run (`InfrastructureError`) if the spend so far plus an
-  estimate of the next call would exceed the budget. The estimate is `max_call_usd` until a
-  call has cost something, then the costliest call so far; a call of unknown cost (no usage
+  estimate of the next call would exceed the budget. The estimate is the larger of
+  `max_call_usd` and the costliest call so far; a call of unknown cost (no usage
   reported, as after a timeout) is charged `max_call_usd`. A call already running is not
   stopped, so that one call can still overshoot if it costs more than its estimate.
 

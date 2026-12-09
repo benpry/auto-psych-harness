@@ -20,7 +20,7 @@ development and stub agents. Real-agent runs belong on Linux.
 |---|---|---|
 | File reads | Only what is mounted: `/usr`, `/etc`, `/share/software` (read-only), a fresh `/proc` and `/dev`, the Python runtime, venv and harness package, the task's plug-in dirs, and its temp dir. `blocked_paths` under any mount are masked. | The same, plus the CLI's install prefix (and a script CLI's interpreter prefix), the caller's `readable_paths`, the resolver config, the workspace, a private `$HOME` and `/tmp`. |
 | File writes | Its temp dir only. | Workspace, private `$HOME`, private `/tmp`, backend state dirs. |
-| Network | None (`--unshare-net`). | Shared with the host so the CLI reaches its API. With `network: false` the agent's shell runs under a seccomp filter (x86-64 only) that refuses `AF_INET`/`AF_INET6` sockets and `io_uring_setup`. |
+| Network | None (`--unshare-net`). | Shared with the host so the CLI reaches its API. With `network: false` the agent's shell runs under a seccomp filter (x86-64 only) that refuses `AF_INET`/`AF_INET6` sockets and `io_uring_setup`, but only a shell the CLI starts through `SHELL` / `CLAUDE_CODE_SHELL`; `codex`, `agy` and `opencode` may ignore those and run an unfiltered shell (see open channels). |
 | IPC | Own IPC namespace (`--unshare-ipc`) and own `/dev/shm`: System V and POSIX IPC objects die with the job. | Same. |
 | Processes | Own PID namespace: cannot see or signal the harness or other jobs; every descendant dies with the sandbox. Own UTS namespace. | Same. |
 | Environment | Allowlist; no API keys. | Allowlist plus the backend's own variables by exact name (`BACKEND_ENV`: its API key or token, and what the harness sets for the CLI); no whole prefixes such as `CLAUDE_CODE_*`. |
@@ -33,7 +33,7 @@ development and stub agents. Real-agent runs belong on Linux.
 | File writes | Its temp dir, `/dev/null`, `/dev/zero`. | Workspace, private `$HOME` and `TMPDIR`, backend state dirs, `/dev/null`, `/dev/zero`, `/dev/tty`. |
 | Network | `(deny network*)`: TCP, UDP and Unix-domain sockets, localhost included. | Unrestricted TCP and UDP, for the CLI and its tool commands alike: Seatbelt cannot tell them apart. Outbound Unix-domain sockets are denied except the resolver's (`/var/run/mDNSResponder`), so no ssh-agent, gpg-agent, Docker or other local socket server; the CLIs need none (their status commands work). Real agents are refused on macOS unless the config sets `allow_agent_network_on_macos: true` (`agent_network_policy`), which warns and is recorded in `run.json`. |
 | IPC | `(deny ipc-posix* ipc-sysv*)`: no POSIX shared memory or semaphores; no attaching to, reading or setting System V objects. | Same. |
-| User services | Denied lookups (`MACOS_DENIED_SERVICES`): preferences (`cfprefsd`, so no `defaults write`), the pasteboard, notifyd state, distributed notifications, LaunchServices registration; and the keychain and its dialogs (`MACOS_KEYCHAIN_SERVICES`: `SecurityServer`, `securityd`, `security.agent`, `secd`). Spotlight answers only for files the sandbox may read. `launchctl setenv` is refused to sandboxed processes. | The same except the keychain: its services, SecurityAgent's dialogs included, stay reachable, for logins. |
+| User services | Denied lookups (`MACOS_DENIED_SERVICES`): preferences (`cfprefsd`, so no `defaults write`), the pasteboard, notifyd state, distributed notifications, LaunchServices registration; and the keychain services and SecurityAgent's dialogs (`MACOS_KEYCHAIN_SERVICES`: `com.apple.SecurityServer`, secd's `com.apple.securityd.xpc` and `.general`, `com.apple.securityd.systemkeychain`, `com.apple.security.agent` and `.agent.login`, `com.apple.security.KeychainStasher`; secd's iCloud-keychain services are not listed). Spotlight answers only for files the sandbox may read. `launchctl setenv` is refused to sandboxed processes. | The same except the keychain: its services, SecurityAgent's dialogs included, stay reachable, for logins. |
 | Processes | No PID namespace: the user's processes are visible, with their arguments and environments (see open channels). | Same. |
 | Environment | Allowlist; no API keys. | Allowlist plus the backend's own variables by exact name (`BACKEND_ENV`: its API key or token, and what the harness sets for the CLI); no whole prefixes such as `CLAUDE_CODE_*`. |
 
@@ -95,7 +95,8 @@ Caveats:
   contents or listings).
 - **macOS: the keychain from agents.** Agents keep the keychain services for their logins, so
   their tool commands can query the login keychain and raise SecurityAgent dialogs (a
-  `security add-generic-password` opens one). Workers cannot reach these services.
+  `security add-generic-password` opens one). Workers cannot look up the services listed in
+  `MACOS_KEYCHAIN_SERVICES` (tested by lookup, not by keychain writes).
 - **Linux: agents' network.** Without `network: false` the agent's shell has the host's
   network; with it, only on x86-64 (the seccomp filter refuses to install elsewhere), and only
   for shells the CLI starts through `SHELL` / `CLAUDE_CODE_SHELL`, which the harness points at
