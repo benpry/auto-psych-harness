@@ -3,19 +3,24 @@
 Under the ``predictive`` contract the agent writes the prediction and the
 family owns the likelihood. A prediction may hold a different number of
 values on each trial (a probability vector over a trial's options, say), so
-a family
+a family defines:
 
-- ``prediction_sizes(context, n)`` gives how many numbers it predicts for
-  each of ``n`` trials (computed by the harness from the trusted context;
-  all ones for ``bernoulli``);
-- ``check_prediction(prediction, sizes)`` validates a model's prediction and
-  returns its canonical form, a flat float array of ``sizes.sum()`` values,
-  trial after trial, or raises ``ContractViolation`` with a reason an agent
-  can act on. It accepts its own canonical form too;
-- ``log_prob(y, prediction, sizes, nuisance)`` gives the pointwise
-  log-likelihood (length n); ``nuisance`` holds the fitted values of the
-  family's ``nuisance_params`` (a dispersion, say; ``bernoulli`` has none);
-- ``sample(prediction, sizes, rng)`` draws responses (for simulation).
+- ``prediction_description``: plain-text description of a prediction for
+  the contract's prompt;
+- ``nuisance_params`` and ``nuisance_param_bounds``: family-level nuisance
+  parameters (such as negative-binomial ``dispersion``) fitted alongside a
+  model's own parameters;
+- ``prediction_sizes(context, n)``: how many numbers it predicts for each
+  of ``n`` trials (computed by the harness from the trusted context);
+- ``check_prediction(prediction, sizes)``: validates a model's prediction
+  and returns its canonical flat float array of ``sizes.sum()`` values,
+  trial after trial, or raises ``ContractViolation`` with an actionable
+  reason. It accepts its own canonical form too;
+- ``log_prob(y, prediction, sizes, nuisance)``: pointwise log-likelihood
+  (length ``n``), supporting both NumPy arrays and JAX tracers for exact
+  automatic differentiation;
+- ``sample(prediction, sizes, rng, nuisance=None)``: draws responses for
+  simulation and simulate-and-refit checks.
 
 Families are found by name (``get_family``), or by ``module:attribute`` for
 a family a task or test brings; a task names its family.
@@ -24,16 +29,22 @@ a family a task or test brings; a task names its family.
 from __future__ import annotations
 
 import importlib
-from typing import Any, Mapping, Protocol
+from typing import Any, Mapping, Protocol, Sequence
 
 import numpy as np
+from scipy.special import gammaln
 
 from auto_psych_harness.errors import ContractViolation
+
+SIMPLEX_TOLERANCE = 1e-5
+NB_DISPERSION_BOUNDS = (1e-3, 100.0)
 
 
 class ResponseFamily(Protocol):
     name: str
     nuisance_params: tuple[str, ...]
+    nuisance_param_bounds: Mapping[str, tuple[float, float]]
+    prediction_description: str
 
     def prediction_sizes(self, context: Any, n: int) -> np.ndarray: ...
 
@@ -42,7 +53,117 @@ class ResponseFamily(Protocol):
     def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
                  nuisance: Mapping[str, float]) -> np.ndarray: ...
 
-    def sample(self, prediction: np.ndarray, sizes: np.ndarray, rng: np.random.Generator) -> np.ndarray: ...
+    def sample(self, prediction: np.ndarray, sizes: np.ndarray, rng: np.random.Generator,
+               nuisance: Mapping[str, float] | None = None) -> np.ndarray: ...
+
+
+def _is_jax_value(value: Any) -> bool:
+    return type(value).__module__.startswith("jax")
+
+
+def _use_jax(prediction: Any, nuisance_values: Mapping[str, Any]) -> bool:
+    if _is_jax_value(prediction):
+        return True
+    if any(_is_jax_value(v) for v in nuisance_values.values()):
+        return True
+    if isinstance(prediction, (list, tuple)) and any(_is_jax_value(p) for p in prediction):
+        return True
+    return False
+
+
+def _starts(sizes: np.ndarray) -> np.ndarray:
+    if len(sizes) == 0:
+        return np.zeros(0, dtype=int)
+    return np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(int)
+
+
+def _flatten_jax(prediction: Any, sizes: np.ndarray, jnp: Any) -> Any:
+    if len(sizes) == 0:
+        return jnp.zeros(0, dtype=float)
+    if _is_jax_value(prediction) or isinstance(prediction, np.ndarray):
+        arr = jnp.asarray(prediction)
+        return arr if arr.ndim == 1 else arr.reshape(-1)
+    return jnp.concatenate([jnp.asarray(p) for p in prediction])
+
+
+def _validate_choice_indices(y: np.ndarray, sizes: np.ndarray) -> np.ndarray:
+    y_int = np.asarray(y, dtype=int)
+    if y_int.shape != (len(sizes),):
+        raise ValueError(f"expected {len(sizes)} choice indices; got shape {y_int.shape}")
+    if len(sizes) and (np.any(y_int < 0) or np.any(y_int >= sizes)):
+        raise ValueError("choice index out of range for its trial's option set")
+    return y_int
+
+
+def _read_sizes(context: Any, n: int, *, size_keys: Sequence[str], set_keys: Sequence[str] = ()) -> np.ndarray:
+    for key in size_keys:
+        if key in context:
+            sizes = np.asarray(context[key], dtype=int)
+            break
+    else:
+        for key in set_keys:
+            if key in context:
+                sizes = np.asarray([len(s) for s in context[key]], dtype=int)
+                break
+        else:
+            expected = ", ".join([*size_keys, *set_keys])
+            raise KeyError(f"context must provide one of ({expected}) to determine per-trial prediction sizes")
+    if sizes.shape != (n,):
+        raise ValueError(f"expected {n} per-trial sizes; got shape {sizes.shape}")
+    if np.any(sizes < 1):
+        raise ValueError("every trial must have at least 1 option")
+    return sizes
+
+
+def _check_ragged_simplex(prediction: Any, sizes: np.ndarray, what: str) -> np.ndarray:
+    sizes = np.asarray(sizes, dtype=int)
+    n = len(sizes)
+    total = int(sizes.sum())
+    if isinstance(prediction, np.ndarray) and prediction.ndim == 1 and len(prediction) == total:
+        try:
+            flat = prediction.astype(float)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ContractViolation(f"the prediction must be one probability vector per {what}; {exc}") from None
+    else:
+        if isinstance(prediction, (str, bytes)):
+            raise ContractViolation(f"the prediction must be one probability vector per {what}")
+        try:
+            parts = [np.asarray(p, dtype=float) for p in prediction]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ContractViolation(f"the prediction must be one probability vector per {what}; {exc}") from None
+        if len(parts) != n:
+            raise ContractViolation(f"expected {n} probability vectors (one per {what}); got {len(parts)}")
+        for i, (p, k) in enumerate(zip(parts, sizes)):
+            if p.shape != (int(k),):
+                raise ContractViolation(
+                    f"{what} {i}: expected a 1-D probability vector of length {int(k)}; got shape {p.shape}"
+                )
+        flat = np.concatenate(parts) if parts else np.zeros(0, dtype=float)
+    if not np.all(np.isfinite(flat)):
+        raise ContractViolation(f"the prediction has {int(np.sum(~np.isfinite(flat)))} values that are not finite")
+    if np.any(flat < 0):
+        raise ContractViolation(f"probabilities must be non-negative; got minimum {flat.min():.4g}")
+    if n > 0:
+        sums = np.add.reduceat(flat, _starts(sizes))
+        worst = float(np.max(np.abs(sums - 1.0)))
+        if worst > SIMPLEX_TOLERANCE:
+            raise ContractViolation(f"each {what}'s probabilities must sum to 1 (worst error {worst:.4g})")
+    return flat
+
+
+def _check_positive_rates(prediction: Any, sizes: np.ndarray, what: str) -> np.ndarray:
+    n = len(sizes)
+    try:
+        rates = np.asarray(prediction, dtype=float)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ContractViolation(f"the prediction must be an array of numbers ({what}); {exc}") from None
+    if rates.shape != (n,):
+        raise ContractViolation(f"the prediction must be a 1-D array of length {n} ({what}); got shape {rates.shape}")
+    if not np.all(np.isfinite(rates)):
+        raise ContractViolation(f"the prediction has {int(np.sum(~np.isfinite(rates)))} values that are not finite")
+    if np.any(rates <= 0):
+        raise ContractViolation(f"predicted rates must be strictly positive (> 0); got minimum {rates.min():.4g}")
+    return rates
 
 
 class Bernoulli:
@@ -50,6 +171,7 @@ class Bernoulli:
 
     name = "bernoulli"
     nuisance_params: tuple[str, ...] = ()
+    nuisance_param_bounds: Mapping[str, tuple[float, float]] = {}
     prediction_description = ("The response is binary, so the prediction is a NumPy array with "
                               "P(response = 1) for each trial, a number in [0, 1].")
 
@@ -79,15 +201,273 @@ class Bernoulli:
 
     def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
                  nuisance: Mapping[str, float]) -> np.ndarray:
+        if _use_jax(prediction, nuisance):
+            import jax.numpy as jnp
+
+            y_is_1 = jnp.asarray(np.asarray(y) == 1)
+            p = jnp.asarray(prediction)
+            safe_p = jnp.where(y_is_1 & (p > 0), p, 1.0)
+            safe_q = jnp.where((~y_is_1) & (p < 1.0), p, 0.0)
+            return jnp.where(
+                y_is_1,
+                jnp.where(p > 0, jnp.log(safe_p), -jnp.inf),
+                jnp.where(p < 1.0, jnp.log1p(-safe_q), -jnp.inf),
+            )
         y = np.asarray(y)
         with np.errstate(divide="ignore"):
             return np.where(y == 1, np.log(prediction), np.log1p(-prediction))
 
-    def sample(self, prediction: np.ndarray, sizes: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    def sample(self, prediction: np.ndarray, sizes: np.ndarray, rng: np.random.Generator,
+               nuisance: Mapping[str, float] | None = None) -> np.ndarray:
         return (rng.random(len(prediction)) < prediction).astype(int)
 
 
-FAMILIES: dict[str, ResponseFamily] = {"bernoulli": Bernoulli()}
+class CategoricalVarying:
+    """Categorical choice over a per-trial option set of varying size.
+
+    Reads option-set lengths from ``context["option_sizes"]``,
+    ``context["option_sets"]``, or ``context["option_set"]``. The response
+    ``y`` is the chosen option's 0-based index in ``[0, sizes[i])``.
+    """
+
+    name = "categorical_varying"
+    nuisance_params: tuple[str, ...] = ()
+    nuisance_param_bounds: Mapping[str, tuple[float, float]] = {}
+    prediction_description = (
+        "The response is the 0-based index of the chosen option from each trial's variable-length option set. "
+        "Return either a sequence of 1-D probability vectors (one per trial, matching that trial's option count, "
+        "non-negative and summing to 1) or their flat concatenation."
+    )
+
+    def prediction_sizes(self, context: Any, n: int) -> np.ndarray:
+        return _read_sizes(context, n, size_keys=("option_sizes",), set_keys=("option_sets", "option_set"))
+
+    def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray:
+        return _check_ragged_simplex(prediction, sizes, what="trial")
+
+    def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
+                 nuisance: Mapping[str, float]) -> np.ndarray:
+        sizes = np.asarray(sizes, dtype=int)
+        y_int = _validate_choice_indices(y, sizes)
+        idx = _starts(sizes) + y_int
+        if _use_jax(prediction, nuisance):
+            import jax.numpy as jnp
+
+            if len(sizes) == 0:
+                return jnp.zeros(0, dtype=float)
+            flat = _flatten_jax(prediction, sizes, jnp)
+            p_chosen = flat[idx]
+            positive = p_chosen > 0
+            return jnp.where(positive, jnp.log(jnp.where(positive, p_chosen, 1.0)), -jnp.inf)
+        if len(sizes) == 0:
+            return np.zeros(0, dtype=float)
+        flat = np.asarray(prediction, dtype=float)
+        with np.errstate(divide="ignore"):
+            return np.log(flat[idx])
+
+    def sample(self, prediction: np.ndarray, sizes: np.ndarray, rng: np.random.Generator,
+               nuisance: Mapping[str, float] | None = None) -> np.ndarray:
+        sizes = np.asarray(sizes, dtype=int)
+        flat = np.asarray(prediction, dtype=float)
+        starts = _starts(sizes)
+        out = np.empty(len(sizes), dtype=int)
+        for i, (s, k) in enumerate(zip(starts, sizes)):
+            p = flat[s:s + k]
+            p = p / p.sum()
+            out[i] = int(rng.choice(k, p=p))
+        return out
+
+
+class Poisson:
+    """Non-negative integer count response with predicted positive rate ``lambda > 0``."""
+
+    name = "poisson"
+    nuisance_params: tuple[str, ...] = ()
+    nuisance_param_bounds: Mapping[str, tuple[float, float]] = {}
+    prediction_description = (
+        "The response is a non-negative integer count, so the prediction is a 1-D array of positive "
+        "Poisson rates lambda > 0 (one per trial)."
+    )
+
+    def prediction_sizes(self, context: Any, n: int) -> np.ndarray:
+        return np.ones(n, dtype=int)
+
+    def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray:
+        return _check_positive_rates(prediction, sizes, what="positive rate lambda > 0 per trial")
+
+    def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
+                 nuisance: Mapping[str, float]) -> np.ndarray:
+        if _use_jax(prediction, nuisance):
+            import jax.numpy as jnp
+            import jax.scipy.special as jsp
+
+            y_arr = jnp.asarray(np.asarray(y, dtype=float))
+            lam = jnp.asarray(prediction)
+            valid = lam > 0
+            safe_lam = jnp.where(valid, lam, 1.0)
+            return jnp.where(valid, y_arr * jnp.log(safe_lam) - safe_lam - jsp.gammaln(y_arr + 1.0), -jnp.inf)
+        y_arr = np.asarray(y, dtype=float)
+        lam = np.asarray(prediction, dtype=float)
+        valid = lam > 0
+        safe_lam = np.where(valid, lam, 1.0)
+        return np.where(valid, y_arr * np.log(safe_lam) - safe_lam - gammaln(y_arr + 1.0), -np.inf)
+
+    def sample(self, prediction: np.ndarray, sizes: np.ndarray, rng: np.random.Generator,
+               nuisance: Mapping[str, float] | None = None) -> np.ndarray:
+        return rng.poisson(np.asarray(prediction, dtype=float)).astype(int)
+
+
+class NegativeBinomial:
+    """Overdispersed count response with predicted mean ``mu > 0`` and nuisance
+    parameter ``dispersion`` (``r > 0``, variance ``mu + mu**2 / r``).
+
+    ``dispersion`` is bounded in ``(1e-3, 100.0)``: ``r = 1e-3`` accommodates
+    extreme overdispersion while ``r = 100`` approaches the Poisson limit
+    (within 1% variance inflation for unit-scale counts) and remains
+    well-conditioned for both L-BFGS-B and uniform-prior NUTS.
+    """
+
+    name = "negative_binomial"
+    nuisance_params: tuple[str, ...] = ("dispersion",)
+    nuisance_param_bounds: Mapping[str, tuple[float, float]] = {"dispersion": NB_DISPERSION_BOUNDS}
+    prediction_description = (
+        "The response is a non-negative integer count modeled by a negative binomial distribution "
+        "(whose dispersion parameter is fitted automatically by the harness). Return a 1-D array of "
+        "positive predicted means mu > 0 (one per trial)."
+    )
+
+    def prediction_sizes(self, context: Any, n: int) -> np.ndarray:
+        return np.ones(n, dtype=int)
+
+    def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray:
+        return _check_positive_rates(prediction, sizes, what="positive mean mu > 0 per trial")
+
+    def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
+                 nuisance: Mapping[str, float]) -> np.ndarray:
+        r = nuisance["dispersion"]
+        if _use_jax(prediction, nuisance):
+            import jax.numpy as jnp
+            import jax.scipy.special as jsp
+
+            y_arr = jnp.asarray(np.asarray(y, dtype=float))
+            mu = jnp.asarray(prediction)
+            r_arr = jnp.asarray(r)
+            valid = (mu > 0) & (r_arr > 0)
+            safe_mu = jnp.where(valid, mu, 1.0)
+            safe_r = jnp.where(valid, r_arr, 1.0)
+            log_sum = jnp.log(safe_r + safe_mu)
+            ll = (
+                jsp.gammaln(y_arr + safe_r)
+                - jsp.gammaln(safe_r)
+                - jsp.gammaln(y_arr + 1.0)
+                + safe_r * (jnp.log(safe_r) - log_sum)
+                + y_arr * (jnp.log(safe_mu) - log_sum)
+            )
+            return jnp.where(valid, ll, -jnp.inf)
+        y_arr = np.asarray(y, dtype=float)
+        mu = np.asarray(prediction, dtype=float)
+        r_val = float(r)
+        valid = (mu > 0) & (r_val > 0)
+        safe_mu = np.where(valid, mu, 1.0)
+        safe_r = r_val if r_val > 0 else 1.0
+        log_sum = np.log(safe_r + safe_mu)
+        ll = (
+            gammaln(y_arr + safe_r)
+            - gammaln(safe_r)
+            - gammaln(y_arr + 1.0)
+            + safe_r * (np.log(safe_r) - log_sum)
+            + y_arr * (np.log(safe_mu) - log_sum)
+        )
+        return np.where(valid, ll, -np.inf)
+
+    def sample(self, prediction: np.ndarray, sizes: np.ndarray, rng: np.random.Generator,
+               nuisance: Mapping[str, float] | None = None) -> np.ndarray:
+        if nuisance is None or "dispersion" not in nuisance:
+            raise ValueError("negative_binomial.sample requires nuisance={'dispersion': r}")
+        mu = np.asarray(prediction, dtype=float)
+        r = float(nuisance["dispersion"])
+        if r <= 0:
+            raise ValueError(f"dispersion must be positive; got {r}")
+        rates = rng.gamma(shape=r, scale=mu / r)
+        return rng.poisson(rates).astype(int)
+
+
+class SequentialAction:
+    """Choice over a variable number of legal actions per step, with optional
+    fixed uniform lapse ``lapse`` in ``[0, 1)``.
+
+    Reads legal-action counts from ``context["n_legal"]``,
+    ``context["legal_sizes"]``, or ``context["option_sizes"]``. The response
+    ``y`` is the chosen legal action's 0-based index in ``[0, sizes[i])``.
+    """
+
+    name = "sequential_action"
+    nuisance_params: tuple[str, ...] = ()
+    nuisance_param_bounds: Mapping[str, tuple[float, float]] = {}
+    prediction_description = (
+        "The response is the 0-based index of the chosen action among each step's legal actions. "
+        "Return either a sequence of 1-D probability vectors (one per step, matching that step's "
+        "number of legal actions, non-negative and summing to 1) or their flat concatenation."
+    )
+
+    def __init__(self, lapse: float = 0.0) -> None:
+        if not (0.0 <= lapse < 1.0):
+            raise ValueError(f"lapse must lie in [0, 1); got {lapse}")
+        self.lapse = float(lapse)
+
+    def prediction_sizes(self, context: Any, n: int) -> np.ndarray:
+        return _read_sizes(context, n, size_keys=("n_legal", "legal_sizes", "option_sizes"))
+
+    def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray:
+        return _check_ragged_simplex(prediction, sizes, what="step")
+
+    def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
+                 nuisance: Mapping[str, float]) -> np.ndarray:
+        sizes = np.asarray(sizes, dtype=int)
+        y_int = _validate_choice_indices(y, sizes)
+        idx = _starts(sizes) + y_int
+        if _use_jax(prediction, nuisance):
+            import jax.numpy as jnp
+
+            if len(sizes) == 0:
+                return jnp.zeros(0, dtype=float)
+            flat = _flatten_jax(prediction, sizes, jnp)
+            p_chosen = flat[idx]
+            if self.lapse > 0.0:
+                p_chosen = (1.0 - self.lapse) * p_chosen + self.lapse / jnp.asarray(sizes, dtype=p_chosen.dtype)
+            positive = p_chosen > 0
+            return jnp.where(positive, jnp.log(jnp.where(positive, p_chosen, 1.0)), -jnp.inf)
+        if len(sizes) == 0:
+            return np.zeros(0, dtype=float)
+        flat = np.asarray(prediction, dtype=float)
+        p_chosen = flat[idx]
+        if self.lapse > 0.0:
+            p_chosen = (1.0 - self.lapse) * p_chosen + self.lapse / sizes.astype(float)
+        with np.errstate(divide="ignore"):
+            return np.log(p_chosen)
+
+    def sample(self, prediction: np.ndarray, sizes: np.ndarray, rng: np.random.Generator,
+               nuisance: Mapping[str, float] | None = None) -> np.ndarray:
+        sizes = np.asarray(sizes, dtype=int)
+        flat = np.asarray(prediction, dtype=float)
+        starts = _starts(sizes)
+        out = np.empty(len(sizes), dtype=int)
+        for i, (s, k) in enumerate(zip(starts, sizes)):
+            p = flat[s:s + k]
+            p = p / p.sum()
+            if self.lapse > 0.0:
+                p = (1.0 - self.lapse) * p + self.lapse / float(k)
+            out[i] = int(rng.choice(k, p=p))
+        return out
+
+
+FAMILIES: dict[str, ResponseFamily] = {
+    "bernoulli": Bernoulli(),
+    "categorical_varying": CategoricalVarying(),
+    "poisson": Poisson(),
+    "negative_binomial": NegativeBinomial(),
+    "sequential_action": SequentialAction(),
+}
 
 
 def get_family(name: str) -> ResponseFamily:
