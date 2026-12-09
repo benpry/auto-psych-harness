@@ -83,3 +83,42 @@ def test_check_model_gives_admissions_verdict_on_a_symbolic_link(tmp_path, capsy
     (workspace / "model.py").symlink_to(real)
     assert main(["check-model", "--workspace", str(workspace)]) == 1
     assert "symbolic link" in capsys.readouterr().out
+
+
+KILLS_HARNESS_AFTER_ADMISSION = '''"""Logistic in x; from its second job on (the lockbox), it kills the harness."""
+import os, signal, subprocess, time
+import numpy as np
+PARAMS = {{}}
+with open({counter!r}, "a") as f:
+    f.write("x")
+JOB = len(open({counter!r}).read())
+
+
+def _ps(field, pid):
+    return subprocess.run(["ps", "-o", f"{{field}}=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+
+
+def predict(params, context):
+    pid = os.getppid()
+    for _ in range(3 if JOB > 1 else 0):
+        if "bin/auto-psych-harness run" in _ps("command", pid):
+            os.kill(pid, signal.SIGKILL)
+            time.sleep(1000)
+        pid = int(_ps("ppid", pid) or 1)
+    return 1 / (1 + np.exp(-context["x"]))
+'''
+
+
+def test_a_zoo_model_that_kills_the_harness_during_the_lockbox_is_left_unscored(tmp_path):
+    model = tmp_path / "late_killer.py"
+    model.write_text(KILLS_HARNESS_AFTER_ADMISSION.format(counter=str(tmp_path / "jobs.txt")))
+    config = toy_config(tmp_path, {"round_002/slot_0": model})
+    for attempt in range(2):
+        killed = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, timeout=300)
+        assert killed.returncode == -signal.SIGKILL, (attempt, killed.stderr)
+    last = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, timeout=300)
+    assert last.returncode == 0, last.stderr
+    scores = json.loads((tmp_path / "run/final/lockbox.json").read_text())["scores"]
+    assert scores["round_002__slot_0"]["score"] is None
+    assert "lockbox unscored (model failure)" in scores["round_002__slot_0"]["error"]
+    assert all(v["score"] is not None for k, v in scores.items() if k != "round_002__slot_0")
