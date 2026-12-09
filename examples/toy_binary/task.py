@@ -20,6 +20,7 @@ class ToyBinaryTask:
     group_column = "stimulus"
     response_column = "choice"
     order_column = None
+    response_derived_columns = ()
     family = "bernoulli"
     lenses = (
         "Consider that more than one feature of the stimulus may matter.",

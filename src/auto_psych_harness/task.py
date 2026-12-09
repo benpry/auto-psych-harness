@@ -5,11 +5,15 @@ A task is a Python file that defines ``TASK``, an object with
 - ``name``, ``group_column`` (the unit for splits and clustered SEs),
   ``response_column`` and ``family`` (the response's ``ResponseFamily``);
 - ``order_column``: the order of trials within a group, or ``None`` if the
-  trials of a group do not depend on each other;
+  trials of a group do not depend on each other; trials that tie (several
+  listeners on one trial) are revealed together;
+- ``response_derived_columns`` (optional): columns computed from the
+  response (RefBank's ``choice_id``, ``correct``). They are dropped from the
+  trials being described, like the response, and kept in history;
 - ``lenses``: optional exploration prompts for explore slots;
 - ``load_data()``: the data table, one row per trial;
 - ``context(rows, history)``: what models may read about ``rows`` (given
-  without their responses). ``history`` holds rows with responses; a
+  without their responses or response-derived columns). ``history`` holds rows with responses; a
   trial's context may use those of its own group that come before it by
   ``order_column`` (a game's history), never the trial's own response or a
   later one;
@@ -40,6 +44,7 @@ class Task(Protocol):
     name: str
     group_column: str
     response_column: str
+    response_derived_columns: Sequence[str]   # optional; dropped like the response
     order_column: str | None
     family: str
     lenses: Sequence[str]
@@ -80,24 +85,31 @@ class Step:
 
 def reveal_steps(task: Task, rows: pd.DataFrame) -> list[Step]:
     """A held-out split's trials in causal order. Step t holds every group's
-    t-th trial (by ``order_column``); its context is built by the task with
-    the responses of steps before t as history, so it can hold no response
-    of step t or later. A task without an order column has one step. The
+    t-th position (by ``order_column``; tied trials share a step); its
+    context is built by the task, without responses or response-derived
+    columns, with the full rows of steps before t as history, so it can
+    hold no response of step t or later. A task without an order column has one step. The
     model worker predicts the steps one at a time (``worker.py``), so there
     are as many round trips as the most trials any group has."""
     rows = rows.reset_index(drop=True)
     order = getattr(task, "order_column", None)
     if order is None or rows.empty:
         step = np.zeros(len(rows), dtype=int)
-    else:
-        step = rows.groupby(task.group_column, sort=False)[order].rank(method="first").to_numpy(int) - 1
+    else:  # dense: trials at the same position of a group are one step
+        step = rows.groupby(task.group_column, sort=False)[order].rank(method="dense").to_numpy(int) - 1
     steps = []
     for t in range(int(step.max()) + 1 if len(rows) else 0):
         index = np.flatnonzero(step == t)
-        current = rows.iloc[index].drop(columns=[task.response_column]).reset_index(drop=True)
+        current = _without_responses(task, rows.iloc[index]).reset_index(drop=True)
         history = rows[step < t].reset_index(drop=True)
         steps.append(Step(task.context(current, history), len(index), index))
     return steps
+
+
+def _without_responses(task: Task, rows: pd.DataFrame) -> pd.DataFrame:
+    """``rows`` without the response and the columns derived from it."""
+    hidden = [task.response_column, *getattr(task, "response_derived_columns", ())]
+    return rows.drop(columns=[c for c in hidden if c in rows.columns])
 
 
 def model_data(task: Task, rows: pd.DataFrame) -> ModelData:
@@ -106,7 +118,7 @@ def model_data(task: Task, rows: pd.DataFrame) -> ModelData:
     Used for visible data; held-out data reach models only through
     ``reveal_steps``."""
     return ModelData(
-        context=task.context(rows.drop(columns=[task.response_column]), rows),
+        context=task.context(_without_responses(task, rows), rows),
         y=rows[task.response_column].to_numpy(),
         groups=rows[task.group_column].astype(str).to_numpy(dtype=object),
     )
