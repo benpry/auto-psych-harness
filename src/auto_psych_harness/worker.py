@@ -63,7 +63,7 @@ import tempfile
 import threading
 import time
 import traceback
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any, Sequence
@@ -107,6 +107,7 @@ class FitJob:
     predict: dict[str, list[Step]]            # split -> its reveal steps (phase 2; see task.reveal_steps)
     draws: dict[str, list[float]] | None = None  # given (the lockbox): skip fitting, predict at these
     model_file: ModelFile | None = None       # the model file as the harness read it, if it did
+    contract_options: dict = field(default_factory=dict)
 
 
 def _failure(reason: str, detail: str, error_type: str | None) -> dict:
@@ -118,7 +119,11 @@ def _plugins(job: FitJob) -> tuple:
     from auto_psych_harness.families import get_family
     from auto_psych_harness.fitting import get_fitter
 
-    return get_contract(job.contract), get_family(job.family), get_fitter(job.fitter, **job.fitter_options)
+    return (
+        get_contract(job.contract, **job.contract_options),
+        get_family(job.family),
+        get_fitter(job.fitter, **job.fitter_options),
+    )
 
 
 def fit_visible(job: FitJob, contract: Any, family: Any, fitter: Any) -> tuple[dict, Any, dict | None]:
@@ -510,7 +515,7 @@ def run_job(
         from auto_psych_harness.contracts import get_contract
 
         try:
-            model_file = read_model_file(Path(job.model_path), get_contract(job.contract))
+            model_file = read_model_file(Path(job.model_path), get_contract(job.contract, **job.contract_options))
         except ContractViolation as exc:
             return _failure(str(exc), str(exc), "ModelFile")
 

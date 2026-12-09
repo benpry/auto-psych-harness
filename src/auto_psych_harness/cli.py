@@ -52,7 +52,7 @@ def check_model(workspace: Path = Path("."), model: str | None = None) -> int:
         model: The model file, relative to the workspace; defaults to the contract's file name.
     """
     spec = read_json(workspace / "workspace.json")
-    contract = get_contract(spec["contract"])
+    contract = get_contract(spec["contract"], **(spec.get("contract_options") or {}))
     fitter_options = dict(spec["fitter"])
     fitter = get_fitter(fitter_options.pop("name"), **fitter_options)
     data = visible_model_data(workspace)

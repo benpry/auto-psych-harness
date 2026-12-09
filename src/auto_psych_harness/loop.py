@@ -248,7 +248,8 @@ class Run:
         (the lockbox) the worker predicts at those instead of fitting."""
         held_out = self.data[split]
         return run_job(FitJob(
-            model_path=str(model_path), contract=self.contract.name, family=self.task.family,
+            model_path=str(model_path), contract=self.contract.name,
+            contract_options=dict(self.cfg.contract_options), family=self.task.family,
             fitter=self.cfg.fitter.name, fitter_options=dict(self.cfg.fitter.options),
             seed=derived_seed(self.cfg.split.seed, entry_id), train=self.data["visible"],
             predict={split: self.steps[split]}, draws=draws, model_file=model_file,
@@ -531,6 +532,7 @@ class Run:
         write_text_atomic(workspace / "TASK.md", self.task.description())
         write_json(workspace / "workspace.json", {
             "contract": self.contract.name,
+            "contract_options": dict(self.cfg.contract_options),
             "family": self.task.family,
             "fitter": {"name": self.cfg.fitter.name, **self.cfg.fitter.options},
             "model_data": "data/visible_model_data.pkl",
