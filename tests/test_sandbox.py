@@ -922,7 +922,8 @@ _KEYCHAIN_PROBE = r"""
 import ctypes
 libsys = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 bootstrap = ctypes.c_uint.in_dll(libsys, "bootstrap_port")
-for name in ("com.apple.SecurityServer", "com.apple.security.agent", "com.apple.secd"):
+for name in ("com.apple.SecurityServer", "com.apple.security.agent", "com.apple.securityd.xpc",
+             "com.apple.securityd.general"):
     port = ctypes.c_uint(0)
     kr = libsys.bootstrap_look_up(bootstrap, name.encode(), ctypes.byref(port))
     print(("REACHED:" if kr == 0 else "DENIED:") + name)
@@ -936,4 +937,4 @@ def test_macos_worker_cannot_reach_the_keychain_or_its_dialogs(tmp_path):
     cmd, env = seatbelt_worker_command([sys.executable, "-c", _KEYCHAIN_PROBE], workdir=workdir, env=_host_env())
     res = subprocess.run(cmd, env=env, cwd=workdir, capture_output=True, text=True, timeout=120)
     assert res.returncode == 0, res.stderr[-1000:]
-    assert "REACHED" not in res.stdout and res.stdout.count("DENIED:") == 3, res.stdout
+    assert "REACHED" not in res.stdout and res.stdout.count("DENIED:") == 4, res.stdout

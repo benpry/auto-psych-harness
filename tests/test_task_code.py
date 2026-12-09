@@ -218,3 +218,15 @@ def test_a_generator_beside_the_task_reaches_neither_workspaces_nor_workers(tmp_
     assert ledger(cfg)["round_001/slot_0"]["outcome"] == "admitted", ledger(cfg)["round_001/slot_0"]
     workspace = cfg.run_dir / "rounds/round_001/slot_0/workspace"
     assert not list(workspace.rglob("generate_data.py"))
+
+
+@pytest.mark.slow
+def test_run_json_records_the_copied_task_files_and_their_hashes(tmp_path):
+    import hashlib
+
+    from auto_psych_harness.loop import Run
+
+    Run(local_cfg(tmp_path, {}), backend=None)
+    recorded = read_json(tmp_path / "run/run.json")["task_code"]
+    assert recorded == {name: hashlib.sha256((LOCAL / name).read_bytes()).hexdigest()
+                        for name in ("local_family.py", "task.py")}

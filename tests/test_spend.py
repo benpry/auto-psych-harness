@@ -284,3 +284,13 @@ def test_the_loop_estimates_the_first_call_at_max_call_usd(tmp_path):
     with pytest.raises(InfrastructureError, match="budget"):
         run(cfg, backend=backend)
     assert backend.calls == []
+
+
+def test_a_free_call_does_not_lower_the_estimate_below_max_call_usd(tmp_path):
+    """One $0 call and two timeouts: $0.80 spent; the next call, at least $0.40, passes $1."""
+    tracker = SpendTracker(tmp_path)
+    _record_cost(tracker, "c1", 0.0)
+    _record_cost(tracker, "c2", missing=True)
+    _record_cost(tracker, "c3", missing=True)
+    with pytest.raises(InfrastructureError, match="budget"):
+        tracker.check_budget(1.0, max_call_usd=0.4)
