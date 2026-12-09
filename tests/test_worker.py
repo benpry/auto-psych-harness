@@ -66,6 +66,15 @@ def test_a_model_file_that_is_not_utf8_is_the_models_failure(logistic_data, tmp_
     assert "UTF-8" in result["reason"]
 
 
+def test_a_model_file_with_a_syntax_error_is_a_model_failure(write_model, logistic_data):
+    src = '"""h"""\ndef predict(:\n    pass\n'
+    path = write_model(src, "syntax_err.py")
+    for fam in ("bernoulli", "negative_binomial"):
+        result = run_job(job(path, logistic_data, family=fam), sandbox=True)
+        assert result["status"] == "model_failure", result
+        assert "SyntaxError" in result["reason"]
+
+
 def ragged_data(seed, n=60):
     rng = np.random.default_rng(seed)
     k = rng.integers(2, 5, n)

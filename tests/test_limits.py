@@ -91,6 +91,28 @@ def test_claude_transient_rate_limit_before_successful_result_is_completed():
     assert outcome.usage.input_tokens == 25
 
 
+def test_claude_unrelated_error_after_recovery_does_not_surface_stale_limit():
+    stdout = _ndjson(
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "rejected", "resetsAt": 1796800000},
+        },
+        {
+            "type": "assistant",
+            "message": {"usage": {"input_tokens": 25, "output_tokens": 10}},
+        },
+        {
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "result": "unrelated tool crash",
+        },
+    )
+    outcome = parse_claude_output(stdout, "", 1)
+    assert outcome.status == "error"
+    assert outcome.limit is None
+
+
 def test_claude_billing_error_is_non_waitable_limit():
     stdout = _ndjson(
         {
@@ -197,8 +219,9 @@ def test_codex_transient_error_before_turn_completed_succeeds_but_terminal_fails
     assert ok.limit is None
     assert ok.usage == TokenUsage(input_tokens=100, output_tokens=30, cache_read_tokens=20)
 
-    # Non-zero exit still fails even if a turn completed earlier.
-    assert parse_codex_output(transient, "", 1).status == "limit"
+    # Non-zero exit still fails even if a turn completed earlier (and does not surface stale limit).
+    rc1 = parse_codex_output(transient, "", 1)
+    assert rc1.status == "error" and rc1.limit is None
 
     # Terminal error after turn.completed still fails even with returncode == 0.
     terminal = _ndjson(
@@ -206,6 +229,15 @@ def test_codex_transient_error_before_turn_completed_succeeds_but_terminal_fails
         {"type": "turn.failed", "error": {"code": "rate_limit_exceeded", "status": 429, "message": "limit"}},
     )
     assert parse_codex_output(terminal, "", 0).status == "limit"
+
+    # Unrelated terminal error after recovery does not surface stale limit.
+    stale = _ndjson(
+        {"type": "error", "code": "rate_limit_exceeded", "status": 429, "message": "retrying"},
+        {"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 10}},
+        {"type": "turn.failed", "error": {"code": "internal_error", "message": "crash"}},
+    )
+    stale_out = parse_codex_output(stale, "", 1)
+    assert stale_out.status == "error" and stale_out.limit is None
 
     # Error with no completion following still fails even with returncode == 0.
     only_err = _ndjson({"type": "error", "message": "boom"})
@@ -274,8 +306,9 @@ def test_agy_transient_error_before_success_result_succeeds_but_terminal_fails()
     assert ok_a.status == "completed"
     assert ok_a.usage.input_tokens == 40
 
-    # Non-zero exit still fails.
-    assert parse_agy_output(transient_result, "", 1).status == "limit"
+    # Non-zero exit still fails (without surfacing stale limit from recovered error).
+    rc1 = parse_agy_output(transient_result, "", 1)
+    assert rc1.status == "error" and rc1.limit is None
 
     # Error after result is terminal and still fails even with returncode == 0.
     terminal = _ndjson(
@@ -283,6 +316,15 @@ def test_agy_transient_error_before_success_result_succeeds_but_terminal_fails()
         {"type": "error", "code": "RESOURCE_EXHAUSTED", "status_code": 429, "message": "fatal"},
     )
     assert parse_agy_output(terminal, "", 0).status == "limit"
+
+    # Unrelated is_error=True result after recovery returns error, not stale limit.
+    stale = _ndjson(
+        {"type": "error", "code": "RESOURCE_EXHAUSTED", "status_code": 429, "message": "retrying"},
+        {"type": "assistant", "message": {"usage": {"input_tokens": 20, "output_tokens": 5}}},
+        {"type": "result", "is_error": True, "result": "unrelated failure"},
+    )
+    stale_out = parse_agy_output(stale, "", 1)
+    assert stale_out.status == "error" and stale_out.limit is None
 
     # Error alone without completion fails even with returncode == 0.
     only_err = _ndjson(
@@ -370,8 +412,9 @@ def test_opencode_transient_error_before_step_finish_succeeds_but_terminal_fails
     assert ok.limit is None
     assert ok.usage.input_tokens == 60
 
-    # Non-zero exit still fails.
-    assert parse_opencode_output(transient, "", 1).status == "limit"
+    # Non-zero exit still fails (without surfacing stale limit from recovered error).
+    rc1 = parse_opencode_output(transient, "", 1)
+    assert rc1.status == "error" and rc1.limit is None
 
     # Terminal error after step_finish still fails even with returncode == 0.
     terminal = _ndjson(
@@ -391,6 +434,27 @@ def test_opencode_transient_error_before_step_finish_succeeds_but_terminal_fails
         },
     )
     assert parse_opencode_output(terminal, "", 0).status == "limit"
+
+    # Unrelated terminal error after recovery returns error, not stale limit.
+    stale = _ndjson(
+        {
+            "type": "error",
+            "error": {"name": "APIError", "data": {"statusCode": 429, "isRetryable": True, "message": "retrying"}},
+        },
+        {
+            "type": "step_finish",
+            "part": {
+                "tokens": {"input": 60, "output": 15, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                "cost": 0.01,
+            },
+        },
+        {
+            "type": "error",
+            "error": {"name": "APIError", "data": {"statusCode": 500, "message": "internal server error"}},
+        },
+    )
+    stale_out = parse_opencode_output(stale, "", 1)
+    assert stale_out.status == "error" and stale_out.limit is None
 
     # Error alone without completion fails even with returncode == 0.
     only_err = _ndjson(
