@@ -71,6 +71,8 @@ from auto_psych_harness.zoo import Zoo
 
 SEED_PREFIX = "seed__"
 SELECTION_RULE = "highest summed log-likelihood on the hidden split"
+UNFINISHED = "the model's evaluation did not finish: the run stopped while gating it"
+UNFINISHED_TYPE = "Unfinished"
 
 
 def slot_roles(n_slots: int) -> list[str]:
@@ -104,7 +106,7 @@ class Evaluation:
 
     def to_record(self) -> dict:
         return {"admitted": self.admitted, "reason": self.reason, "detail": self.detail,
-                "hypothesis": self.hypothesis, "heldout_score": self.fit.score if self.fit else None}
+                "error_type": self.error_type, "hypothesis": self.hypothesis, "heldout_score": self.fit.score if self.fit else None}
 
 
 class Run:
@@ -334,7 +336,14 @@ class Run:
         self._settle(ev, entry_id, {**where, "call_id": repair_id, "attempt": "repair"})
 
     def _attempt(self, adir: Path, call_id: str, prompt: str, entry_id: str, previous: bytes | None) -> Evaluation:
-        """One agent call (unless its ``agent.json`` boundary exists) and its gates."""
+        """One agent call (unless its ``agent.json`` boundary exists) and its
+        gates. ``evaluating.json`` is written before the gates and
+        ``evaluation.json`` after them; a resumed run that finds the first
+        without the second, or with a second that records an unfinished
+        evaluation, rejects the candidate again without running it
+        (``_unfinished``). Only an
+        ``InfrastructureError`` removes the marker, so a candidate whose
+        evaluation the user interrupts is rejected too."""
         workspace = adir / "workspace"
         if not (adir / "agent.json").exists():
             shutil.rmtree(adir, ignore_errors=True)
@@ -347,9 +356,33 @@ class Run:
             ))
             self._check_outcome(call_id, outcome)
             write_json(adir / "agent.json", {"call_id": call_id, **outcome.to_record()})
-        ev = self.evaluate(workspace.absolute() / self.contract.model_filename, entry_id)
-        write_json(adir / "evaluation.json", ev.to_record())
+        model_path = workspace.absolute() / self.contract.model_filename
+        marker, done = adir / "evaluating.json", adir / "evaluation.json"
+        if marker.exists() and (not done.exists() or read_json(done)["error_type"] == UNFINISHED_TYPE):
+            ev = self._unfinished(model_path)
+        else:
+            done.unlink(missing_ok=True)
+            write_json(marker, {"call_id": call_id})
+            try:
+                ev = self.evaluate(model_path, entry_id)
+            except InfrastructureError:
+                marker.unlink()  # the harness's failure: gate this model again on resume
+                raise
+        write_json(done, ev.to_record())
         return ev
+
+    @staticmethod
+    def _unfinished(model_path: Path) -> Evaluation:
+        """A candidate whose evaluation began but never finished: the run
+        stopped during it. The model may have killed the harness (it can find
+        its pid), so it is rejected instead of being run again."""
+        try:
+            model_file = read_model_file(model_path)
+        except ContractViolation:
+            model_file = None
+        return Evaluation(False, UNFINISHED, model_file.docstring if model_file else "",
+                          detail="an earlier run stopped while evaluating this model", error_type=UNFINISHED_TYPE,
+                          source=model_file.source if model_file else None)
 
     @staticmethod
     def _check_outcome(call_id: str, outcome: AgentOutcome) -> None:

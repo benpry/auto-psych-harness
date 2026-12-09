@@ -58,9 +58,13 @@ def test_a_model_that_kills_the_harness_is_rejected_when_the_run_resumes(tmp_pat
     config = toy_config(tmp_path, {"round_002/slot_0": here("tests/models/kills_harness.py")})
     first = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, timeout=300)
     assert first.returncode == -signal.SIGKILL, first.stderr
-    resumed = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, timeout=300)
-    assert resumed.returncode == 0, resumed.stderr
-    line = {e["call_id"]: e for e in Ledger(tmp_path / "run/ledger.jsonl").entries()}["round_002/slot_0"]
-    assert line["outcome"] == "rejected" and line["failure"] == "model"
-    assert "did not finish" in line["reason"]
+    # The stub's repair call leaves the same model in place, which kills the harness once more.
+    second = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, timeout=300)
+    assert second.returncode == -signal.SIGKILL, second.stderr
+    third = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, timeout=300)
+    assert third.returncode == 0, third.stderr
+    ledger = {e["call_id"]: e for e in Ledger(tmp_path / "run/ledger.jsonl").entries()}
+    for call_id in ("round_002/slot_0", "round_002/slot_0/repair"):
+        assert ledger[call_id]["outcome"] == "rejected" and ledger[call_id]["failure"] == "model"
+        assert "did not finish" in ledger[call_id]["reason"]
     assert (tmp_path / "run/final/lockbox.json").exists()
