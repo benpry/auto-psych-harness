@@ -609,3 +609,16 @@ def test_a_run_records_code_commit_and_refuses_to_resume_on_changed_code(cfg, mo
     monkeypatch.setattr(loop, "code_commit", lambda: "def456")
     with pytest.raises(ValueError, match="code"):
         run(cfg)
+
+
+def test_opening_a_run_builds_no_held_out_context_beyond_its_reveal_steps(cfg, monkeypatch):
+    built = []
+    original = loop.model_data
+
+    def counting(task, rows):
+        built.append(len(rows))
+        return original(task, rows)
+
+    monkeypatch.setattr(loop, "model_data", counting)
+    opened = loop.Run(cfg, stub(cfg))
+    assert built == [len(opened.visible_rows)]
