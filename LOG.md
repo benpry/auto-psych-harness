@@ -156,3 +156,25 @@ Lessons learned while building the harness. Newest last.
   before the next append); raise on corruption anywhere else.
 - **Prompts must take family-specific text from the family**, or a new family silently gets
   the wrong instructions.
+
+## 2026-12-08: step 3 (response families, nuisance params, jax_mle, numpyro_nuts)
+
+- **Float32 JAX breaks SciPy's finite-difference gradients.** SciPy L-BFGS-B probes with `eps = 1e-8`,
+  which rounds to zero in float32, stalling `mle` on a JAX model. Run JAX fitters inside a scoped
+  `with jax.enable_x64():` block so L-BFGS-B and NUTS get float64 values and gradients without
+  mutating global state, and avoid forcing float64 dtypes inside `families.py` when JAX is in
+  default float32 mode.
+- **Accept 1-D JAX arrays alongside NumPy arrays in flat-prediction checks.** `jax.Array` is not an
+  instance of `np.ndarray`; checking `isinstance(x, np.ndarray)` alone misclassified flat 1-D JAX
+  predictions as sequences of per-trial vectors.
+- **Guard both branches of `jnp.where` against zero denominators or `log(0)`.** JAX differentiates
+  both arms before masking, so an unguarded `jnp.log(0)` produces `0 * inf = NaN` gradients even
+  on the untaken branch; substitute a safe constant inside the `log` before `jnp.where`.
+- **Vectorize variable-length softmax with segment ops in JAX.** Unrolling a Python list
+  comprehension over hundreds of trials inflates XLA trace/compile time by an order of magnitude
+  (18 s vs. ~1 s per NUTS test); `jax.ops.segment_max` / `segment_sum` compiles once cleanly.
+- **Nuisance parameters belong in `all_param_bounds`, not `module.predict`.** Strip family nuisance
+  parameters before calling model `predict`, forbid collisions with model `PARAMS` at validation,
+  and pass `nuisance` to both `family.log_prob` and `family.sample`. Worker phase-1 reply validation
+  (`worker.py`) still checks `model_file.param_names` only and needs updating in step 4 integration
+  for nuisance-bearing families run through the worker.

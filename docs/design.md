@@ -159,15 +159,16 @@ task is plain attributes.
 ```python
 class ResponseFamily(Protocol):
     name: str
-    nuisance_params: tuple[str, ...]          # fitted alongside the model's own; none yet
-    prediction_description: str               # what a prediction is, for the contract's prompt
+    nuisance_params: tuple[str, ...]                            # fitted alongside the model's own
+    nuisance_param_bounds: Mapping[str, tuple[float, float]]    # bounds for each nuisance param
+    prediction_description: str                                 # what a prediction is, for the prompt
     def prediction_sizes(self, context: Any, n: int) -> np.ndarray: ...  # numbers per trial
     def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray: ...
         # the flat canonical form (sizes.sum() floats, trial after trial); raises ContractViolation
     def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
-                 nuisance: Mapping[str, float]) -> np.ndarray: ...  # pointwise, length n
-    def sample(self, prediction: np.ndarray, sizes: np.ndarray,
-               rng: np.random.Generator) -> np.ndarray: ...
+                 nuisance: Mapping[str, float]) -> np.ndarray: ...  # pointwise, length n (NumPy or JAX)
+    def sample(self, prediction: np.ndarray, sizes: np.ndarray, rng: np.random.Generator,
+               nuisance: Mapping[str, float] | None = None) -> np.ndarray: ...
 ```
 
 The family turns a model's prediction into a likelihood. Under the default contract the agent
@@ -179,22 +180,37 @@ prediction is in the family's words (`bernoulli`: P(response = 1) per trial), so
 another family never tells agents to return probabilities of a binary response.
 
 A prediction may hold a different number of values on each trial. The harness computes each
-trial's size from the trusted context with `prediction_sizes` (1 for `bernoulli`; the option
-set's size for `categorical_varying`) and checks that every reply carries exactly that many
-values. `check_prediction` must accept its own flat output, which is how the harness re-checks
-worker replies. A family a task brings is named `module:attribute`; `tests/stub_family.py`
-(a probability vector over a varying option set) exercises variable sizes.
+trial's size from the trusted context with `prediction_sizes` (1 for `bernoulli`, `poisson`,
+and `negative_binomial`; the option set's size for `categorical_varying`; legal-action count for
+`sequential_action`) and checks that every reply carries exactly that many values.
+`check_prediction` must accept its own flat output (including 1-D JAX arrays), which is how the
+harness re-checks worker replies. Every built-in family's `log_prob` dispatches cleanly to JAX
+when given JAX arrays or tracers so `jax_mle` and `numpyro_nuts` get exact automatic
+differentiation, while keeping core imports free of JAX when the optional `jax` extra is not
+installed. A family a task brings is named `module:attribute`; `tests/stub_family.py` exercises
+custom variable-size families.
 
-*Planned:*
-- `categorical_varying`: a list of n probability vectors, each the length of its trial's
-  option set, with y the chosen option's index in that set.
-- `poisson` and `negative_binomial` for counts.
-- `sequential_action`: see `sequential_step` below.
+Registered families (step 3), each covered by simulate-and-refit recovery tests:
+- `bernoulli`: binary response `y in {0, 1}`, prediction is `P(y = 1)` in `[0, 1]`.
+- `categorical_varying`: variable-length option set per trial (reads `context["option_sizes"]`,
+  `context["option_sets"]`, or `context["option_set"]`), prediction is one probability vector per
+  trial (sequence of 1-D arrays or flat concatenation, non-negative, finite, summing to 1 within
+  `1e-5`), `y` is the chosen option's 0-based index.
+- `poisson`: non-negative integer counts `y >= 0`, prediction is positive rate `lambda > 0`.
+- `negative_binomial`: overdispersed non-negative integer counts `y >= 0`, prediction is positive
+  mean `mu > 0`, with nuisance parameter `dispersion` (`r > 0`, variance `mu + mu**2 / r`, bounded
+  in `(1e-3, 100.0)`), sampled via Gamma-Poisson mixture.
+- `sequential_action`: variable number of legal actions per step (reads `context["n_legal"]`,
+  `context["legal_sizes"]`, or `context["option_sizes"]`), prediction is one probability vector
+  per step over legal actions, with optional fixed uniform `lapse` in `[0, 1)` (default `0.0`).
 
-Families with nuisance parameters (negative-binomial dispersion, a lapse) declare their names in
-`nuisance_params`, and `log_prob` receives their fitted values. How they get bounds and are
-fitted alongside the model's own is not designed yet: step 1's only family has none. Each new
-family gets a simulate-and-refit test.
+Families with nuisance parameters declare their names in `nuisance_params` and their bounds in
+`nuisance_param_bounds`. `PredictiveContract.validate` rejects any model whose `PARAMS` collides
+with `family.nuisance_params`. Fitters optimize or sample `model.all_param_bounds` (model params
+plus family nuisance params), while `PredictiveModel.predict` passes only the model's own
+`PARAMS` to `module.predict` and forwards `nuisance(family, params)` to `family.log_prob` and
+`family.sample`. (Note: worker phase-1 reply validation in `worker.py` checks `model_file.param_names`
+and will be extended in step 4 integration to include `family.nuisance_params`.)
 
 ## Contract (decision 2: a plug-in per run)
 
@@ -204,6 +220,7 @@ class Contract(Protocol):
     model_filename: str               # what the agent writes in its workspace
     fitters: tuple[str, ...]          # the Fitters that can fit this contract's models
     def prompt_fragment(self, family: ResponseFamily) -> str: ...  # explains the contract to agents
+    def declared_params(self, tree: ast.Module, filename: str) -> tuple[str, ...]: ...
     def validate(self, path: Path, data: ModelData, family: ResponseFamily) -> LoadedModel: ...
     def check_model(self, path: Path, data: ModelData, family: ResponseFamily,
                     fitter: Fitter) -> str: ...
@@ -241,7 +258,7 @@ How the three contracts map onto this:
 | `validate` checks | bounds finite, `predict` returns a valid prediction at the bound midpoint and at random draws | a data contract: the observed RV is exactly `y`, no `Potential` on responses, finite logp | normalized step probabilities, `checkify` (no NaN or out-of-range index), finite gradient |
 | Context | the task's `context`; held-out trials step by step | the task's `context`, bound as `pm.Data`; held-out trials step by step | the task's precompiled `History`, built per step for held-out games |
 | Family | any | the task's family, used only to score held-out predictions | `sequential_action` |
-| Fitters | `mle` (step 1); `numpyro_nuts` later | `nuts`: `fit` builds the model on the visible rows and samples; `predict` swaps in the held-out context with `pm.set_data` and returns posterior-mean predictive probabilities of each response | `jax_mle` |
+| Fitters | `mle`, `jax_mle`, `numpyro_nuts` (steps 1 & 3) | `nuts`: `fit` builds the model on the visible rows and samples; `predict` swaps in the held-out context with `pm.set_data` and returns posterior-mean predictive probabilities of each response | `jax_mle` |
 
 `pymc_full` keeps the invariant even though the agent writes the likelihood: the agent's model is
 built and sampled on visible rows only in the worker, and only its posterior predictive
@@ -293,9 +310,23 @@ class FitResult:                     # assembled by the harness from a Fit and t
   (later) any selection rule without refitting.
 - The lockbox is a second worker job: the stored parameters are passed in, the worker skips
   fitting, and it predicts the lockbox contexts.
-- `mle` (step 1): scipy L-BFGS-B from `n_starts` uniform starts within the bounds, using
-  finite-difference gradients. A non-finite objective at a point counts as +1e10. The best start
-  must report convergence.
+- `mle` (step 1, extended in step 3): scipy L-BFGS-B from `n_starts` uniform starts within
+  `all_param_bounds` (model parameters plus family nuisance parameters), using finite-difference
+  gradients. A non-finite objective at a point counts as +1e10. The best start must report
+  convergence.
+- `jax_mle` (step 3, requires optional `jax` extra): scipy L-BFGS-B with exact automatic
+  differentiation via `jax.jit(jax.value_and_grad(...))` under scoped `jax.enable_x64()` from
+  `n_starts` uniform starts within `all_param_bounds`. Non-finite values or gradients return
+  `+1e10` with zero gradient so line search backtracks cleanly.
+- `numpyro_nuts` (step 3, requires optional `jax` extra): NumPyro NUTS (`chain_method="vectorized"`,
+  scoped `jax.enable_x64()`) with `Uniform(lo, hi)` priors over `all_param_bounds`. Enforces the
+  `auto-psych` convergence gate (`r_hat <= 1.05`, rank-normalized `bulk ESS >= 100`,
+  `divergences <= 0.1%`), with one automatic near-miss refit at `target_accept_prob = 0.95`
+  (near-miss: `r_hat <= 1.2`, `bulk ESS >= 20`, `divergences <= 2%`, derived seed). Posterior
+  draws are cached on the fitter instance during `fit()` so `predict()` returns the
+  posterior-mean predictive distribution (flat canonical array), falling back to point evaluation
+  when called with explicit point parameters and no cached draws. `Fit.params` reports posterior
+  means.
 - An untrusted fit is rejected at admission and never scored. Held-out lpd > 0 counts as
   untrusted; the open campaign once "scored" +121,409 nats this way.
 - The trust gate stops only honest models. The fitter runs in the worker beside model code,
