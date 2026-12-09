@@ -60,7 +60,7 @@ from auto_psych_harness.errors import ContractViolation, InfrastructureError
 from auto_psych_harness.families import get_family
 from auto_psych_harness.fitting import FitResult, assess
 from auto_psych_harness.ledger import Ledger
-from auto_psych_harness.modelfile import read_model_file
+from auto_psych_harness.modelfile import ModelFile, read_model_file
 from auto_psych_harness.prompts import ledger_digest, proposer_prompt, role_brief, zoo_table
 from auto_psych_harness.ranking import duplicate_of, rank
 from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
@@ -161,7 +161,7 @@ class Run:
     # -- gates -------------------------------------------------------------
 
     def _run_job(self, model_path: Path, entry_id: str, split: str, params: dict | None = None,
-                 source: bytes | None = None) -> dict:
+                 model_file: ModelFile | None = None) -> dict:
         """Run the model in a worker that gets the visible rows and the
         ``split``'s context, never its responses. Candidates get
         ``model_timeout_s``; seeds are never time-limited. Raises
@@ -172,7 +172,7 @@ class Run:
             model_path=str(model_path), contract=self.contract.name, family=self.family.name,
             fitter=self.cfg.fitter.name, fitter_options=dict(self.cfg.fitter.options),
             seed=derived_seed(self.cfg.split.seed, entry_id), train=self.data["visible"],
-            predict={split: (held_out.context, len(held_out))}, params=params, source=source,
+            predict={split: (held_out.context, len(held_out))}, params=params, model_file=model_file,
         ), timeout_s=None if entry_id.startswith(SEED_PREFIX) else self.cfg.model_timeout_s)
 
     def _held_out_loglik(self, result: dict, split: str) -> np.ndarray:
@@ -190,14 +190,14 @@ class Run:
         (``worker.py``); the held-out responses never leave this process.
         Raises ``InfrastructureError`` for failures not the model's."""
         try:
-            model_file = read_model_file(model_path)
+            model_file = read_model_file(model_path, self.contract)
         except ContractViolation as exc:
             return Evaluation(False, str(exc), "", detail=str(exc), error_type="ModelFile")
-        return replace(self._gate(model_path, entry_id, model_file.source, model_file.docstring),
-                       source=model_file.source)
+        return replace(self._gate(model_path, entry_id, model_file), source=model_file.source)
 
-    def _gate(self, model_path: Path, entry_id: str, source: bytes, hypothesis: str) -> Evaluation:
-        result = self._run_job(model_path, entry_id, "hidden", source=source)
+    def _gate(self, model_path: Path, entry_id: str, model_file: ModelFile) -> Evaluation:
+        hypothesis = model_file.docstring
+        result = self._run_job(model_path, entry_id, "hidden", model_file=model_file)
         if result["status"] == "model_failure":
             return Evaluation(False, result["reason"], hypothesis, detail=result["detail"],
                               error_type=result.get("error_type"))
@@ -371,13 +371,12 @@ class Run:
         write_json(done, ev.to_record())
         return ev
 
-    @staticmethod
-    def _unfinished(model_path: Path) -> Evaluation:
+    def _unfinished(self, model_path: Path) -> Evaluation:
         """A candidate whose evaluation began but never finished: the run
         stopped during it. The model may have killed the harness (it can find
         its pid), so it is rejected instead of being run again."""
         try:
-            model_file = read_model_file(model_path)
+            model_file = read_model_file(model_path, self.contract)
         except ContractViolation:
             model_file = None
         return Evaluation(False, UNFINISHED, model_file.docstring if model_file else "",

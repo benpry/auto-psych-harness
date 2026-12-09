@@ -76,7 +76,7 @@ import numpy as np
 from auto_psych_harness.attribution import model_failure_reason
 from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import ContractViolation, InfrastructureError
-from auto_psych_harness.modelfile import read_model_bytes
+from auto_psych_harness.modelfile import ModelFile, read_model_file
 
 PRELOAD = ["auto_psych_harness.worker", "numpy", "pandas", "scipy.optimize"]
 _CONTEXT = multiprocessing.get_context("forkserver")
@@ -99,7 +99,7 @@ class FitJob:
     train: ModelData                          # the visible rows, with responses (phase 1)
     predict: dict[str, tuple[Any, int]]       # split -> (context, number of trials), no responses (phase 2)
     params: dict[str, float] | None = None    # given: skip fitting and predict at these
-    source: bytes | None = None               # the model file's bytes, if already read
+    model_file: ModelFile | None = None       # the model file as the harness read it, if it did
 
 
 def _failure(reason: str, detail: str, error_type: str | None) -> dict:
@@ -204,10 +204,10 @@ def _real(value: Any, finite: bool = True) -> bool:
     return math.isfinite(value) or not finite
 
 
-def _well_formed(result: Any, n_visible: int) -> bool:
+def _well_formed(result: Any, n_visible: int, param_names: tuple[str, ...] | None) -> bool:
     """The exact shape of a phase-1 reply. A success has exactly ``status``,
-    ``params`` (names to finite floats), ``converged``, ``note`` and
-    ``visible`` (one float per visible trial)."""
+    ``params`` (the declared ``param_names``, each a finite float),
+    ``converged``, ``note`` and ``visible`` (one float per visible trial)."""
     if not isinstance(result, dict):
         return False
     status = result.get("status")
@@ -221,7 +221,8 @@ def _well_formed(result: Any, n_visible: int) -> bool:
         set(result) == {"status", "params", "converged", "note", "visible"}
         and status == "ok"
         and isinstance(params, dict)
-        and all(isinstance(k, str) and _real(v) for k, v in params.items())
+        and param_names is not None and sorted(params) == sorted(param_names)
+        and all(_real(v) for v in params.values())
         and isinstance(result["converged"], bool)
         and isinstance(result["note"], str)
         and isinstance(visible, list) and len(visible) == n_visible
@@ -276,13 +277,13 @@ def _recv(conn, deadline: float | None, cap: int = MAX_REPLY_BYTES) -> bytes:
     return _read_exact(conn.fileno(), size, deadline)
 
 
-def _decode(payload: bytes, n_visible: int) -> dict:
+def _decode(payload: bytes, n_visible: int, param_names: tuple[str, ...] | None) -> dict:
     """A phase-1 reply; anything malformed is the model's failure."""
     try:
         result = json.loads(payload)
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         return _failure(INVALID_RESULT, f"the result could not be parsed: {type(exc).__name__}", "InvalidResult")
-    if not _well_formed(result, n_visible):
+    if not _well_formed(result, n_visible, param_names):
         return _failure(INVALID_RESULT, f"unexpected result shape: {str(result)[:200]}", "InvalidResult")
     if result["status"] == "error":
         return _failure("the model's worker reported an error", result["detail"], "WorkerError")
@@ -328,23 +329,27 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
     ``InfrastructureError`` only if the worker fails before model code is
     loaded.
 
-    The model file's bytes are ``job.source`` or, if that is ``None``, read
-    with ``read_model_bytes`` (an unreadable file is the model's failure).
+    The model file is ``job.model_file`` or, if that is ``None``, read with
+    ``read_model_file`` (an unreadable file is the model's failure). Its
+    bytes go to the child; a fit must report exactly its declared
+    parameter names.
     The child never learns where the model file lives: the bytes are written
     into a fresh temporary directory, which becomes the child's working
     directory and is removed afterwards."""
     from auto_psych_harness.families import get_family
 
     name = Path(job.model_path).name
-    source = job.source
-    if source is None:
+    model_file = job.model_file
+    if model_file is None:
+        from auto_psych_harness.contracts import get_contract
+
         try:
-            source = read_model_bytes(Path(job.model_path))
+            model_file = read_model_file(Path(job.model_path), get_contract(job.contract))
         except ContractViolation as exc:
             return _failure(str(exc), str(exc), "ModelFile")
     workdir = Path(tempfile.mkdtemp(prefix="aph-worker-"))
-    (workdir / name).write_bytes(source)
-    child_job = replace(job, model_path=str(workdir / name), predict={}, source=None)
+    (workdir / name).write_bytes(model_file.source)
+    child_job = replace(job, model_path=str(workdir / name), predict={}, model_file=None)
     receiver, sender = _CONTEXT.Pipe(duplex=False)
     alive_receiver, alive_sender = _CONTEXT.Pipe(duplex=False)
     held_out_receiver, held_out_sender = _CONTEXT.Pipe(duplex=False)
@@ -377,7 +382,7 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
         except EOFError:
             process.join(5)
             return _failure("the model's worker process died", f"exit code {process.exitcode}", "WorkerDied")
-        result = _decode(payload, len(job.train))
+        result = _decode(payload, len(job.train), model_file.param_names)
         if result["status"] != "ok":
             return result
         family = get_family(job.family)

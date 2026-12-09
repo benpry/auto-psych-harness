@@ -4,7 +4,8 @@ The harness never trusts what sits at a workspace's model path: it may be a
 directory, a FIFO, a symbolic link (to ``/dev/zero``, say), unreadable, huge,
 or Python deep enough to overflow the parser. ``read_model_file`` accepts only
 a regular file (not a link) of at most ``MAX_MODEL_BYTES``, reads its bytes
-once without blocking, and parses them for the docstring. Every problem is a
+once without blocking, and parses them for the docstring and the declared
+parameter names. Every problem is a
 ``ContractViolation``: the model's failure, never the harness's. The same
 bytes then go to the worker and into the zoo, so what is evaluated is what is
 stored.
@@ -17,6 +18,7 @@ import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from auto_psych_harness.errors import ContractViolation
 
@@ -28,6 +30,7 @@ class ModelFile:
     name: str
     source: bytes
     docstring: str
+    param_names: tuple[str, ...] | None   # None if the file does not parse (the worker says why)
 
 
 def read_model_bytes(path: Path) -> bytes:
@@ -68,15 +71,17 @@ def read_model_bytes(path: Path) -> bytes:
     return b"".join(chunks)
 
 
-def read_model_file(path: Path) -> ModelFile:
-    """The model file at ``path`` (see the module docstring). A syntax error
-    leaves the docstring empty; the worker reports it in detail."""
+def read_model_file(path: Path, contract: Any) -> ModelFile:
+    """The model file at ``path`` (see the module docstring), with its
+    docstring and the parameter names it declares under ``contract``
+    (``contract.declared_params``). A syntax error leaves both empty; the
+    worker reports it in detail."""
     path = Path(path)
     source = read_model_bytes(path)
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return ModelFile(path.name, source, "")
+        return ModelFile(path.name, source, "", None)
     except Exception as exc:  # noqa: BLE001  (RecursionError, MemoryError, ...)
         raise ContractViolation(f"{path.name} could not be parsed ({type(exc).__name__})") from None
-    return ModelFile(path.name, source, ast.get_docstring(tree) or "")
+    return ModelFile(path.name, source, ast.get_docstring(tree) or "", contract.declared_params(tree, path.name))

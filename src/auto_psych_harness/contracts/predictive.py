@@ -4,8 +4,10 @@ A model file defines
 
 - a module docstring stating the hypothesis (recorded in the ledger and shown
   to later agents);
-- ``PARAMS``: a dict mapping each free parameter's name to finite
-  ``(low, high)`` bounds (it may be empty);
+- ``PARAMS``: a dict literal mapping each free parameter's name (an
+  identifier) to finite ``(low, high)`` bounds (it may be empty). The
+  harness reads the names from the file without running it
+  (``declared_params``), and a fit must report exactly those names;
 - ``predict(params, context)``: the response family's prediction for every
   trial in ``context`` (for ``bernoulli``, P(y = 1) per trial), where
   ``params`` maps each name in ``PARAMS`` to a float.
@@ -84,6 +86,28 @@ def load_module(path: Path) -> tuple[types.ModuleType, str]:
     return module, docstring
 
 
+PARAMS_LITERAL = ('PARAMS must be a dict literal whose keys are parameter names (identifiers), '
+                  'e.g. PARAMS = {"beta": (0.0, 10.0)}')
+
+
+def declared_params(tree: ast.Module, filename: str) -> tuple[str, ...]:
+    """The parameter names a model file declares: the keys of its last
+    top-level ``PARAMS = {...}`` dict literal. Read from the syntax tree, so
+    the harness learns them without running model code."""
+    value = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "PARAMS" for t in node.targets):
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "PARAMS":
+            value = node.value
+    if value is None:
+        raise ContractViolation(f"{filename} must define PARAMS; {PARAMS_LITERAL}")
+    if not isinstance(value, ast.Dict) or not all(
+            isinstance(k, ast.Constant) and isinstance(k.value, str) and k.value.isidentifier() for k in value.keys):
+        raise ContractViolation(f"in {filename}, {PARAMS_LITERAL}")
+    return tuple(k.value for k in value.keys)
+
+
 def _bounds(module: types.ModuleType, filename: str) -> dict[str, tuple[float, float]]:
     params = getattr(module, "PARAMS", None)
     if not isinstance(params, Mapping):
@@ -111,6 +135,10 @@ class PredictiveContract:
     model_filename = "model.py"
     fitters = ("mle",)
 
+    @staticmethod
+    def declared_params(tree: ast.Module, filename: str) -> tuple[str, ...]:
+        return declared_params(tree, filename)
+
     def prompt_fragment(self) -> str:
         return files("auto_psych_harness.contracts").joinpath("predictive.md").read_text(encoding="utf-8")
 
@@ -119,7 +147,11 @@ class PredictiveContract:
         module, docstring = load_module(path)
         if not docstring.strip():
             raise ContractViolation(f"{path.name} must start with a docstring stating the hypothesis")
+        declared = self.declared_params(ast.parse(path.read_bytes()), path.name)
         bounds = _bounds(module, path.name)
+        if list(bounds) != list(declared):
+            raise ContractViolation(f"PARAMS must not change after its dict literal: the file declares "
+                                    f"{list(declared)}, but PARAMS holds {list(bounds)} when it runs")
         if not callable(getattr(module, "predict", None)):
             raise ContractViolation(f"{path.name} must define predict(params, context)")
         model = PredictiveModel(path, docstring.strip(), bounds, module, family)

@@ -10,6 +10,7 @@ to agents, ``validate(path, data, family)`` which loads a file into a
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -28,6 +29,8 @@ class Contract(Protocol):
     fitters: tuple[str, ...]
 
     def prompt_fragment(self) -> str: ...
+
+    def declared_params(self, tree: ast.Module, filename: str) -> tuple[str, ...]: ...
 
     def validate(self, path: Path, data: ModelData, family: Any) -> LoadedModel: ...
 
