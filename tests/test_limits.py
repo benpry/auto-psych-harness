@@ -1,0 +1,312 @@
+"""Tests for structured limit/error/usage parsing and wait/retry helper (no message-text regexes)."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from auto_psych_harness.agents import AccountLimit, AgentOutcome, TokenUsage
+from auto_psych_harness.runtime.limits import (
+    parse_agy_output,
+    parse_claude_output,
+    parse_codex_output,
+    parse_opencode_output,
+    run_with_limit_retries,
+    seconds_until_reset,
+)
+
+
+def _ndjson(*events: dict) -> str:
+    return "\n".join(json.dumps(e) for e in events) + "\n"
+
+
+# ── Claude Code ────────────────────────────────────────────────────────────
+
+
+def test_claude_usage_limit_detected_from_structured_fields_even_with_subtype_success():
+    stdout = _ndjson(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": True,
+            "api_error": "usage_limit_reached",
+            "resets_at": "2026-12-09T05:00:00Z",
+            "result": "Any arbitrary wording here",
+            "total_cost_usd": 0.12,
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "cache_read_input_tokens": 500,
+                "cache_creation_input_tokens": 50,
+            },
+        }
+    )
+    outcome = parse_claude_output(stdout, "", 0)
+    assert outcome.status == "limit"
+    assert outcome.limit == AccountLimit(waitable=True, resets_at="2026-12-09T05:00:00Z")
+    assert outcome.usage == TokenUsage(
+        input_tokens=100,
+        output_tokens=20,
+        cache_read_tokens=500,
+        cache_write_tokens=50,
+        cost_usd=0.12,
+    )
+
+
+def test_claude_rate_limit_event_with_epoch_resets_at():
+    epoch = 1796800000
+    stdout = _ndjson(
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "rejected", "resetsAt": epoch},
+        },
+        {"type": "result", "subtype": "success", "is_error": True, "result": "limit"},
+    )
+    outcome = parse_claude_output(stdout, "", 0)
+    assert outcome.status == "limit"
+    assert outcome.limit is not None and outcome.limit.waitable is True
+    expected_iso = datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+    assert outcome.limit.resets_at == expected_iso
+
+
+def test_claude_billing_error_is_non_waitable_limit():
+    stdout = _ndjson(
+        {
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "api_error": "billing_error",
+            "result": "Credit balance is too low",
+        }
+    )
+    outcome = parse_claude_output(stdout, "", 1)
+    assert outcome.status == "limit"
+    assert outcome.limit == AccountLimit(waitable=False, resets_at=None)
+
+
+def test_claude_ordinary_message_discussing_limits_is_not_misclassified():
+    stdout = _ndjson(
+        {
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "text", "text": "You've hit your session limit · usage_limit_reached"}],
+                "usage": {"input_tokens": 50, "output_tokens": 10},
+            },
+        },
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "Wrote model.py mentioning usage_limit_reached in a comment.",
+            "usage": {"input_tokens": 50, "output_tokens": 10},
+        },
+    )
+    outcome = parse_claude_output(stdout, "", 0)
+    assert outcome.status == "completed"
+    assert outcome.limit is None
+    assert outcome.usage.input_tokens == 50
+
+
+def test_claude_partial_usage_recovered_from_assistant_events_without_result():
+    stdout = _ndjson(
+        {"type": "assistant", "message": {"usage": {"input_tokens": 30, "output_tokens": 5}}},
+        {"type": "assistant", "message": {"usage": {"input_tokens": 40, "output_tokens": 15}}},
+    )
+    outcome = parse_claude_output(stdout, "", 1)
+    assert outcome.status == "error"
+    assert outcome.usage.input_tokens == 70
+    assert outcome.usage.output_tokens == 20
+
+
+# ── Codex ──────────────────────────────────────────────────────────────────
+
+
+def test_codex_completed_sums_turns_and_splits_cached_input():
+    stdout = _ndjson(
+        {
+            "type": "item.completed",
+            "item": {"type": "agent_message", "text": "rate_limit_exceeded is just a string in my prose"},
+        },
+        {
+            "type": "turn.completed",
+            "usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 50},
+        },
+        {
+            "type": "turn.completed",
+            "usage": {"input_tokens": 500, "cached_input_tokens": 100, "output_tokens": 25},
+        },
+    )
+    outcome = parse_codex_output(stdout, "", 0)
+    assert outcome.status == "completed"
+    assert outcome.usage == TokenUsage(input_tokens=1000, output_tokens=75, cache_read_tokens=500)
+
+
+def test_codex_structured_rate_limit_and_quota_errors():
+    stdout_rl = _ndjson(
+        {
+            "type": "turn.failed",
+            "error": {
+                "code": "rate_limit_exceeded",
+                "status": 429,
+                "resets_at": "2026-12-09T06:00:00Z",
+                "message": "slow down",
+            },
+        }
+    )
+    out_rl = parse_codex_output(stdout_rl, "", 1)
+    assert out_rl.status == "limit"
+    assert out_rl.limit == AccountLimit(waitable=True, resets_at="2026-12-09T06:00:00Z")
+
+    stdout_quota = _ndjson(
+        {"type": "error", "code": "insufficient_quota", "message": "out of credits"}
+    )
+    out_q = parse_codex_output(stdout_quota, "", 1)
+    assert out_q.status == "limit"
+    assert out_q.limit == AccountLimit(waitable=False, resets_at=None)
+
+
+# ── Antigravity (agy) ──────────────────────────────────────────────────────
+
+
+def test_agy_completed_and_structured_limit():
+    ok_stdout = _ndjson(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "total_cost_usd": 0.04,
+            "usage": {
+                "input_tokens": 200,
+                "output_tokens": 80,
+                "cache_read_tokens": 100,
+                "cache_write_tokens": 20,
+            },
+        }
+    )
+    ok = parse_agy_output(ok_stdout, "", 0)
+    assert ok.status == "completed"
+    assert ok.usage == TokenUsage(
+        input_tokens=200, output_tokens=80, cache_read_tokens=100, cache_write_tokens=20, cost_usd=0.04
+    )
+
+    lim_stdout = _ndjson(
+        {
+            "type": "error",
+            "code": "RESOURCE_EXHAUSTED",
+            "status_code": 429,
+            "resets_at": "2026-12-09T07:00:00Z",
+            "message": "quota exceeded",
+        }
+    )
+    lim = parse_agy_output(lim_stdout, "", 1)
+    assert lim.status == "limit"
+    assert lim.limit == AccountLimit(waitable=True, resets_at="2026-12-09T07:00:00Z")
+
+
+# ── OpenCode ───────────────────────────────────────────────────────────────
+
+
+def test_opencode_completed_and_structured_429_limit():
+    ok_stdout = _ndjson(
+        {
+            "type": "step_finish",
+            "part": {
+                "tokens": {
+                    "input": 100,
+                    "output": 10,
+                    "reasoning": 5,
+                    "cache": {"read": 20, "write": 30},
+                },
+                "cost": 0.01,
+            },
+        },
+        {
+            "type": "step_finish",
+            "part": {
+                "tokens": {"input": 50, "output": 20, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                "cost": 0.02,
+            },
+        },
+    )
+    ok = parse_opencode_output(ok_stdout, "", 0)
+    assert ok.status == "completed"
+    assert ok.usage == TokenUsage(
+        input_tokens=150,
+        output_tokens=35,
+        cache_read_tokens=20,
+        cache_write_tokens=30,
+        cost_usd=pytest.approx(0.03),
+    )
+
+    lim_stdout = _ndjson(
+        {
+            "type": "error",
+            "error": {
+                "name": "APIError",
+                "data": {"statusCode": 429, "isRetryable": True, "message": "too many requests"},
+            },
+        }
+    )
+    lim = parse_opencode_output(lim_stdout, "", 1)
+    assert lim.status == "limit"
+    assert lim.limit == AccountLimit(waitable=True, resets_at=None)
+
+    auth_stdout = _ndjson(
+        {
+            "type": "error",
+            "error": {"name": "APIError", "data": {"statusCode": 401, "message": "unauthorized"}},
+        }
+    )
+    assert parse_opencode_output(auth_stdout, "", 1).status == "error"
+
+
+# ── Wait / retry helper ────────────────────────────────────────────────────
+
+
+def test_run_with_limit_retries_waits_and_succeeds():
+    base = datetime(2026, 12, 9, 4, 0, tzinfo=timezone.utc)
+    resets = (base + timedelta(seconds=120)).isoformat()
+    outcomes = iter(
+        [
+            AgentOutcome(status="limit", limit=AccountLimit(waitable=True, resets_at=resets)),
+            AgentOutcome(status="completed", usage=TokenUsage(input_tokens=10, output_tokens=5)),
+        ]
+    )
+    waits: list[float] = []
+    final = run_with_limit_retries(
+        lambda: next(outcomes),
+        max_wait_s=600.0,
+        margin_s=10.0,
+        fallback_wait_s=60.0,
+        sleep=waits.append,
+        now=lambda: base,
+    )
+    assert final.status == "completed"
+    assert waits == [pytest.approx(130.0)]
+
+
+def test_run_with_limit_retries_refuses_wait_above_max_wait_or_non_waitable():
+    base = datetime(2026, 12, 9, 4, 0, tzinfo=timezone.utc)
+    far = (base + timedelta(hours=5)).isoformat()
+    waits: list[float] = []
+    out = run_with_limit_retries(
+        lambda: AgentOutcome(status="limit", limit=AccountLimit(waitable=True, resets_at=far)),
+        max_wait_s=600.0,
+        sleep=waits.append,
+        now=lambda: base,
+    )
+    assert out.status == "limit"
+    assert waits == []
+
+    non_waitable = run_with_limit_retries(
+        lambda: AgentOutcome(status="limit", limit=AccountLimit(waitable=False, resets_at=None)),
+        max_wait_s=600.0,
+        sleep=waits.append,
+        now=lambda: base,
+    )
+    assert non_waitable.status == "limit" and non_waitable.limit.waitable is False
+    assert waits == []
+
+    assert seconds_until_reset(AccountLimit(waitable=True, resets_at=None), fallback_s=45.0) == 45.0
