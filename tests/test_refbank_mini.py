@@ -4,11 +4,15 @@ import numpy as np
 import pytest
 from pyprojroot import here
 
+from auto_psych_harness.config import AgentConfig, FitterConfig, RunConfig, SplitConfig
 from auto_psych_harness.contracts import get_contract
 from auto_psych_harness.families import get_family, nuisance
 from auto_psych_harness.fitting import get_fitter
+from auto_psych_harness import loop
+from auto_psych_harness.records import read_json
 from auto_psych_harness.split import split_groups
 from auto_psych_harness.task import load_task, model_data, reveal_steps
+from auto_psych_harness.worker import FitJob, run_job
 
 
 def _split_task_data(task):
@@ -107,3 +111,105 @@ def test_refbank_mini_message_length_negative_binomial_and_poisson():
     pois_task = RefBankMessageLengthTask(family="poisson")
     assert pois_task.family == "poisson"
     assert load_task(here("tests/tasks/refbank_mini/task.py")).name == "refbank_mini_listener"
+
+
+@pytest.mark.parametrize("fitter_name", ["mle", "jax_mle"])
+def test_refbank_message_length_runs_through_sandboxed_worker(fitter_name):
+    from tasks.refbank_mini.task import MESSAGE_LENGTH_TASK
+
+    vis_rows, hid_rows = _split_task_data(MESSAGE_LENGTH_TASK)
+    vis = model_data(MESSAGE_LENGTH_TASK, vis_rows)
+    hid_steps = reveal_steps(MESSAGE_LENGTH_TASK, hid_rows)
+    seed_path = MESSAGE_LENGTH_TASK.seed_models("predictive")["length_rep_decay"]
+
+    job = FitJob(
+        model_path=str(seed_path),
+        contract="predictive",
+        family="negative_binomial",
+        fitter=fitter_name,
+        fitter_options={"n_starts": 3},
+        seed=0,
+        train=vis,
+        predict={"hidden": hid_steps},
+    )
+    result = run_job(job, sandbox=True)
+    assert result["status"] == "ok", result
+    assert set(result["params"]) == {"a", "b", "dispersion"}
+    assert 0.0 < result["params"]["dispersion"] < 10.0
+    assert result["converged"] is True
+    assert np.isfinite(result["train_loglik"])
+    assert len(result["predictions"]["hidden"]) == len(hid_rows)
+
+    nb_fam = get_family("negative_binomial")
+    hid_y = hid_rows[MESSAGE_LENGTH_TASK.response_column].to_numpy(int)
+    hid_sizes = result["sizes"]["hidden"]
+    hid_ll = nb_fam.log_prob(hid_y, result["predictions"]["hidden"], hid_sizes, nuisance(nb_fam, result["params"]))
+    assert np.all(np.isfinite(hid_ll))
+
+    # Re-predicting at fixed fitted params (lockbox path) also accepts nuisance params.
+    fixed_job = FitJob(
+        model_path=str(seed_path),
+        contract="predictive",
+        family="negative_binomial",
+        fitter=fitter_name,
+        fitter_options={"n_starts": 3},
+        seed=0,
+        train=vis,
+        predict={"hidden": hid_steps},
+        params=result["params"],
+    )
+    fixed = run_job(fixed_job, sandbox=True)
+    assert fixed["status"] == "ok", fixed
+    assert fixed["params"] == pytest.approx(result["params"])
+    np.testing.assert_allclose(fixed["predictions"]["hidden"], result["predictions"]["hidden"])
+    assert fixed["train_loglik"] == pytest.approx(result["train_loglik"])
+
+
+@pytest.mark.parametrize("fitter_name", ["mle", "jax_mle"])
+def test_refbank_message_length_runs_end_to_end_through_loop(fitter_name, tmp_path):
+    task_dir = tmp_path / "msg_task"
+    task_dir.mkdir()
+    task_file = task_dir / "task.py"
+    task_file.write_text(
+        "from tasks.refbank_mini.task import MESSAGE_LENGTH_TASK as TASK\n",
+        encoding="utf-8",
+    )
+    cand_file = tmp_path / "const_length.py"
+    cand_file.write_text(
+        '"""Constant expected message length across all trials."""\n'
+        "import numpy as np\n"
+        'PARAMS = {"a": (-1.0, 4.0)}\n'
+        "def predict(params, context):\n"
+        '    n = len(context["rep_num"])\n'
+        '    if any(type(v).__module__.startswith("jax") for v in params.values()):\n'
+        "        import jax.numpy as jnp\n"
+        '        return jnp.full(n, jnp.exp(params["a"]))\n'
+        '    return np.full(n, np.exp(params["a"]))\n',
+        encoding="utf-8",
+    )
+    cfg = RunConfig(
+        label="exploratory",
+        run_dir=tmp_path / f"run_{fitter_name}",
+        task=task_file,
+        contract="predictive",
+        fitter=FitterConfig(name=fitter_name, options={"n_starts": 3}),
+        agent=AgentConfig(
+            backend="stub",
+            options={"proposals": {"round_001/slot_0": str(cand_file)}},
+        ),
+        rounds=1,
+        slots=1,
+        split=SplitConfig(seed=0, lockbox_seed=0),
+        sandbox=True,
+    )
+    summary = loop.run(cfg)
+    assert summary["selected"] == "seed__length_rep_decay"
+    assert set(summary["lockbox"]) == {"seed__length_rep_decay", "round_001__slot_0"}
+    for entry_id, lb in summary["lockbox"].items():
+        assert lb["error"] is None, f"{entry_id}: {lb}"
+        assert np.isfinite(lb["score"])
+        fit_rec = read_json(cfg.run_dir / "zoo" / entry_id / "fit.json")
+        assert "dispersion" in fit_rec["params"]
+        assert 0.0 < fit_rec["params"]["dispersion"] < 10.0
+        assert np.isfinite(fit_rec["train_loglik"])
+        assert np.all(np.isfinite(fit_rec["heldout_pointwise"]))

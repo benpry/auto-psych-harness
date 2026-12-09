@@ -187,6 +187,31 @@ def test_codex_structured_rate_limit_and_quota_errors():
     assert out_q.limit == AccountLimit(waitable=False, resets_at=None)
 
 
+def test_codex_transient_error_before_turn_completed_succeeds_but_terminal_fails():
+    transient = _ndjson(
+        {"type": "error", "code": "rate_limit_exceeded", "status": 429, "message": "retrying"},
+        {"type": "turn.completed", "usage": {"input_tokens": 120, "cached_input_tokens": 20, "output_tokens": 30}},
+    )
+    ok = parse_codex_output(transient, "", 0)
+    assert ok.status == "completed"
+    assert ok.limit is None
+    assert ok.usage == TokenUsage(input_tokens=100, output_tokens=30, cache_read_tokens=20)
+
+    # Non-zero exit still fails even if a turn completed earlier.
+    assert parse_codex_output(transient, "", 1).status == "limit"
+
+    # Terminal error after turn.completed still fails even with returncode == 0.
+    terminal = _ndjson(
+        {"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 10}},
+        {"type": "turn.failed", "error": {"code": "rate_limit_exceeded", "status": 429, "message": "limit"}},
+    )
+    assert parse_codex_output(terminal, "", 0).status == "limit"
+
+    # Error with no completion following still fails even with returncode == 0.
+    only_err = _ndjson({"type": "error", "message": "boom"})
+    assert parse_codex_output(only_err, "", 0).status == "error"
+
+
 # ── Antigravity (agy) ──────────────────────────────────────────────────────
 
 
@@ -223,6 +248,44 @@ def test_agy_completed_and_structured_limit():
     lim = parse_agy_output(lim_stdout, "", 1)
     assert lim.status == "limit"
     assert lim.limit == AccountLimit(waitable=True, resets_at="2026-12-09T07:00:00Z")
+
+
+def test_agy_transient_error_before_success_result_succeeds_but_terminal_fails():
+    transient_result = _ndjson(
+        {"type": "error", "code": "RESOURCE_EXHAUSTED", "status_code": 429, "message": "retrying"},
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "usage": {"input_tokens": 80, "output_tokens": 20},
+        },
+    )
+    ok = parse_agy_output(transient_result, "", 0)
+    assert ok.status == "completed"
+    assert ok.limit is None
+    assert ok.usage.input_tokens == 80
+
+    # Transient error followed by final assistant output without a terminal error also succeeds.
+    transient_assistant = _ndjson(
+        {"type": "error", "message": "temporary glitch"},
+        {"type": "assistant", "message": {"usage": {"input_tokens": 40, "output_tokens": 10}}},
+    )
+    ok_a = parse_agy_output(transient_assistant, "", 0)
+    assert ok_a.status == "completed"
+    assert ok_a.usage.input_tokens == 40
+
+    # Non-zero exit still fails.
+    assert parse_agy_output(transient_result, "", 1).status == "limit"
+
+    # Error after result is terminal and still fails even with returncode == 0.
+    terminal = _ndjson(
+        {"type": "result", "subtype": "success", "is_error": False, "usage": {"input_tokens": 10, "output_tokens": 5}},
+        {"type": "error", "code": "RESOURCE_EXHAUSTED", "status_code": 429, "message": "fatal"},
+    )
+    assert parse_agy_output(terminal, "", 0).status == "limit"
+
+    # Error alone without completion fails even with returncode == 0.
+    assert parse_agy_output(lim_stdout, "", 0).status == "limit"
 
 
 # ── OpenCode ───────────────────────────────────────────────────────────────
@@ -280,6 +343,54 @@ def test_opencode_completed_and_structured_429_limit():
         }
     )
     assert parse_opencode_output(auth_stdout, "", 1).status == "error"
+
+
+def test_opencode_transient_error_before_step_finish_succeeds_but_terminal_fails():
+    transient = _ndjson(
+        {
+            "type": "error",
+            "error": {
+                "name": "APIError",
+                "data": {"statusCode": 429, "isRetryable": True, "message": "retrying"},
+            },
+        },
+        {
+            "type": "step_finish",
+            "part": {
+                "tokens": {"input": 60, "output": 15, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                "cost": 0.01,
+            },
+        },
+    )
+    ok = parse_opencode_output(transient, "", 0)
+    assert ok.status == "completed"
+    assert ok.limit is None
+    assert ok.usage.input_tokens == 60
+
+    # Non-zero exit still fails.
+    assert parse_opencode_output(transient, "", 1).status == "limit"
+
+    # Terminal error after step_finish still fails even with returncode == 0.
+    terminal = _ndjson(
+        {
+            "type": "step_finish",
+            "part": {
+                "tokens": {"input": 60, "output": 15, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                "cost": 0.01,
+            },
+        },
+        {
+            "type": "error",
+            "error": {
+                "name": "APIError",
+                "data": {"statusCode": 429, "isRetryable": True, "message": "fatal"},
+            },
+        },
+    )
+    assert parse_opencode_output(terminal, "", 0).status == "limit"
+
+    # Error alone without completion fails even with returncode == 0.
+    assert parse_opencode_output(auth_stdout, "", 0).status == "error"
 
 
 # ── Wait / retry helper ────────────────────────────────────────────────────

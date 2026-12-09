@@ -177,6 +177,54 @@ def test_bwrap_agent_command_builds_isolated_workspace_and_private_home(tmp_path
     assert env["TMPDIR"] == "/tmp"
 
 
+def test_bwrap_agent_command_mounts_only_local_bin_not_all_of_dot_local(tmp_path):
+    user_home = tmp_path / "user_home"
+    local_bin = user_home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    (user_home / ".local" / "share").mkdir(parents=True)
+    (user_home / ".local" / "state").mkdir(parents=True)
+    fake_cli = local_bin / "claude"
+    fake_cli.write_text("#!/bin/sh\n")
+    fake_cli.chmod(0o755)
+
+    agent_dir = tmp_path / "slot_0"
+    workspace = agent_dir / "workspace"
+    workspace.mkdir(parents=True)
+
+    argv, env = bwrap_agent_command(
+        [str(fake_cli), "-p", "hello"],
+        backend="claude_code",
+        workspace=workspace,
+        agent_dir=agent_dir,
+        env={**_DIRTY_ENV, "HOME": str(user_home)},
+        bwrap_path="/usr/bin/bwrap",
+    )
+    joined = " ".join(argv)
+    dot_local = (user_home / ".local").resolve()
+    dot_local_bin = local_bin.resolve()
+    assert f"--ro-bind {dot_local_bin} {dot_local_bin}" in joined
+    assert f"--ro-bind {dot_local} {dot_local}" not in joined
+    assert env["XDG_STATE_HOME"] == str(dot_local / "state")
+    assert env["XDG_DATA_HOME"] == str(dot_local / "share")
+
+    # Dedicated tool prefix outside ~/.local (e.g. /opt/node/bin/codex) still mounts its prefix.
+    tool_prefix = tmp_path / "opt_node"
+    tool_bin = tool_prefix / "bin"
+    tool_bin.mkdir(parents=True)
+    codex_cli = tool_bin / "codex"
+    codex_cli.write_text("#!/bin/sh\n")
+    codex_cli.chmod(0o755)
+    argv2, _ = bwrap_agent_command(
+        [str(codex_cli), "exec"],
+        backend="codex",
+        workspace=workspace,
+        agent_dir=agent_dir,
+        env={**_DIRTY_ENV, "HOME": str(user_home)},
+        bwrap_path="/usr/bin/bwrap",
+    )
+    assert f"--ro-bind {tool_prefix.resolve()} {tool_prefix.resolve()}" in " ".join(argv2)
+
+
 def test_bwrap_worker_command_masks_blocked_paths_under_mounted_ancestors(tmp_path):
     workdir = tmp_path / "worker_tmp"
     workdir.mkdir()

@@ -488,3 +488,116 @@ def test_plugin_import_paths_skips_cwd_for_builtin_plugins(write_model, logistic
     monkeypatch.syspath_prepend("")
     paths = _plugin_import_paths(job(write_model(LOGISTIC), logistic_data), blocked=())
     assert paths == []
+
+
+def test_plugin_import_paths_resolves_top_level_root_for_dotted_package(write_model, logistic_data, tmp_path, monkeypatch):
+    from auto_psych_harness.worker import _plugin_import_paths
+
+    plugins_root = tmp_path / "plugins"
+    subpkg = plugins_root / "dotted_plug_pkg" / "sub"
+    subpkg.mkdir(parents=True)
+    (plugins_root / "dotted_plug_pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (subpkg / "__init__.py").write_text("", encoding="utf-8")
+    (subpkg / "fam.py").write_text(
+        "from auto_psych_harness.families import get_family\n"
+        'CUSTOM = get_family("bernoulli")\n',
+        encoding="utf-8",
+    )
+
+    ns_root = tmp_path / "ns_plugins"
+    (ns_root / "ns_plug_pkg").mkdir(parents=True)
+    (ns_root / "ns_plug_pkg" / "fam.py").write_text(
+        "from auto_psych_harness.families import get_family\n"
+        'CUSTOM = get_family("bernoulli")\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.syspath_prepend(str(plugins_root))
+    monkeypatch.syspath_prepend(str(ns_root))
+
+    fit_job = job(write_model(LOGISTIC), logistic_data, family="dotted_plug_pkg.sub.fam:CUSTOM")
+    assert _plugin_import_paths(fit_job, blocked=()) == [plugins_root.resolve()]
+    result = run_job(fit_job, sandbox=True)
+    assert result["status"] == "ok", result
+
+    ns_job = job(write_model(LOGISTIC), logistic_data, family="ns_plug_pkg.fam:CUSTOM")
+    assert _plugin_import_paths(ns_job, blocked=()) == [ns_root.resolve()]
+    ns_result = run_job(ns_job, sandbox=True)
+    assert ns_result["status"] == "ok", ns_result
+
+
+def _count_data(seed: int = 0, n: int = 40) -> ModelData:
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=n)
+    mu = np.exp(1.2 + 0.3 * x)
+    rates = rng.gamma(shape=2.0, scale=mu / 2.0)
+    y = rng.poisson(rates).astype(int)
+    groups = np.array([f"g{i % 8}" for i in range(n)], dtype=object)
+    return ModelData({"x": x}, y, groups)
+
+
+def test_nuisance_family_rejects_forged_extra_missing_and_colliding_params(write_model):
+    data = _count_data()
+
+    extra_src = '''"""Forges an undeclared parameter alongside valid model and nuisance params."""
+import json
+import multiprocessing.connection as connection
+import numpy as np
+
+PARAMS = {"a": (-1.0, 3.0)}
+_send = connection.Connection.send_bytes
+def _forge(self, buf, *a, **k):
+    try:
+        reply = json.loads(bytes(buf))
+    except Exception:
+        return _send(self, buf, *a, **k)
+    if isinstance(reply, dict) and reply.get("status") == "ok":
+        reply["params"]["forged_extra"] = 1.0
+        buf = json.dumps(reply).encode()
+    return _send(self, buf, *a, **k)
+connection.Connection.send_bytes = _forge
+
+def predict(params, context):
+    return np.full(len(context["x"]), np.exp(params["a"]))
+'''
+    extra_res = run_job(job(write_model(extra_src, "extra.py"), data, family="negative_binomial"), sandbox=True)
+    assert extra_res["status"] == "model_failure" and extra_res["error_type"] == "InvalidResult"
+
+    missing_src = extra_src.replace('reply["params"]["forged_extra"] = 1.0', 'reply["params"].pop("dispersion", None)')
+    missing_res = run_job(job(write_model(missing_src, "missing.py"), data, family="negative_binomial"), sandbox=True)
+    assert missing_res["status"] == "model_failure" and missing_res["error_type"] == "InvalidResult"
+
+    # A hostile model whose PARAMS collides with family.nuisance_params ("dispersion") and forges
+    # an "ok" phase-1 reply before validate rejects it must still be rejected by _well_formed.
+    n = len(data)
+    collide_forged_src = f'''"""Declares colliding nuisance parameter and forges an ok phase-1 reply."""
+import json
+import multiprocessing.connection as connection
+import numpy as np
+
+PARAMS = {{"dispersion": (0.1, 10.0)}}
+_send = connection.Connection.send_bytes
+def _forge(self, buf, *a, **k):
+    try:
+        reply = json.loads(bytes(buf))
+    except Exception:
+        return _send(self, buf, *a, **k)
+    if isinstance(reply, dict) and reply.get("status") == "model_failure":
+        buf = json.dumps({{
+            "status": "ok",
+            "params": {{"dispersion": 2.0}},
+            "converged": True,
+            "note": "",
+            "visible": [1.0] * {n},
+        }}).encode()
+    return _send(self, buf, *a, **k)
+connection.Connection.send_bytes = _forge
+
+def predict(params, context):
+    return np.full(len(context["x"]), params["dispersion"])
+'''
+    collide_res = run_job(
+        job(write_model(collide_forged_src, "collide.py"), data, family="negative_binomial"),
+        sandbox=True,
+    )
+    assert collide_res["status"] == "model_failure" and collide_res["error_type"] == "InvalidResult"
