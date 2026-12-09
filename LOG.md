@@ -17,8 +17,9 @@ Lessons learned while building the harness. Newest last.
   in every completed round, and makes "resume gives the same result" testable with stubs.
 - **pandas 3 is current.** `read_json(..., convert_dates=False)` is deprecated; `dtype=False` alone
   keeps values exactly as stored.
-- **A toy split with 40 groups gives only 8 hidden groups.** Clustered SEs of gaps are wide
-  (the true model leads the 1-feature seed by about 15 ± 11 nats). That is fine for a fixture but
+- **A toy split with 40 groups gives only 6 hidden groups** (8 under the first, unhashed split,
+  where the true model led the 1-feature seed by about 15 ± 11 nats). Clustered SEs of gaps are
+  wide. That is fine for a fixture but
   is a reminder that the number of groups, not trials, sets the power of the ranking.
 
 ## 2026-12-08: step 1 review fixes
@@ -104,3 +105,28 @@ Lessons learned while building the harness. Newest last.
 - **Process groups stop honest models only.** A double fork plus `setsid` escapes `killpg`, and
   model code can patch `os.killpg`. Likewise a `converged` flag computed beside model code can be
   forged. Document such limits next to the claim; the step-2 PID namespace is the real guarantee.
+
+## 2026-12-08: fourth review (model files, harness killers, causal reveal, sizes)
+
+- **Every harness-side read of an agent-written path is an attack surface.** A directory, a
+  mode-000 file, a FIFO, a link to `/dev/zero` or a 2 MB deep expression crashed or hung the gates,
+  and every resume repeated it. `lstat`, require a regular file under a cap, open with
+  `O_NOFOLLOW | O_NONBLOCK`, read once, and pass those bytes everywhere (worker, zoo, repair), so
+  the evaluated file is the stored file.
+- **A model can kill the harness, so resume must not re-run it blindly.** Write a marker before
+  each evaluation; a marker without a finished result means the run died there, and the candidate
+  is rejected. Record the rejection so later resumes do not re-evaluate it. The repair call can
+  inherit the same file and kill the harness once more, so expect one extra resume per attempt.
+- **A held-out split predicted in one batch leaks through history-carrying contexts.** If trial
+  t + 1's context holds y_t, a model looks it up (−3.1 nats vs. chance −27.7 on 40 fair flips).
+  Reveal held-out trials step by step (each group's t-th trial per step, contexts built by the
+  harness from earlier steps only); round trips equal the longest group.
+- **Separate "one trial" from "one number".** Families now give each trial's prediction size from
+  the trusted context, and every reply is checked against those sizes; a stub family with
+  varying option sets keeps that path tested before any real categorical family exists.
+- **Read parameter names from the file, not from the model's report.** The harness parses
+  `PARAMS`'s literal keys; a fit with any other names is invalid, so a model cannot write text
+  into zoo tables through its parameter names.
+- **A test for a cleanup line needs a case only that line covers.** Timeouts kill the process
+  group twice (explicitly and in `finally`), so only a job that returns normally while leaving a
+  subprocess behind fails when the `finally` kill is removed.

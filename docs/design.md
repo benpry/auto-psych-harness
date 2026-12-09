@@ -17,49 +17,82 @@ are designs only.
 ```python
 @dataclass(frozen=True)
 class ModelData:          # one split, as models and fitters see it
-    context: Any          # Task.context(rows): whatever the task's models read
+    context: Any          # Task.context(rows, history): whatever the task's models read
     y: np.ndarray         # the response column, one entry per trial
     groups: np.ndarray    # the grouping unit of each trial, as strings
 ```
 
 The harness builds a `ModelData` for each split. A fitter never sees the data table, only these.
 
-## The invariant: model code never holds a held-out response
+## The invariant: what a model may see when it predicts a held-out trial
 
-No process that executes model code ever holds a held-out response. Every protocol below is
-shaped by this rule, and every new contract and fitter must keep it.
+When model code predicts a held-out trial, it has seen exactly:
 
-- The harness process loads no model code. It holds the data, splits it, and scores.
+- the visible data, responses included;
+- the contexts of held-out trials at the same or an earlier step (see below), which the task
+  built from the held-out responses of earlier steps of their own groups;
+- nothing else: never the response of that trial, of a trial at the same step, or of a later
+  one, and nothing the model wrote earlier that depended on them.
+
+Every protocol below is shaped by this rule, and every new contract and fitter must keep it.
+
+- The harness process loads no model code. It holds the data, splits it, builds every
+  context from the task (never from model code), and scores.
 - For each evaluation it starts a **model worker** (`worker.py`): a child process started by a
   fork server, so it shares none of the harness's memory. The worker works in two phases.
-  - **Phase 1 (visible).** The worker gets the model file, the plug-in names and the visible
-    `ModelData` with its responses, and nothing held out. It runs `Contract.validate`,
-    `Fitter.fit` and `Fitter.predict` on the visible rows, and replies in JSON: the
-    parameters, convergence, the fitter's note and the visible predictions, or the model's
-    error. Phase 1 is the only phase whose text may reach agents.
-  - **Phase 2 (held out).** Only after phase 1's reply does the harness send the hidden (or,
-    at the end, lockbox) **context only**, with no `y` and no groups. The worker replies with
-    numbers only: one float64 per trial, in a binary message of the exact expected size.
-    Any failure, malformed reply or timeout in phase 2 rejects the candidate with one fixed
-    reason ("the model failed while predicting held-out trials").
+  - **Phase 1 (visible, batch).** The worker gets the model file, the plug-in names and the
+    visible `ModelData` with its responses, and nothing held out. It runs
+    `Contract.validate`, `Fitter.fit` and `Fitter.predict` on the visible rows, and replies in
+    JSON: the parameters (exactly the names the file declares), convergence, the fitter's note
+    and the visible predictions, or the model's error. Phase 1 is the only phase whose text
+    may reach agents.
+  - **Phase 2 (held out, step by step).** Only after phase 1's reply does the harness reveal
+    the hidden (or, at the end, lockbox) split, in the causal order of `task.reveal_steps`.
+    Step t holds every held-out group's t-th trial by the task's `order_column` (a task with
+    no order has one step). The harness sends step t's contexts, built with the responses of
+    steps before t as history, and reads the predictions for step t before it sends step
+    t + 1, whose contexts may hold step t's responses. Steps are batched across groups, so
+    round trips equal the most trials any group has. The worker replies with numbers only:
+    exactly the float64 values `family.prediction_sizes` gives for the step's trials, in a
+    binary message of that size. Any failure, malformed reply or timeout in phase 2 rejects
+    the candidate with one fixed reason ("the model failed while predicting held-out
+    trials").
 - The harness computes the in-sample log-lik from the visible predictions and responses, so
   the model cannot forge it. It checks the held-out predictions with `family.check_prediction`
   and scores them with `family.log_prob` against the held-out responses. It reads replies as
-  JSON of an exact shape (parameters must be finite floats) or as raw floats, never unpickles
-  them (the model controls the worker and could send objects that run code when unpickled),
-  and reads them against the deadline with a size cap.
+  JSON of an exact shape (declared parameter names, finite floats) or as raw floats, never
+  unpickles them (the model controls the worker and could send objects that run code when
+  unpickled), and reads them against the deadline with a size cap (for phase 1, 256 KiB plus
+  40 bytes per visible prediction value).
+
+Why step by step: if a trial's context carries its group's earlier responses (RefBank games,
+think-aloud histories), trial t + 1's context holds y_t, and a model given a whole split at
+once can look it up. `tests/tasks/coin_flips` (fair flips, each context holding its game's
+history) and `tests/models/reads_next_history.py` show it: predicted in one batch, the model
+scored −3.1 nats on 40 held-out flips where chance is −27.7; revealed step by step it is held
+to chance.
 
 A second rule follows: **no text made by model code that has seen a held-out context reaches
 an agent.** Before the two phases, a model could spell hidden `x` values into an exception's
 class name (which reached the repair prompt) or into forged parameter names and notes (which
 reached the zoo table). In RefBank, contexts carry earlier responses in the same game, so that
 channel would leak responses too. `tests/test_loop.py` runs three such adversaries and scans
-every prompt and workspace for hidden values embedded in any string. Step 1 assumes each
-family predicts one number per trial; a family with richer predictions needs a size per trial
-in the phase-2 format.
+every prompt and workspace for hidden values embedded in any string.
+
+**What agents do learn from held-out data.** Agents see these, and nothing else, derived from
+hidden responses:
+
+- each zoo entry's summed hidden log-lik, its gap to the best and the gap's clustered SE (the
+  zoo table);
+- whether each candidate was admitted or rejected, and the fixed rejection reasons that
+  depend on held-out scores ("the held-out log-likelihood is not finite", "a held-out
+  log-probability is above 0", "the model failed while predicting held-out trials");
+- for a duplicate, the id of the zoo entry it duplicates.
+
+Lockbox scores reach no agent.
 
 A reviewer's adversarial model walked the stack to the held-out `y` and scored a held-out
-log-lik of −2e-10 before this rule existed. `tests/models/adversary.py`, which searches the
+log-lik of −2e-10 before the worker existed. `tests/models/adversary.py`, which searches the
 stack, `gc` objects and module globals, is now held to chance. The rule covers memory only; the
 step-2 sandbox adds filesystem and network isolation around the worker, which also closes
 the disk as a channel (phase-2 code could write held-out contexts to a file an agent later
@@ -72,10 +105,11 @@ class Task(Protocol):
     name: str
     group_column: str      # the unit for splits and clustered SEs (stimulus, game, problem)
     response_column: str   # what the models predict
+    order_column: str | None  # the order of trials within a group; None if they are independent
     family: str            # the ResponseFamily of response_column
     lenses: Sequence[str]  # optional exploration prompts for explore slots
     def load_data(self) -> pd.DataFrame: ...
-    def context(self, rows: pd.DataFrame) -> Any: ...
+    def context(self, rows: pd.DataFrame, history: pd.DataFrame) -> Any: ...
     def description(self) -> str: ...                     # markdown: the task as participants saw it
     def seed_models(self, contract: str) -> dict[str, Path]: ...
     def simulate(self, model: LoadedModel, params: Mapping[str, float],
@@ -93,10 +127,15 @@ class Task(Protocol):
   - The lockbox test hashes with a fixed `lockbox_seed` (default 0), so replicate runs that
     differ only in `seed` share one lockbox and reshuffle only visible vs. hidden
     (think-aloud's rule).
-- **`context(rows)`** gives models everything they may read about those trials. It must not
-  contain the response of any trial it is asked to predict. It may contain earlier responses
-  within the same group (a game's history), because a group is never split.
-  It is called once per split.
+- **`context(rows, history)`** gives models everything they may read about `rows`, which come
+  without their responses. `history` holds rows with responses; a trial's context may use those
+  of its own group that come before it by `order_column` (a game's history), because a group
+  is never split, and never its own response or a later one.
+  - For the visible split it is called once (`rows` are all visible trials, `history` the same
+    rows with responses; the task picks each trial's earlier ones).
+  - For a held-out split it is called once per step (`reveal_steps`): `rows` are each group's
+    t-th trials and `history` holds exactly the earlier steps. The harness builds these
+    contexts; model code never does.
 - **`seed_models(contract)`** returns literature models written for the named contract; a
   task can offer seeds for several contracts.
 - **`simulate`** draws a synthetic dataset with the real data's design from a model at given
@@ -112,9 +151,14 @@ task is plain attributes.
 ```python
 class ResponseFamily(Protocol):
     name: str
-    def check_prediction(self, prediction: Any, n: int) -> Any: ...   # raises ContractViolation
-    def log_prob(self, y: np.ndarray, prediction: Any) -> np.ndarray: ... # pointwise, length n
-    def sample(self, prediction: Any, rng: np.random.Generator) -> np.ndarray: ...
+    nuisance_params: tuple[str, ...]          # fitted alongside the model's own; none yet
+    def prediction_sizes(self, context: Any, n: int) -> np.ndarray: ...  # numbers per trial
+    def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray: ...
+        # the flat canonical form (sizes.sum() floats, trial after trial); raises ContractViolation
+    def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
+                 nuisance: Mapping[str, float]) -> np.ndarray: ...  # pointwise, length n
+    def sample(self, prediction: np.ndarray, sizes: np.ndarray,
+               rng: np.random.Generator) -> np.ndarray: ...
 ```
 
 The family turns a model's prediction into a likelihood. Under the default contract the agent
@@ -122,15 +166,23 @@ writes the prediction and the harness owns the likelihood, so "likelihood hackin
 possible and no data-contract gate is needed. `check_prediction` is the family's half of the
 contract: `bernoulli` needs a finite array of n probabilities in [0, 1].
 
+A prediction may hold a different number of values on each trial. The harness computes each
+trial's size from the trusted context with `prediction_sizes` (1 for `bernoulli`; the option
+set's size for `categorical_varying`) and checks that every reply carries exactly that many
+values. `check_prediction` must accept its own flat output, which is how the harness re-checks
+worker replies. A family a task brings is named `module:attribute`; `tests/stub_family.py`
+(a probability vector over a varying option set) exercises variable sizes.
+
 *Planned:*
 - `categorical_varying`: a list of n probability vectors, each the length of its trial's
   option set, with y the chosen option's index in that set.
 - `poisson` and `negative_binomial` for counts.
 - `sequential_action`: see `sequential_step` below.
 
-Families with nuisance parameters (negative-binomial dispersion, a lapse) will declare them as
-`nuisance_params: dict[str, tuple[float, float]]`, fitted alongside the model's own. Step 1 has
-none, so the field does not exist yet. Each new family gets a simulate-and-refit test.
+Families with nuisance parameters (negative-binomial dispersion, a lapse) declare their names in
+`nuisance_params`, and `log_prob` receives their fitted values. How they get bounds and are
+fitted alongside the model's own is not designed yet: step 1's only family has none. Each new
+family gets a simulate-and-refit test.
 
 ## Contract (decision 2: a plug-in per run)
 
@@ -158,8 +210,9 @@ class LoadedModel(Protocol):          # what a Fitter consumes; its shape is the
   report: parameters, in-sample log-lik, and parameters at a bound.
   - Agents run it from their workspace with `auto-psych-harness check-model --workspace .`, in
     their own process, which holds visible data only.
-  - The admission gate runs the same checks, so a model that passes `check_model` fails
-    admission only on its fit or as a duplicate.
+  - The admission gate runs the same checks, so a model that passes `check_model` can still be
+    rejected only for what `check_model` cannot see: an untrusted fit on held-out data, a
+    duplicate, exceeding `model_timeout_s`, or any failure while predicting held-out trials.
 - **`fitters`** is checked against the run config at load time, so a run cannot pair a PyMC
   contract with an MLE fitter.
 
@@ -171,10 +224,10 @@ How the three contracts map onto this:
 
 | | `predictive` (default, step 1) | `pymc_full` (*planned*) | `sequential_step` (*planned*) |
 |---|---|---|---|
-| Model file defines | `PARAMS = {name: (low, high)}`, `predict(params, context)`, docstring | `build_model(data) -> pm.Model` with an observed `y`, priors, docstring | `PARAM_NAMES/BOUNDS/INITIAL_PARAMS`, `step_prob(step, values, params, tables)` and optional hooks |
+| Model file defines | `PARAMS = {name: (low, high)}` as a dict literal (the harness reads the names without running the file), `predict(params, context)`, docstring | `build_model(data) -> pm.Model` with an observed `y`, priors, docstring | `PARAM_NAMES/BOUNDS/INITIAL_PARAMS`, `step_prob(step, values, params, tables)` and optional hooks |
 | Who owns the likelihood | the harness: `family.log_prob(y, predict(...))` | the agent, for fitting on visible rows; held-out scoring is the harness's | the harness: lapse mixture over legal actions, latent filter |
 | `validate` checks | bounds finite, `predict` returns a valid prediction at the bound midpoint and at random draws | a data contract: the observed RV is exactly `y`, no `Potential` on responses, finite logp | normalized step probabilities, `checkify` (no NaN or out-of-range index), finite gradient |
-| Context | the task's `context` | the task's `context`, bound as `pm.Data` | the task's precompiled `History` |
+| Context | the task's `context`; held-out trials step by step | the task's `context`, bound as `pm.Data`; held-out trials step by step | the task's precompiled `History`, built per step for held-out games |
 | Family | any | the task's family, used only to score held-out predictions | `sequential_action` |
 | Fitters | `mle` (step 1); `numpyro_nuts` later | `nuts`: `fit` builds the model on the visible rows and samples; `predict` swaps in the held-out context with `pm.set_data` and returns posterior-mean predictive probabilities of each response | `jax_mle` |
 
@@ -182,6 +235,15 @@ How the three contracts map onto this:
 built and sampled on visible rows only in the worker, and only its posterior predictive
 probabilities for held-out contexts come back. The harness scores them. PSIS-LOO on visible rows
 remains available as a diagnostic, not as the ranking score.
+
+**`sequential_step` under causal reveal.** Think-aloud scores a whole history at once: a latent
+filter runs over a game's steps, and step t's probability conditions on the actions before t.
+Held out, that history must arrive step by step: the task precompiles each step's `History`
+from earlier steps only, the worker predicts step t's legal-action probabilities, and only then
+does the harness send step t + 1 with step t's action in its history. The filter state may
+live in the worker between steps, because it holds only responses already revealed. A
+precompiled `History` covering a whole held-out game must never be sent at once. Visible games
+can still be fitted in one batch with `jax_mle`, as now.
 
 ## Fitter
 
@@ -316,6 +378,7 @@ rotation by round.
   rounds/round_002/
     slot_1/prompt.md        the full prompt of this agent call
     slot_1/agent.json       AgentOutcome (boundary: the agent is not rerun)
+    slot_1/evaluating.json  written before the gates run
     slot_1/evaluation.json  gate outcome
     slot_1/workspace/       the agent's directory: model.py, data/visible.jsonl,
                             data/visible_model_data.pkl, zoo/<entry_id>.py, TASK.md,
@@ -337,6 +400,12 @@ rotation by round.
   - For an unfinished round, the harness drops that round's zoo entries and ledger lines, then
     redoes it. A slot whose `agent.json` exists reuses its workspace instead of calling the
     agent again.
+  - A slot with `evaluating.json` but no finished `evaluation.json` stopped mid-evaluation. The
+    model may have killed the harness (it can find the harness's pid with `ps`), so it is
+    rejected ("the model's evaluation did not finish") instead of being run again, and stays
+    rejected on later resumes. Only an `InfrastructureError` clears the marker. The cost: a
+    candidate whose evaluation the user interrupts (Ctrl-C) is rejected too. Seeds, which are
+    trusted, carry no marker.
   - The zoo and ledger are append-only except for an unfinished round's entries.
 - **Lockbox.** It is scored only when `final/lockbox.json` is absent. Selection is written
   first and never reads lockbox scores. Each entry is scored at the parameters it was ranked
@@ -366,7 +435,7 @@ deterministically.
 
 | | Example | Result |
 |---|---|---|
-| Model failure | anything that goes wrong in the model worker after its handshake: an exception (including `ContractViolation`, `KeyboardInterrupt`, errors inside numpy called from the model), a model file that is not UTF-8, the worker dying (exit, signal, out of memory), not delivering a whole reply within `model_timeout_s` (a reply that stalls midway included), a reply announced as larger than the cap, a phase-1 reply that is not JSON of the exact shape (numbers that are not finite floats, or nesting too deep to parse), a reported `error` (which the model could forge), any phase-2 failure; also invalid held-out predictions, an untrusted fit, a duplicate, no file written, agent timeout | the candidate is rejected with a generic reason |
+| Model failure | anything that goes wrong in the model worker after its handshake: an exception (including `ContractViolation`, `KeyboardInterrupt`, errors inside numpy called from the model), a model file the harness cannot take (a directory, FIFO, symbolic link, unreadable or larger than 1 MiB file, one too deep to parse, not UTF-8, or `PARAMS` that is not a dict literal), the worker dying (exit, signal, out of memory), not delivering a whole reply within `model_timeout_s` (a reply that stalls midway included), a reply announced as larger than the cap, a phase-1 reply that is not JSON of the exact shape (parameter names other than the declared ones, numbers that are not finite floats, the wrong number of visible values, or nesting too deep to parse), a reported `error` (which the model could forge), any phase-2 failure, an evaluation a stopped run left unfinished; also invalid held-out predictions, an untrusted fit, a duplicate, no file written, agent timeout | the candidate is rejected with a generic reason |
 | Infrastructure failure | a model worker that fails to start or to hand-shake (before model code is loaded), every seed failing with the same exception type, `AgentOutcome.status` of `limit` or `error` | `InfrastructureError` is raised; the round is not recorded and reruns on resume |
 
 Seeds are trusted code, so if every seed fails with the same exception type (a `KeyError` from
@@ -379,6 +448,14 @@ fitter, and sends `ready`. Model code cannot forge that message because it has n
 So a failure before `ready` is the harness's, and any failure after it is attributed to the model.
 A harness bug that strikes after the handshake would reject every model alike; the seed rule
 above is the backstop that turns that into an infrastructure error.
+
+**Model files are read once, by `modelfile.py`.** The harness never trusts what sits at a
+workspace's model path. It `lstat`s it and accepts only a regular file (not a symbolic link)
+of at most 1 MiB, opens it with `O_NOFOLLOW | O_NONBLOCK`, reads the bytes once, and parses
+them for the docstring and the declared parameter names. Any problem is the model's failure.
+The same bytes go to the worker, into the zoo entry and into a repair workspace, so what was
+evaluated is what is stored. Before this, a 2 MB deep expression (`RecursionError`), a
+directory, a mode-000 file, a FIFO or a link to `/dev/zero` crashed or hung every resume.
 
 **Limits.** Candidates get `model_timeout_s` of wall-clock time after the handshake (default 600),
 both phases together; the deadline bounds the reads themselves. Seeds are never time-limited,
@@ -421,14 +498,19 @@ RefBank's iterated reference games become one Task per modeled response; both sh
   - Each trial row has `game_id, rep_num, trial_num, option_set` (a list of image ids whose
     length varies), `target` and `choice_id`.
   - The free-text messages are joined in as a per-trial `messages` column of speaker text.
-  - `context` gives, per trial, the option set, the messages, `rep_num`, and the game's earlier
-    trials (target, messages, choice). Earlier trials are allowed because games are never split.
+  - `order_column` is the trial's position in its game (from `rep_num` and `trial_num`).
+  - `context(rows, history)` gives, per trial, the option set, the messages, `rep_num`, and the
+    game's earlier trials from `history` (target, messages, choice). Earlier trials are allowed
+    because games are never split. Held-out games are revealed one trial position at a time
+    across all games (`reveal_steps`), so a model never sees a held-out choice before it has
+    predicted it; that takes about as many round trips as the longest game has trials.
   - The response is the index of `choice_id` in `option_set`.
-  - The family is `categorical_varying`.
+  - The family is `categorical_varying`: `prediction_sizes` is each trial's option-set size.
   - Models are `predictive`: `predict` returns one probability vector per trial, and text-based
     models can compute features from `context["messages"]`.
 - **`refbank_message_length`** predicts counts:
-  - It uses the same groups and context, without the listener's choice on the current trial.
+  - It uses the same groups, order and context, without the current trial's message or the
+    listener's choice on it.
   - The family is `poisson` or `negative_binomial`, whose dispersion is the first nuisance
     parameter.
 

@@ -10,6 +10,10 @@ Write your model as one self-contained Python file, `model.py`, in your workspac
   NumPy array. `params` maps each name in `PARAMS` to a float. For a binary response the prediction
   is P(response = 1) on each trial, a number in [0, 1].
 
+`predict` may be called with any set of trials: all visible trials at once, but held-out trials a
+few at a time (each group's next trial, in order). Compute each trial's prediction from its own
+entry in `context` only, never from other trials in the same call.
+
 The harness owns the likelihood: it scores your predictions against the responses and fits `PARAMS`
 by maximum likelihood. Do not read the responses, data files, or anything outside `context` in
 `predict`. The prediction must be valid (finite, in range) at every parameter value within the
