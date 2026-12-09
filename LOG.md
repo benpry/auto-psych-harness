@@ -47,3 +47,33 @@ Lessons learned while building the harness. Newest last.
   assignments, at the cost of fractions that are met only on average.
 - **When every seed fails alike, blame the task.** Seeds are trusted code, so a shared exception
   type (a context missing a column) is more likely the task's bug than four models' bugs.
+
+## 2026-12-08: step 1 second review
+
+- **A leak test must look for each held-out split on its own.** Searching for the combined
+  hidden+lockbox response list missed three obvious leaks (hidden y in prompts, lockbox y in a
+  workspace file, hidden y in `workspace.json`). Trace each split by sentinels that are unique to
+  it (group ids, context values that never occur in visible data, the response vector as a run of
+  0/1 tokens in any format), and test the detector itself.
+- **Attribute worker failures by when they happen, not by what they look like.** Before model code
+  is imported, the worker hand-shakes; a failure before that is infrastructure. After it, the model
+  controls the process, so anything (death, signal, timeout, malformed or forged results,
+  `KeyboardInterrupt`) is the model's failure. The seed rule (every seed failing alike means
+  infrastructure) is the backstop for harness bugs after the handshake.
+- **Python evaluates `f(g())` by fetching `f` before calling `g()`.** A model that patched
+  `json.dumps` during `execute` could not forge the worker's result that way. A forgery test has to
+  patch what runs afterwards (`Connection.send_bytes`); check that an adversarial test exercises the
+  path it claims to.
+- **Scripts that use a fork server need `if __name__ == "__main__":`.** Without the guard the child
+  re-runs the script and never hand-shakes, which the harness then reports as an infrastructure
+  failure.
+- **Kill process groups, not processes.** The worker calls `setsid` before the handshake, so
+  `killpg` on timeout also kills subprocesses the model started, and a watchdog thread kills the
+  group when the harness's liveness pipe closes.
+- **Hash with a domain label.** Two hashes of the same id with the same seed are the same number;
+  with `seed == lockbox_seed` only 4.8% of groups went to hidden. Label each use ("lockbox",
+  "split").
+- **Memory isolation is not disk isolation.** With the task path removed from `workspace.json`
+  and the worker in an empty temp dir, a model can still find `data.csv` from the harness
+  package's location. Only the step-2 filesystem sandbox closes that; the adversary's test is
+  `xfail(strict=True)` so it flips loudly when the sandbox lands.
