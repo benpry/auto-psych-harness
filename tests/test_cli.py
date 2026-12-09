@@ -1,3 +1,4 @@
+import json
 import signal
 import subprocess
 import sys
@@ -56,15 +57,17 @@ def test_check_model_fails_a_model_file_that_is_not_utf8(tmp_path, capsys):
 
 def test_a_model_that_kills_the_harness_is_rejected_when_the_run_resumes(tmp_path):
     config = toy_config(tmp_path, {"round_002/slot_0": here("tests/models/kills_harness.py")})
-    first = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, timeout=300)
-    assert first.returncode == -signal.SIGKILL, first.stderr
-    # The stub's repair call leaves the same model in place, which kills the harness once more.
-    second = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, timeout=300)
-    assert second.returncode == -signal.SIGKILL, second.stderr
-    third = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, timeout=300)
-    assert third.returncode == 0, third.stderr
+    # An unfinished evaluation is re-run once, so the model kills the harness twice; then the
+    # stub's repair call leaves the same model in place, which kills it twice more.
+    for attempt in range(4):
+        killed = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, timeout=300)
+        assert killed.returncode == -signal.SIGKILL, (attempt, killed.stderr)
+    last = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, timeout=300)
+    assert last.returncode == 0, last.stderr
     ledger = {e["call_id"]: e for e in Ledger(tmp_path / "run/ledger.jsonl").entries()}
     for call_id in ("round_002/slot_0", "round_002/slot_0/repair"):
         assert ledger[call_id]["outcome"] == "rejected" and ledger[call_id]["failure"] == "model"
         assert "did not finish" in ledger[call_id]["reason"]
+        evaluation = json.loads((tmp_path / "run/rounds" / call_id / "evaluation.json").read_text())
+        assert evaluation["attempts"] == 2
     assert (tmp_path / "run/final/lockbox.json").exists()

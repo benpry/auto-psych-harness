@@ -334,6 +334,49 @@ def test_a_candidate_that_stalls_midway_through_its_reply_is_rejected_and_a_resu
     assert summary["selected"] == "round_001__slot_0"
 
 
+def interrupt_evaluation_of(monkeypatch, entry_id):
+    """Make the next evaluation of ``entry_id`` stop as a Ctrl-C or a preemption would."""
+    original = loop.Run.evaluate
+
+    def interrupted(self, path, entry):
+        if entry == entry_id:
+            raise KeyboardInterrupt("interrupted while evaluating")
+        return original(self, path, entry)
+
+    monkeypatch.setattr(loop.Run, "evaluate", interrupted)
+    return original
+
+
+def test_an_interrupted_evaluation_is_run_again_once(cfg, monkeypatch):
+    proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/logistic_z.py")}
+    original = interrupt_evaluation_of(monkeypatch, "round_002__slot_0")
+    with pytest.raises(KeyboardInterrupt):
+        run(cfg, backend=StubAgentBackend(proposals))
+    monkeypatch.setattr(loop.Run, "evaluate", original)
+    run(cfg, backend=StubAgentBackend(proposals))
+    assert ledger_by_call(cfg)["round_002/slot_0"]["outcome"] == "admitted"
+    assert read_json(cfg.run_dir / "rounds/round_002/slot_0/evaluation.json")["attempts"] == 2
+
+
+def test_a_seed_whose_evaluation_twice_fails_to_finish_is_infrastructure(cfg, monkeypatch):
+    original = interrupt_evaluation_of(monkeypatch, "seed__bias")
+    for _ in range(2):
+        with pytest.raises(KeyboardInterrupt):
+            run(cfg)
+    monkeypatch.setattr(loop.Run, "evaluate", original)
+    with pytest.raises(InfrastructureError, match="seed__bias.*did not finish"):
+        run(cfg)
+
+
+def test_a_seed_interrupted_once_is_run_again(cfg, monkeypatch):
+    original = interrupt_evaluation_of(monkeypatch, "seed__bias")
+    with pytest.raises(KeyboardInterrupt):
+        run(cfg)
+    monkeypatch.setattr(loop.Run, "evaluate", original)
+    assert run(cfg)["selected"] == "round_001__slot_0"
+    assert ledger_by_call(cfg)["seed__bias"]["outcome"] == "admitted"
+
+
 def test_an_untrusted_fit_is_rejected(cfg):
     proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/always_one.py")}
     run(cfg, backend=StubAgentBackend(proposals))
