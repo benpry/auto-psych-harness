@@ -189,6 +189,11 @@ def test_the_leak_detector_finds_each_held_out_split_on_its_own(cfg):
         y = [int(b) for b in split["y_bits"]]
         assert held_out_traces(f"see {group}", split)
         assert held_out_traces(f"x was {value:.4f}", split)
+        negative = min(split["values"])
+        assert negative < 0
+        for embedded in (f"k0_{value:.4f}", f"k0_{negative:.4f}", f"Err_{value:.4f}_{negative:.4f}x",
+                         f"{value:.4f}".rstrip("0") + "0000y"):
+            assert held_out_traces(embedded, split), embedded
         assert held_out_traces(json.dumps(y), split)
         assert held_out_traces(str(np.array(y)), split)
         assert held_out_traces(json.dumps([bool(v) for v in y]), split)
