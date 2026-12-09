@@ -5,6 +5,7 @@ import yaml
 from pyprojroot import here
 
 from auto_psych_harness.config import load_config
+from auto_psych_harness.contracts import CONTRACTS, get_contract
 
 BASE = {
     "schema_version": 1,
@@ -278,3 +279,116 @@ def test_split_strategies_parse_and_serialize(tmp_path):
 def test_invalid_split_configs_are_refused(tmp_path, split_cfg, match):
     with pytest.raises(ValueError, match=match):
         load_config(write(tmp_path, split=split_cfg))
+
+
+class _ParameterizedContract:
+    name = "parameterized"
+    model_filename = "model.py"
+    fitters = ("mle",)
+
+    def __init__(self, prior_scale: float = 1.0) -> None:
+        if isinstance(prior_scale, bool) or not isinstance(prior_scale, (int, float)) or prior_scale <= 0:
+            raise ValueError("prior_scale must be a positive number")
+        self.prior_scale = float(prior_scale)
+
+
+def test_get_contract_accepts_options_and_rejects_unknown_options(monkeypatch):
+    assert get_contract("predictive").name == "predictive"
+    with pytest.raises(TypeError):
+        get_contract("predictive", surprise=1)
+
+    monkeypatch.setitem(CONTRACTS, "parameterized", _ParameterizedContract)
+    c = get_contract("parameterized", prior_scale=2.5)
+    assert c.prior_scale == 2.5
+    with pytest.raises(TypeError):
+        get_contract("parameterized", unknown=1)
+    with pytest.raises(ValueError, match="prior_scale"):
+        get_contract("parameterized", prior_scale=-1)
+
+
+def test_contract_string_and_mapping_with_options(tmp_path, monkeypatch):
+    plain = load_config(write(tmp_path))
+    assert plain.contract == "predictive"
+    assert plain.contract_options == {}
+
+    mapped = load_config(write(tmp_path, contract={"name": "predictive"}))
+    assert mapped.contract == "predictive"
+    assert mapped.contract_options == {}
+
+    monkeypatch.setitem(CONTRACTS, "parameterized", _ParameterizedContract)
+    with_opts = load_config(write(tmp_path, contract={"name": "parameterized", "prior_scale": 2.5}))
+    assert with_opts.contract == "parameterized"
+    assert with_opts.contract_options == {"prior_scale": 2.5}
+    assert with_opts.to_record()["contract_options"] == {"prior_scale": 2.5}
+
+
+@pytest.mark.parametrize(
+    "changes, match",
+    [
+        ({"contract": {}}, "contract"),
+        ({"contract": {"name": ""}}, "contract"),
+        ({"contract": {"name": 123}}, "contract"),
+        ({"contract": {"name": "unknown"}}, "contract"),
+        ({"contract": {"name": "predictive", "surprise": 1}}, "contract"),
+        ({"fitter": {"name": "mle", "n_start": 4}}, "fitter"),
+        ({"fitter": {"name": "jax_mle", "bogus": 1}}, "fitter"),
+        ({"fitter": {"name": "numpyro_nuts", "bogus": 1}}, "fitter"),
+        ({"fitter": {"name": "numpyro_nuts", "num_samples": 10, "num_chains": 2, "predictive_draws": 100}}, "fitter"),
+        ({"duplicate_tolerance": -0.01}, "duplicate_tolerance"),
+        ({"duplicate_tolerance": True}, "duplicate_tolerance"),
+        ({"duplicate_tolerance": False}, "duplicate_tolerance"),
+        ({"duplicate_tolerance": float("nan")}, "duplicate_tolerance"),
+        ({"duplicate_tolerance": float("inf")}, "duplicate_tolerance"),
+        ({"duplicate_tolerance": "0.001"}, "duplicate_tolerance"),
+        ({"model_timeout_s": 0}, "model_timeout_s"),
+        ({"model_timeout_s": -1}, "model_timeout_s"),
+        ({"model_timeout_s": True}, "model_timeout_s"),
+        ({"model_timeout_s": float("nan")}, "model_timeout_s"),
+        ({"model_timeout_s": float("inf")}, "model_timeout_s"),
+        ({"model_timeout_s": "60"}, "model_timeout_s"),
+        ({"agent": {"backend": "stub", "timeout_s": 0}}, "timeout_s"),
+        ({"agent": {"backend": "stub", "timeout_s": -5}}, "timeout_s"),
+        ({"agent": {"backend": "stub", "timeout_s": True}}, "timeout_s"),
+        ({"agent": {"backend": "stub", "timeout_s": float("nan")}}, "timeout_s"),
+        ({"agent": {"backend": "stub", "timeout_s": float("inf")}}, "timeout_s"),
+        ({"agent": {"backend": "stub", "timeout_s": "60"}}, "timeout_s"),
+        ({"agent": {"backend": "stub", "timeout_s": None}}, "timeout_s"),
+        ({"agent": {"backend": "stub", "surprise": 1}}, "surprise"),
+    ],
+)
+def test_eager_fitter_contract_and_scalar_validation(tmp_path, changes, match):
+    with pytest.raises(ValueError, match=match):
+        load_config(write(tmp_path, **changes))
+
+
+def test_contract_option_value_error_raised_eagerly(tmp_path, monkeypatch):
+    monkeypatch.setitem(CONTRACTS, "parameterized", _ParameterizedContract)
+    with pytest.raises(ValueError, match="prior_scale"):
+        load_config(write(tmp_path, contract={"name": "parameterized", "prior_scale": -1}))
+    with pytest.raises(ValueError, match="contract"):
+        load_config(write(tmp_path, contract={"name": "parameterized", "unknown": 1}))
+
+
+def test_valid_fitter_options_and_zero_duplicate_tolerance(tmp_path):
+    cfg = load_config(
+        write(
+            tmp_path,
+            fitter={"name": "numpyro_nuts", "num_samples": 10, "num_chains": 2, "predictive_draws": 10},
+            duplicate_tolerance=0,
+            model_timeout_s=30.5,
+            agent={"backend": "stub", "timeout_s": 45},
+        )
+    )
+    assert cfg.fitter.name == "numpyro_nuts"
+    assert cfg.duplicate_tolerance == 0.0
+    assert cfg.model_timeout_s == 30.5
+    assert cfg.agent.timeout_s == 45.0
+
+
+@pytest.mark.parametrize("key", ["duplicate_tolerance", "model_timeout_s"])
+def test_null_scalar_fields_are_refused(tmp_path, key):
+    raw = {**BASE, key: None}
+    path = tmp_path / "cfg.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=key):
+        load_config(path)
