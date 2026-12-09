@@ -95,12 +95,15 @@ MACOS_DENIED_SERVICES = (
     "com.apple.coreservices.launchservicesd",
 )
 # The keychain and its dialogs (SecurityAgent): agents need them for CLI logins, workers do not.
+# Names from the MachServices of securityd, secd and the SecurityAgent launchd plists.
 MACOS_KEYCHAIN_SERVICES = (
     "com.apple.SecurityServer",
-    "com.apple.securityd",
+    "com.apple.securityd.xpc",
+    "com.apple.securityd.general",
+    "com.apple.securityd.systemkeychain",
     "com.apple.security.agent",
     "com.apple.security.agent.login",
-    "com.apple.secd",
+    "com.apple.security.KeychainStasher",
 )
 # The only Unix-domain socket an agent may connect to: the resolver, which the CLI needs to look
 # up its API host. Every other local socket server (ssh-agent, gpg-agent, Docker) is denied.

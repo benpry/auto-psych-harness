@@ -7,7 +7,7 @@
    ``allow_agent_network_on_macos`` (``agent_network_policy``). Load the task, split its groups into visible, hidden and
    lockbox (``split.py``), check that every response is one the family can
    score for its trial (else ``TaskError``, before any agent runs), and write ``run.json`` (the resolved config, config
-   and data hashes, the agent-network record) and ``split.json``. An existing run directory is resumed, and refused if its
+   and data hashes, the agent-network record, the copied task files' hashes) and ``split.json``. An existing run directory is resumed, and refused if its
    config or data changed.
 2. **Seed the zoo** with the task's seed models for the run's contract,
    through the same gates as candidates. ``seeding_complete.json`` ends it.
@@ -206,6 +206,8 @@ class Run:
                 "harness_version": version("auto-psych-harness"),
                 "spend": self.spend.summary(),
                 "agent_network": self.agent_network,
+                "task_code": {f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+                              for f in sorted(self.task_code.dir.iterdir())},
             })
 
     def _check_responses(self, rows: dict) -> None:

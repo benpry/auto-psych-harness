@@ -10,8 +10,8 @@ otherwise the cost is estimated from the run's own ``prices`` (if given) and the
 Budgets fail closed. :func:`require_priced_model` refuses to start a budgeted run
 whose real agent model has no known price or that sets no ``max_call_usd`` (a bound
 on one call's cost). :meth:`SpendTracker.check_budget` stops new calls once the spend
-so far, plus an estimate of the next call (``max_call_usd`` until a call has cost
-something, then the costliest call so far), would exceed the budget; a call whose
+so far, plus an estimate of the next call (the larger of ``max_call_usd`` and the
+costliest call so far), would exceed the budget; a call whose
 cost is unknown (no usage reported, as after a timeout) is charged ``max_call_usd``.
 A call already running is never stopped, so the one in-flight call can still
 overshoot the budget if it costs more than its estimate.
@@ -212,8 +212,8 @@ class SpendTracker:
     def check_budget(self, budget_usd: float | None, max_call_usd: float | None = None) -> None:
         """Raise :class:`InfrastructureError` unless one more call fits in ``budget_usd``.
 
-        The next call is estimated at the costliest recorded call, or at ``max_call_usd``
-        before any call has a cost. Each recorded call of unknown cost (no usage reported,
+        The next call is estimated at the larger of ``max_call_usd`` and the costliest
+        recorded call. Each recorded call of unknown cost (no usage reported,
         or no price) is charged ``max_call_usd`` (without it, the estimate). A call is
         refused when ``spent + estimate`` would exceed the budget. The call that is then
         allowed can still overshoot: its cost is known only once it ends."""
@@ -221,7 +221,7 @@ class SpendTracker:
             return
         costs = [r.get("cost_usd") for r in self.records()]
         known = [float(c) for c in costs if c is not None]
-        estimate = max(known) if known else (max_call_usd or 0.0)
+        estimate = max([max_call_usd or 0.0, *known])
         unknown_charge = estimate if max_call_usd is None else max_call_usd
         spent = sum(known) + unknown_charge * (len(costs) - len(known))
         if spent + estimate > budget_usd:
