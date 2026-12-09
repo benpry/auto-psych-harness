@@ -268,6 +268,7 @@ def bwrap_agent_command(
     agent_dir: Path,
     env: Mapping[str, str] | None = None,
     readable_paths: Sequence[Path] = (),
+    extra_writable: Sequence[Path] = (),
     shell_dir: Path | None = None,
     bwrap_path: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
@@ -299,7 +300,9 @@ def bwrap_agent_command(
     for path in _outermost(readable_paths):
         if path.exists():
             args += ["--ro-bind", str(path), str(path)]
-    args += ["--bind", str(workspace), str(workspace)]
+    for path in _outermost([workspace, *extra_writable]):
+        path.mkdir(parents=True, exist_ok=True)
+        args += ["--bind", str(path), str(path)]
 
     for src, dst in _python_install_mounts():
         args += ["--ro-bind", str(src), str(dst)]
@@ -529,6 +532,7 @@ def wrap_agent_command(
                 agent_dir=agent_dir,
                 env=env,
                 readable_paths=readable_paths,
+                extra_writable=extra_writable,
                 shell_dir=shell_dir,
             )
         except RuntimeError as exc:

@@ -125,7 +125,14 @@ class Run:
         self.task = load_task(cfg.task)
         self.contract = get_contract(cfg.contract)
         self.family = get_family(self.task.family)
-        self.backend = backend or get_backend(cfg.agent.backend, **cfg.agent.options)
+        if backend is not None:
+            self.backend = backend
+        else:
+            agent_opts = dict(cfg.agent.options)
+            if cfg.agent.backend != "stub":
+                agent_opts.setdefault("sandbox", cfg.sandbox)
+                agent_opts.setdefault("blocked_paths", (cfg.task.parent, self.dir))
+            self.backend = get_backend(cfg.agent.backend, **agent_opts)
         self.zoo = Zoo(self.dir / "zoo")
         self.ledger = Ledger(self.dir / "ledger.jsonl")
         self.spend = SpendTracker(self.dir)

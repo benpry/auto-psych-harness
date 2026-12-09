@@ -8,10 +8,11 @@ The backend works in ``call.workspace`` and returns an ``AgentOutcome``:
 - ``limit`` (an account or usage limit) or ``error`` (the CLI itself failed):
   an infrastructure failure, which stops the round without recording it.
 
-The CLI backends (Claude Code, Codex, Antigravity ``agy``, OpenCode; step 2)
-will build an argv, run it, and parse limits and token usage from the CLI's
-structured output fields, never from message text. Step 1 has only
-``StubAgentBackend``.
+The four CLI backends (``claude_code``, ``codex``, ``agy``, ``opencode``) live in
+``auto_psych_harness.runtime.cli_agents`` and are registered here alongside
+``stub``. Each builds a CLI argv, runs in its own process group (optionally
+sandboxed), streams output to ``agent.jsonl``, and parses limits and token usage
+from structured JSON fields rather than message text.
 """
 
 from __future__ import annotations
@@ -96,7 +97,13 @@ class StubAgentBackend:
         return AgentOutcome(status="completed")
 
 
-BACKENDS = {"stub": StubAgentBackend}
+def _register_cli_backends() -> dict[str, type]:
+    from auto_psych_harness.runtime.cli_agents import CLI_BACKENDS
+
+    return {"stub": StubAgentBackend, **CLI_BACKENDS}
+
+
+BACKENDS: dict[str, type] = _register_cli_backends()
 
 
 def get_backend(name: str, **options: Any) -> AgentBackend:
