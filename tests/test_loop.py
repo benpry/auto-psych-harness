@@ -456,7 +456,6 @@ def test_a_task_can_bring_its_own_family(cfg):
     assert read_json(workspace / "workspace.json")["family"] == "stub_family:RAGGED"
 
 
-@pytest.mark.xfail(strict=True, reason="needs step-2 sandbox")
 def test_model_code_cannot_read_held_out_data_from_disk(cfg):
     proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/reads_data_by_path.py")}
     summary = run(cfg, backend=StubAgentBackend(proposals))
@@ -465,6 +464,33 @@ def test_model_code_cannot_read_held_out_data_from_disk(cfg):
     assert adversary["heldout_score"] <= n_hidden * math.log(0.5) + 1e-6
     lockbox = summary["lockbox"]["round_002__slot_0"]
     assert lockbox["score"] <= lockbox["n_trials"] * math.log(0.5) + 1e-6
+
+
+def test_lockbox_non_finite_score_never_emits_negative_infinity_json(cfg, monkeypatch):
+    """If a zoo entry produces -inf on a lockbox trial, lockbox.json stores score: null (strict JSON)."""
+    from auto_psych_harness.loop import Run
+
+    orig_ll = Run._held_out_loglik
+
+    def bad_lockbox(self, result, split):
+        vals = orig_ll(self, result, split)
+        if split == "lockbox":
+            vals = vals.copy()
+            vals[0] = -math.inf
+        return vals
+
+    monkeypatch.setattr(Run, "_held_out_loglik", bad_lockbox)
+    run(replace(cfg, rounds=1, slots=1))
+    raw = (cfg.run_dir / "final/lockbox.json").read_text(encoding="utf-8")
+    assert "-Infinity" not in raw and "Infinity" not in raw and "NaN" not in raw
+
+    def reject_constant(token):
+        raise ValueError(f"non-standard JSON constant: {token}")
+
+    parsed = json.loads(raw, parse_constant=reject_constant)
+    for entry_score in parsed["scores"].values():
+        assert entry_score["score"] is None
+        assert "not finite" in entry_score["error"]
 
 
 def test_workspace_json_names_nothing_outside_the_workspace(cfg):

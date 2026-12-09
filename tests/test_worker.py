@@ -416,9 +416,66 @@ import json, os
 json.dump({{"cwd": os.getcwd(), "files": sorted(os.listdir()), "file": __file__}}, open({str(marker)!r}, "w"))
 """
     path = write_model(src)
-    assert run_job(job(path, logistic_data))["status"] == "ok"
+    assert run_job(job(path, logistic_data), sandbox=False)["status"] == "ok"
     where = json.loads(marker.read_text())
     assert where["files"] == ["model.py"]
     assert Path(where["file"]).parent == Path(where["cwd"])
     assert str(path.parent) not in where["cwd"] and str(path.parent) not in where["file"]
     assert not Path(where["cwd"]).exists()  # removed afterwards
+
+
+def test_sandboxed_worker_blocks_blocked_reads_outside_writes_and_network(write_model, logistic_data, tmp_path):
+    secret_dir = tmp_path / "secret"
+    secret_dir.mkdir()
+    secret_file = secret_dir / "data.csv"
+    secret_file.write_text("x,choice\n1.0,1\n")
+    outside_file = tmp_path / "escape.txt"
+    src = f'''"""Checks sandbox boundaries inside the worker."""
+import socket
+from pathlib import Path
+import numpy as np
+
+PARAMS = {{}}
+
+def predict(params, context):
+    # Reading blocked path must raise PermissionError
+    try:
+        Path({str(secret_file)!r}).read_text()
+        raise RuntimeError("READ_LEAKED")
+    except OSError:
+        pass
+    # Writing outside worker temp dir must raise PermissionError
+    try:
+        Path({str(outside_file)!r}).write_text("leaked")
+        raise RuntimeError("WRITE_LEAKED")
+    except OSError:
+        pass
+    # Outbound network must fail
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(2)
+        s.connect(("1.1.1.1", 80))
+        raise RuntimeError("NET_LEAKED")
+    except OSError:
+        pass
+    return np.full(len(context["x"]), 0.5)
+'''
+    result = run_job(job(write_model(src), logistic_data), sandbox=True, blocked_paths=[secret_dir])
+    assert result["status"] == "ok", result
+    assert not outside_file.exists()
+
+
+def test_worker_resolves_relative_cwd_family_import_before_chdir(write_model, logistic_data, tmp_path, monkeypatch):
+    fam_file = tmp_path / "cwd_local_family.py"
+    fam_file.write_text(
+        "from auto_psych_harness.families import BernoulliFamily\n"
+        "LOCAL = BernoulliFamily()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend("")
+    result = run_job(
+        job(write_model(LOGISTIC), logistic_data, family="cwd_local_family:LOCAL"),
+        sandbox=True,
+    )
+    assert result["status"] == "ok", result
