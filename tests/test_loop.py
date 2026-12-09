@@ -270,6 +270,8 @@ def crash_then_resume(cfg, monkeypatch, model=None, slot="round_002/slot_0", mak
     with pytest.raises(OverflowError):
         run(cfg, backend=backend_for())
     assert (cfg.run_dir / "rounds" / slot / "agent.json").exists()
+    # The older harness wrote no "evaluating" marker, so the resumed run gates the model.
+    (cfg.run_dir / "rounds" / slot / "evaluating.json").unlink(missing_ok=True)
     monkeypatch.setattr(loop.Run, "evaluate", original)
     backend = Recording(backend_for())
     summary = run(cfg, backend=backend)

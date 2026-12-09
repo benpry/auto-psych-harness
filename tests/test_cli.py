@@ -1,3 +1,4 @@
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -6,16 +7,18 @@ import yaml
 from pyprojroot import here
 
 from auto_psych_harness.cli import main
+from auto_psych_harness.ledger import Ledger
 
 TOY = here("examples/toy_binary")
 CLI = Path(sys.executable).parent / "auto-psych-harness"
 
 
-def toy_config(tmp_path):
+def toy_config(tmp_path, proposals=None):
     raw = yaml.safe_load((TOY / "config.yaml").read_text())
     raw["run_dir"] = str(tmp_path / "run")
     raw["task"] = str(TOY / "task.py")
     raw["agent"]["options"]["proposals"] = {k: str(TOY / v) for k, v in raw["agent"]["options"]["proposals"].items()}
+    raw["agent"]["options"]["proposals"].update({k: str(v) for k, v in (proposals or {}).items()})
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(raw))
     return path
@@ -49,3 +52,15 @@ def test_check_model_fails_a_model_file_that_is_not_utf8(tmp_path, capsys):
     (workspace / "model.py").write_bytes(NOT_UTF8)
     assert main(["check-model", "--workspace", str(workspace)]) == 1
     assert "UTF-8" in capsys.readouterr().out
+
+
+def test_a_model_that_kills_the_harness_is_rejected_when_the_run_resumes(tmp_path):
+    config = toy_config(tmp_path, {"round_002/slot_0": here("tests/models/kills_harness.py")})
+    first = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, timeout=300)
+    assert first.returncode == -signal.SIGKILL, first.stderr
+    resumed = subprocess.run([CLI, "run", "--config", config], capture_output=True, text=True, timeout=300)
+    assert resumed.returncode == 0, resumed.stderr
+    line = {e["call_id"]: e for e in Ledger(tmp_path / "run/ledger.jsonl").entries()}["round_002/slot_0"]
+    assert line["outcome"] == "rejected" and line["failure"] == "model"
+    assert "did not finish" in line["reason"]
+    assert (tmp_path / "run/final/lockbox.json").exists()
