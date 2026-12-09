@@ -129,10 +129,23 @@ def held_out_traces(text, split):
     toks = tokens(text)
     decimals = [v for t, v in toks if "." in t and len(t.split(".")[1].rstrip("0")) >= 3]
     found += [f"context value {v}" for v in decimals if round(v, 4) in split["values"]]
+    found += [f"context value {m}" for m in split["value_pattern"].findall(text)]
     bits = "".join(str(int(v)) if v in (0.0, 1.0) else "x" for _, v in toks)
     if split["y_bits"] in bits or split["y_bits"] in text:
         found.append("the response vector")
     return found
+
+
+def value_pattern(values):
+    """A regex for ``values`` (the data's 4 decimals, trailing zeros optional)
+    wherever they sit in a string, e.g. in ``k0_0.1257``: not part of a longer
+    number, and a positive value not preceded by a minus sign."""
+    forms = set()
+    for v in values:
+        for s in (f"{v:.4f}", f"{v:.4f}".rstrip("0")):
+            if len(s.split(".")[1]) >= 3:
+                forms.add(("(?<![\\d.])" if v < 0 else "(?<![\\d.\\-])") + re.escape(s) + "0*(?!\\d)")
+    return re.compile("|".join(sorted(forms)))
 
 
 def sentinels(cfg, which_split):
@@ -143,7 +156,7 @@ def sentinels(cfg, which_split):
     visible = data[which == "visible"]
     values = {round(v, 4) for v in pd.concat([rows["x"], rows["z"]])}
     assert not values & {round(v, 4) for v in pd.concat([visible["x"], visible["z"]])}
-    return {"groups": set(rows["stimulus"]), "values": values,
+    return {"groups": set(rows["stimulus"]), "values": values, "value_pattern": value_pattern(values),
             "y_bits": "".join(map(str, rows["choice"])), "n": len(rows)}
 
 
