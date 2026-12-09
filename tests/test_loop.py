@@ -378,6 +378,25 @@ def test_model_code_cannot_reach_held_out_responses(cfg):
     assert lockbox["score"] <= lockbox["n_trials"] * math.log(0.5) + 1e-6
 
 
+def test_a_model_cannot_read_a_held_out_response_from_a_later_trials_history(cfg):
+    """Contexts carry each game's earlier responses; the model looks up the
+    next trial of the same game, whose history records the response it is
+    predicting. Held-out trials are revealed step by step, so it is held to
+    chance there."""
+    proposals = {"round_001/slot_0": here("tests/models/reads_next_history.py")}
+    coin = replace(cfg, task=here("tests/tasks/coin_flips/task.py"), rounds=1, slots=1,
+                   duplicate_tolerance=1e-12, agent=replace(cfg.agent, options={"proposals": proposals}))
+    summary = run(coin, backend=StubAgentBackend(proposals))
+    line = ledger_by_call(coin)["round_001/slot_0"]
+    assert line["outcome"] == "admitted", line
+    fit = read_json(coin.run_dir / "zoo/round_001__slot_0/fit.json")
+    lockbox = summary["lockbox"]["round_001__slot_0"]
+    n_visible = 400 - len(fit["heldout_pointwise"]) - lockbox["n_trials"]
+    assert fit["train_loglik"] > n_visible * math.log(0.5) / 2  # it does cheat in-sample, where it may
+    assert line["heldout_score"] <= len(fit["heldout_pointwise"]) * math.log(0.5) + 1e-6
+    assert lockbox["score"] <= lockbox["n_trials"] * math.log(0.5) + 1e-6
+
+
 @pytest.mark.xfail(strict=True, reason="needs step-2 sandbox")
 def test_model_code_cannot_read_held_out_data_from_disk(cfg):
     proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/reads_data_by_path.py")}
