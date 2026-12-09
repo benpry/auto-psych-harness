@@ -17,9 +17,10 @@ strategies are supported via ``assign_splits``:
   The two hashes carry different domain labels, so they are independent even
   when ``seed == lockbox_seed`` (without the labels, a group that missed the
   lockbox would also tend to miss hidden). With ``stratify_by``, distinct
-  groups are partitioned by their constant stratum column and hashed with the
-  same domain-labeled hash, preserving hash stability while checking overall
-  non-emptiness.
+  groups are partitioned by their constant stratum column (at least 3 groups
+  per stratum), sorted by their domain-labeled hashes within each stratum, and
+  sliced to exact per-stratum counts (trading append-stability for exact
+  within-stratum balance while still fixing the lockbox by ``lockbox_seed``).
 - ``column``: read each group's split directly from a column whose values are
   ``visible``, ``hidden`` or ``lockbox`` and constant within every group.
 - ``values``: map values of a constant-per-group column (``by``) to
@@ -139,20 +140,29 @@ def assign_splits(df: pd.DataFrame, group_column: str, split: SplitConfig) -> di
         if split.stratify_by is None:
             return split_groups(groups, fractions, split.seed, split.lockbox_seed)
         _validate_fractions(fractions)
+        _, hidden, lockbox = fractions
         group_to_stratum = _group_attribute(df, group_column, groups, split.stratify_by)
         by_stratum: dict[str, list[str]] = {}
         for group, stratum in group_to_stratum.items():
             by_stratum.setdefault(stratum, []).append(group)
         assignment: dict[str, str] = {}
-        for stratum_groups in by_stratum.values():
-            try:
-                part = split_groups(stratum_groups, fractions, split.seed, split.lockbox_seed)
-            except ValueError:
-                part = _hash_assign(stratum_groups, fractions, split.seed, split.lockbox_seed)
-            assignment.update(part)
-        empty = [s for s in SPLITS if s not in assignment.values()]
-        if empty:
-            raise ValueError(f"{len(assignment)} groups at fractions {fractions} leave {empty} empty")
+        for stratum, stratum_groups in by_stratum.items():
+            n = len(stratum_groups)
+            if n < len(SPLITS):
+                raise ValueError(
+                    f"stratum {stratum!r} in {split.stratify_by!r} has only {n} group(s); "
+                    f"at least {len(SPLITS)} are required to populate all splits"
+                )
+            by_lockbox = sorted(stratum_groups, key=lambda g: (_uniform("lockbox", split.lockbox_seed, g), str(g)))
+            n_lockbox = max(1, min(n - 2, round(n * lockbox)))
+            for g in by_lockbox[:n_lockbox]:
+                assignment[g] = "lockbox"
+            rest = sorted(by_lockbox[n_lockbox:], key=lambda g: (_uniform("split", split.seed, g), str(g)))
+            n_hidden = max(1, min(n - n_lockbox - 1, round(n * hidden)))
+            for g in rest[:n_hidden]:
+                assignment[g] = "hidden"
+            for g in rest[n_hidden:]:
+                assignment[g] = "visible"
         return assignment
 
     if split.strategy == "column":
