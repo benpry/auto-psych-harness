@@ -37,6 +37,10 @@ class Ragged:
             raise ContractViolation("each trial's probabilities must sum to 1")
         return flat
 
+    def valid_responses(self, y, sizes):
+        y = np.asarray(y, dtype=float)
+        return (y == np.round(y)) & (y >= 0) & (y < np.asarray(sizes))
+
     def log_prob(self, y, prediction, sizes, nuisance):
         with np.errstate(divide="ignore"):
             return np.log(prediction[_starts(sizes) + np.asarray(y, dtype=int)])

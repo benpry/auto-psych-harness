@@ -16,6 +16,8 @@ a family defines:
   and returns its canonical flat float array of ``sizes.sum()`` values,
   trial after trial, or raises ``ContractViolation`` with an actionable
   reason. It accepts its own canonical form too;
+- ``valid_responses(y, sizes)``: whether each response is one the family
+  can score, given its trial's size (checked when a run opens);
 - ``log_prob(y, prediction, sizes, nuisance)``: pointwise log-likelihood
   (length ``n``), supporting both NumPy arrays and JAX tracers for exact
   automatic differentiation;
@@ -35,6 +37,7 @@ import importlib
 from typing import Any, Mapping, Protocol, Sequence
 
 import numpy as np
+import pandas as pd
 from scipy.special import gammaln, logsumexp
 
 from auto_psych_harness.errors import ContractViolation
@@ -52,6 +55,8 @@ class ResponseFamily(Protocol):
     def prediction_sizes(self, context: Any, n: int) -> np.ndarray: ...
 
     def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray: ...
+
+    def valid_responses(self, y: np.ndarray, sizes: np.ndarray) -> np.ndarray: ...
 
     def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
                  nuisance: Mapping[str, float]) -> np.ndarray: ...
@@ -116,6 +121,25 @@ def _read_sizes(context: Any, n: int, *, size_keys: Sequence[str], set_keys: Seq
     if np.any(sizes < 1):
         raise ValueError("every trial must have at least 1 option")
     return sizes
+
+
+def _whole_numbers(y: Any) -> tuple[np.ndarray, np.ndarray]:
+    """``y`` as floats (anything not a number becomes NaN) and whether each is a finite whole number."""
+    values = np.asarray(pd.to_numeric(pd.Series(np.asarray(y, dtype=object)), errors="coerce"), dtype=float)
+    with np.errstate(invalid="ignore"):
+        return values, np.isfinite(values) & (values == np.round(values))
+
+
+def _valid_indices(y: Any, sizes: np.ndarray) -> np.ndarray:
+    values, whole = _whole_numbers(y)
+    with np.errstate(invalid="ignore"):
+        return whole & (values >= 0) & (values < np.asarray(sizes))
+
+
+def _valid_counts(y: Any, sizes: np.ndarray) -> np.ndarray:
+    values, whole = _whole_numbers(y)
+    with np.errstate(invalid="ignore"):
+        return whole & (values >= 0)
 
 
 def _check_ragged_simplex(prediction: Any, sizes: np.ndarray, what: str) -> np.ndarray:
@@ -207,6 +231,11 @@ class Bernoulli:
             )
         return p
 
+    def valid_responses(self, y: np.ndarray, sizes: np.ndarray) -> np.ndarray:
+        """0 or 1."""
+        values, whole = _whole_numbers(y)
+        return whole & ((values == 0) | (values == 1))
+
     def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
                  nuisance: Mapping[str, float]) -> np.ndarray:
         if _use_jax(prediction, nuisance):
@@ -252,6 +281,10 @@ class CategoricalVarying:
 
     def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray:
         return _check_ragged_simplex(prediction, sizes, what="trial")
+
+    def valid_responses(self, y: np.ndarray, sizes: np.ndarray) -> np.ndarray:
+        """A whole number in ``[0, sizes[i])``: an option of the trial's set."""
+        return _valid_indices(y, sizes)
 
     def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
                  nuisance: Mapping[str, float]) -> np.ndarray:
@@ -303,6 +336,10 @@ class Poisson:
     def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray:
         return _check_positive_rates(prediction, sizes, what="positive rate lambda > 0 per trial")
 
+    def valid_responses(self, y: np.ndarray, sizes: np.ndarray) -> np.ndarray:
+        """A whole number >= 0."""
+        return _valid_counts(y, sizes)
+
     def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
                  nuisance: Mapping[str, float]) -> np.ndarray:
         if _use_jax(prediction, nuisance):
@@ -349,6 +386,10 @@ class NegativeBinomial:
 
     def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray:
         return _check_positive_rates(prediction, sizes, what="positive mean mu > 0 per trial")
+
+    def valid_responses(self, y: np.ndarray, sizes: np.ndarray) -> np.ndarray:
+        """A whole number >= 0."""
+        return _valid_counts(y, sizes)
 
     def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
                  nuisance: Mapping[str, float]) -> np.ndarray:
@@ -431,6 +472,10 @@ class SequentialAction:
 
     def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray:
         return _check_ragged_simplex(prediction, sizes, what="step")
+
+    def valid_responses(self, y: np.ndarray, sizes: np.ndarray) -> np.ndarray:
+        """A whole number in ``[0, sizes[i])``: one of the step's legal actions."""
+        return _valid_indices(y, sizes)
 
     def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
                  nuisance: Mapping[str, float]) -> np.ndarray:

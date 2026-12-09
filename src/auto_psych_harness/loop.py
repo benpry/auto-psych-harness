@@ -3,7 +3,8 @@
 ``run(config)`` does, in order:
 
 1. **Open the run.** Load the task, split its groups into visible, hidden and
-   lockbox (``split.py``), and write ``run.json`` (the resolved config, config
+   lockbox (``split.py``), check that every response is one the family can
+   score for its trial (else ``TaskError``, before any agent runs), and write ``run.json`` (the resolved config, config
    and data hashes) and ``split.json``. An existing run directory is resumed, and refused if its
    config or data changed.
 2. **Seed the zoo** with the task's seed models for the run's contract,
@@ -59,7 +60,7 @@ import numpy as np
 from auto_psych_harness.agents import AgentBackend, AgentCall, AgentOutcome, get_backend
 from auto_psych_harness.config import RunConfig
 from auto_psych_harness.contracts import get_contract
-from auto_psych_harness.errors import ContractViolation, InfrastructureError
+from auto_psych_harness.errors import ContractViolation, InfrastructureError, TaskError
 from auto_psych_harness.families import get_family, log_posterior_predictive
 from auto_psych_harness.fitting import FitResult, assess, get_fitter
 from auto_psych_harness.ledger import Ledger
@@ -153,6 +154,12 @@ class Run:
         split = self.cfg.split
         assignment = split_groups(groups, (split.visible, split.hidden, split.lockbox), split.seed,
                                   split.lockbox_seed)
+        which = groups.map(assignment)
+        rows = {s: df[which == s].reset_index(drop=True) for s in ("visible", "hidden", "lockbox")}
+        self.visible_rows = rows["visible"]
+        self.data = {s: model_data(self.task, rows[s]) for s in rows}  # held-out contexts here never reach models
+        self.steps = {s: reveal_steps(self.task, rows[s]) for s in ("hidden", "lockbox")}
+        self._check_responses(rows)
         manifest_path = self.dir / "run.json"
         current_commit = code_commit()
         if manifest_path.exists():
@@ -183,11 +190,30 @@ class Run:
                 "harness_version": version("auto-psych-harness"),
                 "spend": self.spend.summary(),
             })
-        which = groups.map(assignment)
-        rows = {s: df[which == s].reset_index(drop=True) for s in ("visible", "hidden", "lockbox")}
-        self.visible_rows = rows["visible"]
-        self.data = {s: model_data(self.task, rows[s]) for s in rows}  # held-out contexts here never reach models
-        self.steps = {s: reveal_steps(self.task, rows[s]) for s in ("hidden", "lockbox")}
+
+    def _check_responses(self, rows: dict) -> None:
+        """Raise ``TaskError`` unless every response is one the family can
+        score for its trial (``valid_responses``), sized as the scorer sizes
+        it: from the visible context, or from each held-out reveal step's."""
+        task, family = self.task, self.family
+        bad, total = [], 0
+        for split, part in rows.items():
+            if split == "visible":
+                sizes = np.asarray(family.prediction_sizes(self.data["visible"].context, len(part)), dtype=int)
+            else:
+                sizes = np.zeros(len(part), dtype=int)
+                for step in self.steps[split]:
+                    sizes[step.index] = family.prediction_sizes(step.context, step.n)
+            y = part[task.response_column].to_numpy()
+            ok = np.asarray(family.valid_responses(y, sizes), dtype=bool)
+            bad += list(zip(part[task.group_column].to_numpy()[~ok], y[~ok]))
+            total += len(part)
+        if bad:
+            examples = ", ".join(f"{value!r} in {task.group_column} {group}" for group, value in bad[:5])
+            raise TaskError(
+                f"{task.name}: {len(bad)} of {total} trials have a {task.response_column} that the "
+                f"{family.name} family cannot score for their context (for example {examples}); "
+                f"drop such trials in the task's load_data()")
 
     # -- gates -------------------------------------------------------------
 

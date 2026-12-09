@@ -19,3 +19,8 @@ class ContractViolation(ModelFailure):
 
 class InfrastructureError(RuntimeError):
     """A failure that is not the model's: the round stops and is not recorded."""
+
+
+class TaskError(ValueError):
+    """A task whose data the harness cannot use (a response its family cannot
+    score, say); raised when a run opens, before any agent runs."""
