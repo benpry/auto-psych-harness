@@ -60,6 +60,7 @@ import numpy as np
 from auto_psych_harness.agents import AgentBackend, AgentCall, AgentOutcome, get_backend
 from auto_psych_harness.config import RunConfig
 from auto_psych_harness.contracts import get_contract
+from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import ContractViolation, InfrastructureError, TaskError
 from auto_psych_harness.families import get_family, log_posterior_predictive
 from auto_psych_harness.fitting import FitResult, assess, get_fitter
@@ -157,8 +158,12 @@ class Run:
         which = groups.map(assignment)
         rows = {s: df[which == s].reset_index(drop=True) for s in ("visible", "hidden", "lockbox")}
         self.visible_rows = rows["visible"]
-        self.data = {s: model_data(self.task, rows[s]) for s in rows}  # held-out contexts here never reach models
         self.steps = {s: reveal_steps(self.task, rows[s]) for s in ("hidden", "lockbox")}
+        # Held-out contexts exist only in the reveal steps; held-out ModelData carry responses and groups.
+        self.data = {"visible": model_data(self.task, rows["visible"]),
+                     **{s: ModelData(None, rows[s][self.task.response_column].to_numpy(),
+                                     rows[s][self.task.group_column].astype(str).to_numpy(dtype=object))
+                        for s in self.steps}}
         self._check_responses(rows)
         manifest_path = self.dir / "run.json"
         current_commit = code_commit()
