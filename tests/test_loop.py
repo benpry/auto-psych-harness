@@ -574,3 +574,12 @@ def test_a_run_refuses_to_resume_under_a_changed_config(cfg):
     run(cfg)
     with pytest.raises(ValueError, match="config"):
         run(replace(cfg, rounds=3, config_hash="changed"))
+
+
+def test_a_run_records_code_commit_and_refuses_to_resume_on_changed_code(cfg, monkeypatch):
+    monkeypatch.setattr(loop, "code_commit", lambda: "abc123")
+    run(cfg)
+    assert read_json(cfg.run_dir / "run.json")["code_commit"] == "abc123"
+    monkeypatch.setattr(loop, "code_commit", lambda: "def456")
+    with pytest.raises(ValueError, match="code"):
+        run(cfg)
