@@ -240,3 +240,56 @@ Lessons learned while building the harness. Newest last.
   Tracking `saw_completion` and `terminal_error` across `codex`, `agy`, and `opencode` parsers matches
   `parse_claude_output`: recovered runs succeed while non-zero exits and terminal errors after an
   earlier turn still fail.
+
+## 2026-12-09: core review fixes (task code, posterior draws, response validation)
+
+- **Ship task code to workers by path, never the task directory.** A context holding a dataclass
+  from `task.py` pickles as `apharness_task_<hash>.Stimuli`, which no worker could import, and a
+  family module beside `task.py` was unreachable because the loop blocks the whole task dir (it
+  holds the data). Copy the `.py` files beside the task file into a code-only dir per run, make it
+  readable to workers, and unpickle with an `Unpickler` that loads the task file under its module
+  name on first use (lazily, so tasks with plain contexts never execute `task.py` in a worker).
+  Workspaces get the same copy for `check-model`. Test it through the CLI, where pytest's
+  `sys.path` cannot hide a missing import, and with the task directory moved away.
+- **Prove an isolation test's adversary can win.** The data-reading adversary is run unsandboxed
+  first (it beats chance by far), then sandboxed (held to chance); it also searches `sys.path`, so
+  it would find data copied into the code dir.
+- **With posterior draws, score log mean_s p(y | θ_s), not p(y | mean_s prediction).** Averaging
+  predictions is wrong for count families (a mixture of Poissons is not a Poisson at the mean
+  rate) and ignores each draw's nuisance values. Return per-draw predictions (a fixed, recorded
+  draw count, so reply sizes stay exact) and let the harness compute the log-mean-exp.
+- **Store what was scored, so the lockbox scores the same thing.** The NUTS lockbox used to fall
+  back to the plug-in posterior mean because it passed point parameters and had no cached draws.
+  Store the draws in `fit.json` and pass them to the lockbox job: one scoring path for hidden and
+  lockbox, for every fitter.
+- **Validate responses against the family when the run opens.** A RefBank `timed_out` choice
+  (outside the option set) crashed scoring mid-run. Check each split with the sizes the scorer
+  uses and raise one task error with counts and examples; filtering belongs in `load_data`, where
+  the data hash sees it.
+- **Editing the worktree during a long test run breaks resume tests.** `code_commit` hashes the
+  dirty tree, so a run started before an edit refuses to resume after it. Don't edit while the
+  slow suite runs, or rerun the failures.
+
+## 2026-12-09: history moved out of design.md
+
+design.md now states the current design only. Background that used to sit there:
+
+- A shared fork server let one model `SIGSTOP` it and hang the next job's start, and that
+  innocent candidate was rejected as unfinished; workers are now spawned per job (~0.5 s each,
+  against minutes per agent call).
+- Before causal reveal, `tests/models/reads_next_history.py` scored −3.1 nats on 40 held-out
+  fair flips (chance −27.7) by reading the next trial's history.
+- Before the two-phase worker, a model could spell hidden `x` values into an exception's class
+  name (which reached the repair prompt) or into forged parameter names and notes (the zoo
+  table).
+- A reviewer's adversary walked the stack to held-out `y` and scored −2e-10 before the worker
+  existed; `tests/models/adversary.py` is now held to chance.
+- The open campaign once "scored" +121,409 nats with held-out log-probabilities above 0, which
+  is why such a fit is untrusted.
+- Before `modelfile.py`, a 2 MB deep expression, a directory, a mode-000 file, a FIFO or a link
+  to `/dev/zero` crashed or hung every resume.
+- A review left a double-forked orphan running under PID 1; `killpg` cannot reach it, and only a
+  PID namespace (Linux) guarantees that a model's processes die with its worker.
+- Claude's result event can carry `is_error: true` with `api_error: "usage_limit_reached"` while
+  its `subtype` reads `"success"`; limits are read from such structured fields only.
+- Lockbox scoring at stored point parameters was MLE-only; NUTS needed stored draws (done above).
