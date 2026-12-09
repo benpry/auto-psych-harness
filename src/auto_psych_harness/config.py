@@ -24,15 +24,27 @@ from auto_psych_harness.contracts import CONTRACTS
 from auto_psych_harness.records import SCHEMA_VERSION
 
 LABELS = ("exploratory", "confirmatory")
+SPLIT_STRATEGIES = ("hash", "column", "values")
+HASH_SPLIT_KEYS = {"strategy", "visible", "hidden", "lockbox", "seed", "lockbox_seed", "stratify_by"}
+COLUMN_SPLIT_KEYS = {"strategy", "column"}
+VALUES_SPLIT_KEYS = {"strategy", "by", "hidden_values", "lockbox_values", "visible_values"}
+ALL_SPLIT_KEYS = HASH_SPLIT_KEYS | COLUMN_SPLIT_KEYS | VALUES_SPLIT_KEYS
 
 
 @dataclass(frozen=True)
 class SplitConfig:
+    strategy: str = "hash"
     visible: float = 0.6
     hidden: float = 0.2
     lockbox: float = 0.2
     seed: int = 1
     lockbox_seed: int = 0
+    stratify_by: str | None = None
+    column: str | None = None
+    by: str | None = None
+    hidden_values: tuple[str, ...] = ()
+    lockbox_values: tuple[str, ...] = ()
+    visible_values: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -71,12 +83,14 @@ class RunConfig:
     schema_version: int = SCHEMA_VERSION
 
     def to_record(self) -> dict:
-        """The resolved config as plain JSON (paths as strings, no hash)."""
+        """The resolved config as plain JSON (paths as strings, tuples as lists, no hash)."""
         def plain(value):
             if isinstance(value, Path):
                 return str(value)
             if isinstance(value, dict):
                 return {k: plain(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [plain(v) for v in value]
             return value
 
         record = plain(asdict(self))
@@ -119,6 +133,101 @@ def _prices(path: Path, raw: Any) -> dict[str, dict[str, float]]:
                 raise ValueError(f"{path}: prices[{model!r}].{key} must be a non-negative finite number")
         out[model] = {k: float(v) for k, v in price.items()}
     return out
+
+
+def _split_values(path: Path, key: str, raw: Any) -> tuple[str, ...]:
+    """Validate and normalize a non-empty YAML list of scalar split values to ``tuple[str, ...]``."""
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ValueError(f"{path}: split.{key} must be a non-empty list of scalar values")
+    normalized: list[str] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, (str, int, float)):
+            raise ValueError(f"{path}: split.{key} items must be strings or finite numbers; got {item!r}")
+        if isinstance(item, float) and not math.isfinite(item):
+            raise ValueError(f"{path}: split.{key} items must be finite; got {item!r}")
+        normalized.append(str(item))
+    return tuple(dict.fromkeys(normalized))
+
+
+def _split(path: Path, raw: Any) -> SplitConfig:
+    """Validate and parse the ``split`` mapping."""
+    if raw is None:
+        return SplitConfig()
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: split must be a mapping")
+    unknown = [k for k in raw if not isinstance(k, str) or k not in ALL_SPLIT_KEYS]
+    if unknown:
+        raise ValueError(f"{path}: unknown split keys {unknown}")
+    strategy = raw.get("strategy", "hash")
+    if not isinstance(strategy, str) or strategy not in SPLIT_STRATEGIES:
+        raise ValueError(f"{path}: split.strategy must be one of {SPLIT_STRATEGIES}; got {strategy!r}")
+    allowed = {"hash": HASH_SPLIT_KEYS, "column": COLUMN_SPLIT_KEYS, "values": VALUES_SPLIT_KEYS}[strategy]
+    disallowed = sorted(set(raw) - allowed)
+    if disallowed:
+        raise ValueError(f"{path}: split keys {disallowed} are not valid for strategy {strategy!r}")
+
+    if strategy == "hash":
+        fracs: dict[str, float] = {}
+        for key, default in (("visible", 0.6), ("hidden", 0.2), ("lockbox", 0.2)):
+            val = raw.get(key, default)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+                raise ValueError(f"{path}: split.{key} must be a positive finite number")
+            fracs[key] = float(val)
+        if not math.isclose(fracs["visible"] + fracs["hidden"] + fracs["lockbox"], 1.0):
+            raise ValueError(
+                f"{path}: split fractions must sum to 1; got {(fracs['visible'], fracs['hidden'], fracs['lockbox'])}"
+            )
+        seeds: dict[str, int] = {}
+        for key, default in (("seed", 1), ("lockbox_seed", 0)):
+            val = raw.get(key, default)
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"{path}: split.{key} must be an integer")
+            seeds[key] = val
+        stratify_by = raw.get("stratify_by")
+        if stratify_by is not None and (not isinstance(stratify_by, str) or not stratify_by):
+            raise ValueError(f"{path}: split.stratify_by must be a non-empty string")
+        return SplitConfig(
+            strategy="hash",
+            visible=fracs["visible"],
+            hidden=fracs["hidden"],
+            lockbox=fracs["lockbox"],
+            seed=seeds["seed"],
+            lockbox_seed=seeds["lockbox_seed"],
+            stratify_by=stratify_by,
+        )
+
+    if strategy == "column":
+        column = raw.get("column")
+        if not isinstance(column, str) or not column:
+            raise ValueError(f"{path}: split.column is required and must be a non-empty string")
+        return SplitConfig(strategy="column", column=column)
+
+    by = raw.get("by")
+    if not isinstance(by, str) or not by:
+        raise ValueError(f"{path}: split.by is required and must be a non-empty string")
+    if "hidden_values" not in raw:
+        raise ValueError(f"{path}: split.hidden_values is required for strategy 'values'")
+    if "lockbox_values" not in raw:
+        raise ValueError(f"{path}: split.lockbox_values is required for strategy 'values'")
+    hidden_values = _split_values(path, "hidden_values", raw["hidden_values"])
+    lockbox_values = _split_values(path, "lockbox_values", raw["lockbox_values"])
+    visible_raw = raw.get("visible_values")
+    visible_values = None if visible_raw is None else _split_values(path, "visible_values", visible_raw)
+    sets = [("hidden_values", set(hidden_values)), ("lockbox_values", set(lockbox_values))]
+    if visible_values is not None:
+        sets.append(("visible_values", set(visible_values)))
+    for i, (name_a, set_a) in enumerate(sets):
+        for name_b, set_b in sets[i + 1:]:
+            overlap = sorted(set_a & set_b)
+            if overlap:
+                raise ValueError(f"{path}: split.{name_a} and split.{name_b} overlap on {overlap}")
+    return SplitConfig(
+        strategy="values",
+        by=by,
+        hidden_values=hidden_values,
+        lockbox_values=lockbox_values,
+        visible_values=visible_values,
+    )
 
 
 def load_config(path: Path) -> RunConfig:
@@ -197,7 +306,7 @@ def load_config(path: Path) -> RunConfig:
         agent=AgentConfig(**agent_raw, options=options),
         rounds=raw["rounds"],
         slots=raw["slots"],
-        split=SplitConfig(**(raw.get("split") or {})),
+        split=_split(path, raw.get("split")),
         duplicate_tolerance=float(raw.get("duplicate_tolerance", 1e-3)),
         model_timeout_s=float(raw.get("model_timeout_s", 600.0)),
         budget_usd=budget_usd,
