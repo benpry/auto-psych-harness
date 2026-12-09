@@ -231,7 +231,8 @@ def agent_network_policy(
 
     On macOS, Seatbelt cannot block network for an agent's tool subprocesses while its CLI
     still reaches the LLM API, so a real (non-stub) agent's shell commands always have the
-    network there. Such runs are refused (``ValueError``) unless the config sets
+    network there, and sandboxed code can read other processes' arguments and environments
+    (``KERN_PROCARGS2``). Such runs are refused (``ValueError``) unless the config sets
     ``allow_agent_network_on_macos: true``; with it, a ``UserWarning`` is issued and the
     record says so (``agent_network_unenforceable``)."""
     unenforceable = platform == "darwin" and backend != "stub"
@@ -242,8 +243,10 @@ def agent_network_policy(
         )
     if unenforceable:
         warnings.warn(
-            f"agent backend {backend!r} on macOS: the agent's shell commands have unrestricted "
-            f"network (allow_agent_network_on_macos: true)",
+            f"agent backend {backend!r} on macOS (allow_agent_network_on_macos: true): the "
+            f"agent's shell commands have unrestricted network, and may read secrets from the "
+            f"environments of the user's other processes; macOS runs are for development and "
+            f"stub agents, real-agent runs belong on Linux (docs/sandbox.md)",
             UserWarning,
             stacklevel=2,
         )

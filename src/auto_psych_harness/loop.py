@@ -3,7 +3,7 @@
 ``run(config)`` does, in order:
 
 1. **Open the run.** First refuse, before writing anything, a budgeted run whose agent model
-   has no price (``require_priced_model``) and, on macOS, a real agent without
+   has no price or that sets no ``max_call_usd`` (``require_priced_model``) and, on macOS, a real agent without
    ``allow_agent_network_on_macos`` (``agent_network_policy``). Load the task, split its groups into visible, hidden and
    lockbox (``split.py``), check that every response is one the family can
    score for its trial (else ``TaskError``, before any agent runs), and write ``run.json`` (the resolved config, config
@@ -132,7 +132,8 @@ class Run:
         # Refuse before anything is written: a budget needs a priced model (fail closed), and
         # on macOS a real agent's shell has the network unless the config opts in.
         prices = {model: ModelPrice(**price) for model, price in cfg.prices.items()}
-        require_priced_model(cfg.agent.backend, cfg.agent.model, cfg.budget_usd, prices)
+        require_priced_model(cfg.agent.backend, cfg.agent.model, cfg.budget_usd, prices,
+                             max_call_usd=cfg.max_call_usd)
         self.agent_network = agent_network_policy(
             cfg.agent.backend, allow_agent_network_on_macos=cfg.allow_agent_network_on_macos)
         self.task = load_task(cfg.task)
@@ -443,7 +444,7 @@ class Run:
         An ``InfrastructureError`` removes the marker."""
         workspace = adir / "workspace"
         if not (adir / "agent.json").exists():
-            self.spend.check_budget(self.cfg.budget_usd)
+            self.spend.check_budget(self.cfg.budget_usd, self.cfg.max_call_usd)
             shutil.rmtree(adir, ignore_errors=True)
             self._prepare_workspace(workspace, previous)
             write_text_atomic(adir / "prompt.md", prompt)

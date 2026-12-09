@@ -8,11 +8,13 @@ otherwise the cost is estimated from the run's own ``prices`` (if given) and the
 ``price_unknown: True`` and ``cost_usd: None`` rather than silently recorded as ``$0``.
 
 Budgets fail closed. :func:`require_priced_model` refuses to start a budgeted run
-whose agent model has no known price. :meth:`SpendTracker.check_budget` stops new
-calls once the spend so far, plus a per-call estimate (the costliest call so far,
-which also stands in for any call whose cost is unknown), would exceed the budget.
+whose real agent model has no known price or that sets no ``max_call_usd`` (a bound
+on one call's cost). :meth:`SpendTracker.check_budget` stops new calls once the spend
+so far, plus an estimate of the next call (``max_call_usd`` until a call has cost
+something, then the costliest call so far), would exceed the budget; a call whose
+cost is unknown (no usage reported, as after a timeout) is charged ``max_call_usd``.
 A call already running is never stopped, so the one in-flight call can still
-overshoot the budget (by more than the estimate if it is the costliest yet).
+overshoot the budget if it costs more than its estimate.
 """
 
 from __future__ import annotations
@@ -119,17 +121,26 @@ def require_priced_model(
     model: str | None,
     budget_usd: float | None,
     prices: Mapping[str, ModelPrice] | None = None,
+    max_call_usd: float | None = None,
 ) -> None:
     """Raise ``ValueError`` if a run with ``budget_usd`` set would call a real agent whose
-    ``model`` has no known price (in ``prices`` or :data:`MODEL_PRICES`); such calls would
-    otherwise count as $0. ``model=None`` (the CLI's default model) has no known price.
-    Stub agents and runs without a budget pass."""
-    if budget_usd is None or backend == "stub" or lookup_price(model, prices) is not None:
+    ``model`` has no known price (in ``prices`` or :data:`MODEL_PRICES`), or without
+    ``max_call_usd``, the estimate of a call before any has cost something and the charge
+    for a call that reports no usage; either way calls would count as $0. ``model=None``
+    (the CLI's default model) has no known price. Stub agents and runs without a budget
+    pass."""
+    if budget_usd is None or backend == "stub":
         return
-    raise ValueError(
-        f"budget_usd is set but agent model {model!r} has no known price, so its calls would "
-        f"count as $0; name a priced model or give its price in the run config's prices"
-    )
+    if lookup_price(model, prices) is None:
+        raise ValueError(
+            f"budget_usd is set but agent model {model!r} has no known price, so its calls would "
+            f"count as $0; name a priced model or give its price in the run config's prices"
+        )
+    if max_call_usd is None:
+        raise ValueError(
+            "budget_usd is set but max_call_usd is not: set it to the most one agent call may "
+            "cost, the estimate before any call has a cost and the charge for calls without usage"
+        )
 
 
 class SpendTracker:
@@ -198,19 +209,21 @@ class SpendTracker:
             "cost_complete": n_missing == 0 and n_unknown == 0,
         }
 
-    def check_budget(self, budget_usd: float | None) -> None:
+    def check_budget(self, budget_usd: float | None, max_call_usd: float | None = None) -> None:
         """Raise :class:`InfrastructureError` unless one more call fits in ``budget_usd``.
 
-        The next call is estimated at the costliest recorded call; each recorded call of
-        unknown cost (no usage reported, or no price) also counts at that estimate. A call
-        is refused when ``spent + estimate`` would exceed the budget. The call that is then
+        The next call is estimated at the costliest recorded call, or at ``max_call_usd``
+        before any call has a cost. Each recorded call of unknown cost (no usage reported,
+        or no price) is charged ``max_call_usd`` (without it, the estimate). A call is
+        refused when ``spent + estimate`` would exceed the budget. The call that is then
         allowed can still overshoot: its cost is known only once it ends."""
         if budget_usd is None:
             return
         costs = [r.get("cost_usd") for r in self.records()]
         known = [float(c) for c in costs if c is not None]
-        estimate = max(known, default=0.0)
-        spent = sum(known) + estimate * (len(costs) - len(known))
+        estimate = max(known) if known else (max_call_usd or 0.0)
+        unknown_charge = estimate if max_call_usd is None else max_call_usd
+        spent = sum(known) + unknown_charge * (len(costs) - len(known))
         if spent + estimate > budget_usd:
             raise InfrastructureError(
                 f"run budget exceeded: spent ${spent:.4f} plus ${estimate:.4f} for the next call "

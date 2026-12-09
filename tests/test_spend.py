@@ -181,7 +181,7 @@ def test_calls_that_report_no_usage_are_charged_max_call_usd(tmp_path):
     with pytest.raises(InfrastructureError, match="budget"):
         tracker.check_budget(1.0, max_call_usd=0.3)  # $0.90 + $0.30 does not
     with pytest.raises(InfrastructureError, match="budget"):
-        tracker.check_budget(0.01, max_call_usd=0.001)  # never counted as $0
+        tracker.check_budget(0.0035, max_call_usd=0.001)  # never counted as $0
 
 
 def test_spend_tracker_prices_unlisted_models_from_config_prices(tmp_path):

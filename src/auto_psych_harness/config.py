@@ -63,6 +63,7 @@ class RunConfig:
     duplicate_tolerance: float = 1e-3
     model_timeout_s: float = 600.0   # wall-clock limit per candidate worker job (seeds have none)
     budget_usd: float | None = None  # optional USD spend ceiling across agent calls
+    max_call_usd: float | None = None  # bound on one agent call's cost; needed with a budget and a real agent
     sandbox: bool = True             # run model workers and CLI agents in the OS sandbox
     allow_agent_network_on_macos: bool = False  # let real agents run on macOS, whose sandbox cannot cut their shell's network
     prices: dict[str, dict[str, float]] = field(default_factory=dict)  # USD per 1M tokens, by model (``PRICE_KEYS``)
@@ -91,6 +92,7 @@ TOP_LEVEL_KEYS = {
     "duplicate_tolerance",
     "model_timeout_s",
     "budget_usd",
+    "max_call_usd",
     "sandbox",
     "allow_agent_network_on_macos",
     "prices",
@@ -179,6 +181,13 @@ def load_config(path: Path) -> RunConfig:
         budget_usd = float(budget_raw)
         if not math.isfinite(budget_usd) or budget_usd <= 0:
             raise ValueError(f"{path}: budget_usd must be a positive finite number")
+    max_call_raw = raw.get("max_call_usd")
+    max_call_usd: float | None = None
+    if max_call_raw is not None:
+        if isinstance(max_call_raw, bool) or not isinstance(max_call_raw, (int, float)) \
+                or not math.isfinite(max_call_raw) or max_call_raw <= 0:
+            raise ValueError(f"{path}: max_call_usd must be a positive finite number")
+        max_call_usd = float(max_call_raw)
     return RunConfig(
         label=raw["label"],
         run_dir=root / raw["run_dir"],
@@ -192,6 +201,7 @@ def load_config(path: Path) -> RunConfig:
         duplicate_tolerance=float(raw.get("duplicate_tolerance", 1e-3)),
         model_timeout_s=float(raw.get("model_timeout_s", 600.0)),
         budget_usd=budget_usd,
+        max_call_usd=max_call_usd,
         sandbox=sandbox,
         allow_agent_network_on_macos=allow_agent_network_on_macos,
         prices=prices,
