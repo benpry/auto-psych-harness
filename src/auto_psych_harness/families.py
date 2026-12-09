@@ -50,6 +50,8 @@ class Bernoulli:
 
     name = "bernoulli"
     nuisance_params: tuple[str, ...] = ()
+    prediction_description = ("The response is binary, so the prediction is a NumPy array with "
+                              "P(response = 1) for each trial, a number in [0, 1].")
 
     def prediction_sizes(self, context: Any, n: int) -> np.ndarray:
         return np.ones(n, dtype=int)

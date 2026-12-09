@@ -22,6 +22,7 @@ the model worker (``worker.py``), never in the harness process.
 
 from __future__ import annotations
 
+from string import Template
 import ast
 import hashlib
 import math
@@ -142,8 +143,11 @@ class PredictiveContract:
     def declared_params(tree: ast.Module, filename: str) -> tuple[str, ...]:
         return declared_params(tree, filename)
 
-    def prompt_fragment(self) -> str:
-        return files("auto_psych_harness.contracts").joinpath("predictive.md").read_text(encoding="utf-8")
+    def prompt_fragment(self, family: Any) -> str:
+        """``predictive.md``, with the family's ``prediction_description``
+        saying what a prediction is."""
+        text = files("auto_psych_harness.contracts").joinpath("predictive.md").read_text(encoding="utf-8")
+        return Template(text).substitute(prediction=family.prediction_description)
 
     def validate(self, path: Path, data: ModelData, family: Any) -> PredictiveModel:
         path = Path(path).resolve()

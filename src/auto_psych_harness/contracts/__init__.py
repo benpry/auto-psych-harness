@@ -1,7 +1,7 @@
 """Model contracts: what a model file must define, chosen per run by name.
 
 A contract has a ``name``, the ``model_filename`` agents write, the
-``fitters`` that can fit its models, a ``prompt_fragment()`` that explains it
+``fitters`` that can fit its models, a ``prompt_fragment(family)`` that explains it
 to agents, ``validate(path, data, family)`` which loads a file into a
 ``LoadedModel`` or raises ``ContractViolation``, and
 ``check_model(path, data, family, fitter)``, the self-check agents run. See
@@ -28,7 +28,7 @@ class Contract(Protocol):
     model_filename: str
     fitters: tuple[str, ...]
 
-    def prompt_fragment(self) -> str: ...
+    def prompt_fragment(self, family: Any) -> str: ...
 
     def declared_params(self, tree: ast.Module, filename: str) -> tuple[str, ...]: ...
 

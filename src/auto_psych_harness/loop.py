@@ -340,7 +340,7 @@ class Run:
             group_column=self.task.group_column,
             zoo=zoo_table(rank(fits), hypotheses, {k: f.params for k, f in fits.items()}),
             ledger=ledger_digest(self.ledger.entries()),
-            contract=self.contract.prompt_fragment(),
+            contract=self.contract.prompt_fragment(self.family),
         )
 
     def _run_slot(self, r: int, s: int, role: str, target: str | None, lens: str | None) -> None:

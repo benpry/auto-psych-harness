@@ -152,6 +152,7 @@ task is plain attributes.
 class ResponseFamily(Protocol):
     name: str
     nuisance_params: tuple[str, ...]          # fitted alongside the model's own; none yet
+    prediction_description: str               # what a prediction is, for the contract's prompt
     def prediction_sizes(self, context: Any, n: int) -> np.ndarray: ...  # numbers per trial
     def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray: ...
         # the flat canonical form (sizes.sum() floats, trial after trial); raises ContractViolation
@@ -165,6 +166,9 @@ The family turns a model's prediction into a likelihood. Under the default contr
 writes the prediction and the harness owns the likelihood, so "likelihood hacking" is not
 possible and no data-contract gate is needed. `check_prediction` is the family's half of the
 contract: `bernoulli` needs a finite array of n probabilities in [0, 1].
+`prediction_description` is the family's other half: the contract's prompt says what a
+prediction is in the family's words (`bernoulli`: P(response = 1) per trial), so a task with
+another family never tells agents to return probabilities of a binary response.
 
 A prediction may hold a different number of values on each trial. The harness computes each
 trial's size from the trusted context with `prediction_sizes` (1 for `bernoulli`; the option
@@ -191,7 +195,7 @@ class Contract(Protocol):
     name: str
     model_filename: str               # what the agent writes in its workspace
     fitters: tuple[str, ...]          # the Fitters that can fit this contract's models
-    def prompt_fragment(self) -> str: ...   # markdown that explains the contract to agents
+    def prompt_fragment(self, family: ResponseFamily) -> str: ...  # explains the contract to agents
     def validate(self, path: Path, data: ModelData, family: ResponseFamily) -> LoadedModel: ...
     def check_model(self, path: Path, data: ModelData, family: ResponseFamily,
                     fitter: Fitter) -> str: ...

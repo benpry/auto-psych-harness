@@ -6,9 +6,8 @@ Write your model as one self-contained Python file, `model.py`, in your workspac
 - `PARAMS`: a dict literal mapping each free parameter's name (an identifier) to finite
   `(low, high)` bounds, for example `PARAMS = {"beta": (0.0, 10.0)}`. It may be empty. Write the
   names out in the literal: the harness reads them from the file;
-- `predict(params, context)`: return the model's prediction for **every** trial in `context`, as a
-  NumPy array. `params` maps each name in `PARAMS` to a float. For a binary response the prediction
-  is P(response = 1) on each trial, a number in [0, 1].
+- `predict(params, context)`: return the model's prediction for **every** trial in `context`.
+  `params` maps each name in `PARAMS` to a float. $prediction
 
 `predict` may be called with any set of trials: all visible trials at once, but held-out trials a
 few at a time (each group's next trial, in order). Compute each trial's prediction from its own
