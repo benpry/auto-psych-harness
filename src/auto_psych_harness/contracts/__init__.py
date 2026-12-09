@@ -37,10 +37,16 @@ class Contract(Protocol):
     def check_model(self, path: Path, data: ModelData, family: Any, fitter: Any) -> str: ...
 
 
-CONTRACTS: dict[str, Contract] = {"predictive": PredictiveContract()}
+CONTRACTS: dict[str, type[Contract] | Contract] = {"predictive": PredictiveContract}
 
 
-def get_contract(name: str) -> Contract:
+def get_contract(name: str, **options: Any) -> Contract:
+    """Build a model contract by name, passing any contract-specific options."""
     if name not in CONTRACTS:
         raise KeyError(f"no model contract named {name!r}; known: {sorted(CONTRACTS)}")
-    return CONTRACTS[name]
+    entry = CONTRACTS[name]
+    if callable(entry):
+        return entry(**options)
+    if options:
+        raise TypeError(f"contract {name!r} takes no options; got {sorted(options)}")
+    return entry

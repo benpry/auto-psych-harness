@@ -20,7 +20,8 @@ from typing import Any
 
 import yaml
 
-from auto_psych_harness.contracts import CONTRACTS
+from auto_psych_harness.contracts import CONTRACTS, get_contract
+from auto_psych_harness.fitting import get_fitter
 from auto_psych_harness.records import SCHEMA_VERSION
 
 LABELS = ("exploratory", "confirmatory")
@@ -79,6 +80,7 @@ class RunConfig:
     sandbox: bool = True             # run model workers and CLI agents in the OS sandbox
     allow_agent_network_on_macos: bool = False  # let real agents run on macOS, whose sandbox cannot cut their shell's network
     prices: dict[str, dict[str, float]] = field(default_factory=dict)  # USD per 1M tokens, by model (``PRICE_KEYS``)
+    contract_options: dict[str, Any] = field(default_factory=dict)
     config_hash: str = ""
     schema_version: int = SCHEMA_VERSION
 
@@ -230,6 +232,16 @@ def _split(path: Path, raw: Any) -> SplitConfig:
     )
 
 
+def _finite_number(path: Path, name: str, raw: Any, *, allow_zero: bool = False) -> float:
+    kind = "non-negative" if allow_zero else "positive"
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        raise ValueError(f"{path}: {name} must be a {kind} finite number")
+    val = float(raw)
+    if (val < 0) if allow_zero else (val <= 0):
+        raise ValueError(f"{path}: {name} must be a {kind} finite number")
+    return val
+
+
 def load_config(path: Path) -> RunConfig:
     """Read and check a run config; raises ``ValueError`` naming the problem."""
     path = Path(path).resolve()
@@ -251,22 +263,55 @@ def load_config(path: Path) -> RunConfig:
     missing = [k for k in REQUIRED_KEYS if k not in raw or raw[k] is None]
     if missing:
         raise ValueError(f"{path}: missing required config keys {missing}")
-    if not isinstance(raw["contract"], str) or raw["contract"] not in CONTRACTS:
-        raise ValueError(f"{path}: unknown contract {raw['contract']!r}; known: {sorted(CONTRACTS)}")
+
+    contract_raw = raw["contract"]
+    if isinstance(contract_raw, str):
+        contract_name = contract_raw
+        contract_options: dict[str, Any] = {}
+    elif isinstance(contract_raw, dict):
+        contract_dict = dict(contract_raw)
+        contract_name = contract_dict.pop("name", None)
+        if not isinstance(contract_name, str) or not contract_name:
+            raise ValueError(f"{path}: contract.name is required and must be a string")
+        contract_options = contract_dict
+    else:
+        raise ValueError(f"{path}: contract must be a string or mapping; got {type(contract_raw).__name__}")
+    if contract_name not in CONTRACTS:
+        raise ValueError(f"{path}: unknown contract {contract_name!r}; known: {sorted(CONTRACTS)}")
+    try:
+        contract_obj = get_contract(contract_name, **contract_options)
+    except (TypeError, ValueError, KeyError) as exc:
+        raise ValueError(f"{path}: invalid options for contract {contract_name!r}: {exc}") from exc
+
     fitter_raw = raw.get("fitter")
     if fitter_raw is not None and not isinstance(fitter_raw, dict):
         raise ValueError(f"{path}: fitter must be a mapping")
     fitter_dict = dict(fitter_raw or {})
     fitter = FitterConfig(name=fitter_dict.pop("name", "mle"), options=fitter_dict)
-    allowed = CONTRACTS[raw["contract"]].fitters
+    allowed = contract_obj.fitters
     if not isinstance(fitter.name, str) or fitter.name not in allowed:
-        raise ValueError(f"{path}: fitter {fitter.name!r} cannot fit {raw['contract']!r} models; use one of {allowed}")
+        raise ValueError(f"{path}: fitter {fitter.name!r} cannot fit {contract_name!r} models; use one of {allowed}")
+    try:
+        get_fitter(fitter.name, **fitter.options)
+    except (TypeError, ValueError, KeyError) as exc:
+        raise ValueError(f"{path}: invalid options for fitter {fitter.name!r}: {exc}") from exc
+
     if not isinstance(raw["agent"], dict):
         raise ValueError(f"{path}: agent must be a mapping")
     agent_raw = dict(raw["agent"])
     if not agent_raw.get("backend") or not isinstance(agent_raw["backend"], str):
         raise ValueError(f"{path}: agent.backend is required and must be a string")
-    options = dict(agent_raw.pop("options", None) or {})
+    raw_agent_options = agent_raw.pop("options", None)
+    if raw_agent_options is not None and not isinstance(raw_agent_options, dict):
+        raise ValueError(f"{path}: agent.options must be a mapping")
+    options = dict(raw_agent_options or {})
+    unknown_agent = [k for k in agent_raw if not isinstance(k, str) or k not in {"backend", "model", "timeout_s"}]
+    if unknown_agent:
+        raise ValueError(f"{path}: unknown agent keys {unknown_agent}")
+    if "model" in agent_raw and agent_raw["model"] is not None and not isinstance(agent_raw["model"], str):
+        raise ValueError(f"{path}: agent.model must be a string or null")
+    if "timeout_s" in agent_raw:
+        agent_raw["timeout_s"] = _finite_number(path, "agent.timeout_s", agent_raw["timeout_s"])
     if agent_raw["backend"] == "stub":
         options["proposals"] = {k: root / v for k, v in (options.get("proposals") or {}).items()}
     for key in ("rounds", "slots"):
@@ -281,34 +326,26 @@ def load_config(path: Path) -> RunConfig:
         raise ValueError(f"{path}: allow_agent_network_on_macos must be a boolean")
     prices = _prices(path, raw.get("prices") or {})
     budget_raw = raw.get("budget_usd")
-    budget_usd: float | None
-    if budget_raw is None:
-        budget_usd = None
-    else:
-        if isinstance(budget_raw, bool) or not isinstance(budget_raw, (int, float)):
-            raise ValueError(f"{path}: budget_usd must be a positive finite number")
-        budget_usd = float(budget_raw)
-        if not math.isfinite(budget_usd) or budget_usd <= 0:
-            raise ValueError(f"{path}: budget_usd must be a positive finite number")
+    budget_usd = None if budget_raw is None else _finite_number(path, "budget_usd", budget_raw)
     max_call_raw = raw.get("max_call_usd")
-    max_call_usd: float | None = None
-    if max_call_raw is not None:
-        if isinstance(max_call_raw, bool) or not isinstance(max_call_raw, (int, float)) \
-                or not math.isfinite(max_call_raw) or max_call_raw <= 0:
-            raise ValueError(f"{path}: max_call_usd must be a positive finite number")
-        max_call_usd = float(max_call_raw)
+    max_call_usd = None if max_call_raw is None else _finite_number(path, "max_call_usd", max_call_raw)
+    duplicate_tolerance = _finite_number(
+        path, "duplicate_tolerance", raw.get("duplicate_tolerance", 1e-3), allow_zero=True
+    )
+    model_timeout_s = _finite_number(path, "model_timeout_s", raw.get("model_timeout_s", 600.0))
     return RunConfig(
         label=raw["label"],
         run_dir=root / raw["run_dir"],
         task=root / raw["task"],
-        contract=raw["contract"],
+        contract=contract_name,
+        contract_options=contract_options,
         fitter=fitter,
         agent=AgentConfig(**agent_raw, options=options),
         rounds=raw["rounds"],
         slots=raw["slots"],
         split=_split(path, raw.get("split")),
-        duplicate_tolerance=float(raw.get("duplicate_tolerance", 1e-3)),
-        model_timeout_s=float(raw.get("model_timeout_s", 600.0)),
+        duplicate_tolerance=duplicate_tolerance,
+        model_timeout_s=model_timeout_s,
         budget_usd=budget_usd,
         max_call_usd=max_call_usd,
         sandbox=sandbox,
