@@ -65,6 +65,7 @@ from auto_psych_harness.prompts import ledger_digest, proposer_prompt, role_brie
 from auto_psych_harness.ranking import duplicate_of, rank
 from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
 from auto_psych_harness.runtime.provenance import code_commit
+from auto_psych_harness.runtime.spend import SpendTracker
 from auto_psych_harness.split import split_groups
 from auto_psych_harness.task import load_task, model_data, reveal_steps
 from auto_psych_harness.worker import FitJob, run_job
@@ -126,6 +127,7 @@ class Run:
         self.backend = backend or get_backend(cfg.agent.backend, **cfg.agent.options)
         self.zoo = Zoo(self.dir / "zoo")
         self.ledger = Ledger(self.dir / "ledger.jsonl")
+        self.spend = SpendTracker(self.dir)
         self._open()
 
     # -- opening -----------------------------------------------------------
@@ -164,6 +166,7 @@ class Run:
                 "fitter": self.cfg.fitter.name,
                 "split_sizes": {s: sum(v == s for v in assignment.values()) for s in ("visible", "hidden", "lockbox")},
                 "harness_version": version("auto-psych-harness"),
+                "spend": self.spend.summary(),
             })
         which = groups.map(assignment)
         rows = {s: df[which == s].reset_index(drop=True) for s in ("visible", "hidden", "lockbox")}
@@ -381,6 +384,7 @@ class Run:
         An ``InfrastructureError`` removes the marker."""
         workspace = adir / "workspace"
         if not (adir / "agent.json").exists():
+            self.spend.check_budget(self.cfg.budget_usd)
             shutil.rmtree(adir, ignore_errors=True)
             self._prepare_workspace(workspace, previous)
             write_text_atomic(adir / "prompt.md", prompt)
@@ -389,6 +393,7 @@ class Run:
                 model_filename=self.contract.model_filename, model=self.cfg.agent.model,
                 timeout_s=self.cfg.agent.timeout_s,
             ))
+            self._record_spend(call_id, outcome)
             self._check_outcome(call_id, outcome)
             write_json(adir / "agent.json", {"call_id": call_id, **outcome.to_record()})
         model_path = workspace.absolute() / self.contract.model_filename
@@ -422,6 +427,20 @@ class Run:
         return Evaluation(False, UNFINISHED, model_file.docstring if model_file else "",
                           detail="an earlier run stopped while evaluating this model", error_type=UNFINISHED_TYPE,
                           source=model_file.source if model_file else None)
+
+    def _record_spend(self, call_id: str, outcome: AgentOutcome) -> None:
+        self.spend.record(
+            call_id=call_id,
+            backend=self.backend.name,
+            model=self.cfg.agent.model,
+            status=outcome.status,
+            usage=outcome.usage,
+        )
+        manifest_path = self.dir / "run.json"
+        if manifest_path.exists():
+            manifest = read_json(manifest_path)
+            manifest["spend"] = self.spend.summary()
+            write_json(manifest_path, manifest)
 
     @staticmethod
     def _check_outcome(call_id: str, outcome: AgentOutcome) -> None:
