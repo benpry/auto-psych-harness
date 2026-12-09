@@ -1,10 +1,15 @@
 """Run a model's code in a child process that never sees held-out responses.
 
-The invariant: **no process that executes model code ever holds a held-out
-response.** The harness process loads no model code. For each evaluation it
-starts a child (``run_job``), which is started by a fork server (itself a
-fresh interpreter) and so inherits none of the parent's memory. The child
-works in two phases.
+The invariant: **when model code predicts a held-out trial, it has seen only
+the visible data and the contexts of held-out trials at the same or an
+earlier step** (which the task built from responses of earlier steps of
+their own groups); never the response of that trial or of a later one. The
+harness process loads no model code. For each evaluation it starts a child
+(``run_job``): a fresh interpreter spawned by the harness itself, which
+inherits none of the harness's memory and shares no process (no fork
+server) with other jobs. Starting it and its handshake must finish within
+``START_TIMEOUT_S``, or the harness raises ``InfrastructureError``. The
+child works in two phases.
 
 - **Phase 1 (visible).** The child gets only the visible rows, with their
   responses. It validates the model, fits it (or takes given parameters) and
@@ -89,13 +94,14 @@ from auto_psych_harness.errors import ContractViolation, InfrastructureError
 from auto_psych_harness.modelfile import ModelFile, read_model_file
 from auto_psych_harness.task import Step
 
-PRELOAD = ["auto_psych_harness.worker", "numpy", "pandas", "scipy.optimize"]
-_CONTEXT = multiprocessing.get_context("forkserver")
-_CONTEXT.set_forkserver_preload(PRELOAD)
+# A fresh interpreter per job, started by the harness itself: no fork server or
+# other process is shared between jobs, so one job cannot stall or alter the
+# next through it. It costs about 0.5 s per job (measured on an M-series Mac).
+_CONTEXT = multiprocessing.get_context("spawn")
 
 HELD_OUT_FAILURE = "the model failed while predicting held-out trials"
 INVALID_RESULT = "the model's worker returned an invalid result"
-HANDSHAKE_TIMEOUT_S = 120.0
+START_TIMEOUT_S = 120.0   # starting the worker and its handshake, together
 TEXT_LIMIT = 2**15            # characters of a reason, detail or note the child sends
 FIT_REPLY_BASE_BYTES = 2**18  # room in a phase-1 reply for everything but the numbers
 BYTES_PER_NUMBER = 40         # a JSON float and its separator, with room to spare
@@ -370,6 +376,13 @@ def _held_out_predictions(receiver, held_out, job: FitJob, family: Any,
     return predictions, sizes
 
 
+def _start(process, errors: list) -> None:
+    try:
+        process.start()
+    except Exception as exc:  # noqa: BLE001  (reported by the caller)
+        errors.append(exc)
+
+
 def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
     """Run ``job`` in a fresh child process, in the two phases of the module
     docstring, and return the result. ``timeout_s`` limits the time after
@@ -404,15 +417,20 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
     process = _CONTEXT.Process(target=_child_main, args=(child_job, sender, alive_receiver, held_out_receiver),
                                daemon=True)
     try:
-        try:
-            process.start()
-        except Exception as exc:
-            raise InfrastructureError(f"could not start a model worker for {name}: {exc}") from exc
+        start_deadline = time.monotonic() + START_TIMEOUT_S
+        start_errors: list[BaseException] = []
+        starter = threading.Thread(target=_start, args=(process, start_errors), daemon=True)
+        starter.start()
+        starter.join(START_TIMEOUT_S)
+        if starter.is_alive():
+            raise InfrastructureError(f"the model worker for {name} did not start within {START_TIMEOUT_S:g} s")
+        if start_errors:
+            raise InfrastructureError(f"could not start a model worker for {name}: {start_errors[0]}")
         sender.close()
         alive_receiver.close()
         held_out_receiver.close()
         try:
-            hello = json.loads(_recv(receiver, time.monotonic() + HANDSHAKE_TIMEOUT_S, cap=2**20))
+            hello = json.loads(_recv(receiver, start_deadline, cap=2**20))
         except (EOFError, ValueError, _Stalled, _TooLarge):
             hello = None
         if not isinstance(hello, dict) or hello.get("handshake") != "ready":
@@ -461,5 +479,6 @@ def run_job(job: FitJob, timeout_s: float | None = None) -> dict:
         alive_sender.close()
         held_out_sender.close()
         receiver.close()
-        process.join(5)
+        if process.pid is not None:
+            process.join(5)
         shutil.rmtree(workdir, ignore_errors=True)
