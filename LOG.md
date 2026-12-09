@@ -77,3 +77,30 @@ Lessons learned while building the harness. Newest last.
   and the worker in an empty temp dir, a model can still find `data.csv` from the harness
   package's location. Only the step-2 filesystem sandbox closes that; the adversary's test is
   `xfail(strict=True)` so it flips loudly when the sandbox lands.
+
+## 2026-12-08: third review (forged numbers, stalled reads, text channels)
+
+- **Validate every number a model process sends, not just its type.** `10**400` is a valid JSON
+  integer and passed an `isinstance(v, (int, float))` check, then `float()` raised
+  `OverflowError` outside any handler and killed the run (and the resumed run). Require floats
+  that convert without overflow, finite where they must be, of the exact shape, with no extra
+  keys; booleans are ints in Python and must be excluded by hand.
+- **`poll()` then `recv_bytes()` is not a timeout.** `poll` returns as soon as one byte arrives, so
+  a model that writes a length header and one byte blocks `recv_bytes` forever. Read the raw pipe
+  with `select` against a deadline and cap the announced size.
+- **Copy agent-written files as bytes.** Any harness-side `read_text` of a file an agent wrote can
+  raise `UnicodeDecodeError`; treat undecodable content as the model's failure.
+- **Text is a channel.** Code that has seen held-out contexts can spell them into an exception's
+  class name, parameter names or a note, and any of those reached prompts. Split the worker into
+  a visible phase (the only one whose text reaches agents) and a held-out phase that may return
+  numbers only, with one fixed reason for any failure. Compute in-sample fit statistics in the
+  harness from visible predictions.
+- **Leak detectors must scan substrings.** A token regex with word-boundary lookbehind missed
+  `k0_0.1257`. Scan for each held-out value at the data's precision wherever it sits, guarded only
+  against being part of a longer number, and test the detector on embedded forms first.
+- **`gc.get_objects()` does not list numpy arrays or dicts holding only arrays** (CPython untracks
+  them). A memory-search test must walk references from stack frames instead, or it passes
+  vacuously.
+- **Process groups stop honest models only.** A double fork plus `setsid` escapes `killpg`, and
+  model code can patch `os.killpg`. Likewise a `converged` flag computed beside model code can be
+  forged. Document such limits next to the claim; the step-2 PID namespace is the real guarantee.

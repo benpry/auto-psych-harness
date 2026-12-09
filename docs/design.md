@@ -31,22 +31,39 @@ shaped by this rule, and every new contract and fitter must keep it.
 
 - The harness process loads no model code. It holds the data, splits it, and scores.
 - For each evaluation it starts a **model worker** (`worker.py`): a child process started by a
-  fork server, so it shares none of the harness's memory. The worker receives a `FitJob`:
-  - the model file and the plug-in names;
-  - the visible `ModelData`, with its responses;
-  - the hidden (or, at the end, lockbox) **context only**, with no `y` and no groups.
-- The worker runs `Contract.validate`, `Fitter.fit` on the visible rows, and `Fitter.predict`
-  on the held-out context. It returns plain JSON: the parameters, the in-sample log-lik,
-  convergence, and the predictions.
-- The harness checks the predictions with `family.check_prediction` and scores them with
-  `family.log_prob` against the held-out responses. It reads the worker's result as JSON and
-  never unpickles it, because the model controls the worker and could send objects that run
-  code when unpickled.
+  fork server, so it shares none of the harness's memory. The worker works in two phases.
+  - **Phase 1 (visible).** The worker gets the model file, the plug-in names and the visible
+    `ModelData` with its responses, and nothing held out. It runs `Contract.validate`,
+    `Fitter.fit` and `Fitter.predict` on the visible rows, and replies in JSON: the
+    parameters, convergence, the fitter's note and the visible predictions, or the model's
+    error. Phase 1 is the only phase whose text may reach agents.
+  - **Phase 2 (held out).** Only after phase 1's reply does the harness send the hidden (or,
+    at the end, lockbox) **context only**, with no `y` and no groups. The worker replies with
+    numbers only: one float64 per trial, in a binary message of the exact expected size.
+    Any failure, malformed reply or timeout in phase 2 rejects the candidate with one fixed
+    reason ("the model failed while predicting held-out trials").
+- The harness computes the in-sample log-lik from the visible predictions and responses, so
+  the model cannot forge it. It checks the held-out predictions with `family.check_prediction`
+  and scores them with `family.log_prob` against the held-out responses. It reads replies as
+  JSON of an exact shape (parameters must be finite floats) or as raw floats, never unpickles
+  them (the model controls the worker and could send objects that run code when unpickled),
+  and reads them against the deadline with a size cap.
+
+A second rule follows: **no text made by model code that has seen a held-out context reaches
+an agent.** Before the two phases, a model could spell hidden `x` values into an exception's
+class name (which reached the repair prompt) or into forged parameter names and notes (which
+reached the zoo table). In RefBank, contexts carry earlier responses in the same game, so that
+channel would leak responses too. `tests/test_loop.py` runs three such adversaries and scans
+every prompt and workspace for hidden values embedded in any string. Step 1 assumes each
+family predicts one number per trial; a family with richer predictions needs a size per trial
+in the phase-2 format.
 
 A reviewer's adversarial model walked the stack to the held-out `y` and scored a held-out
 log-lik of −2e-10 before this rule existed. `tests/models/adversary.py`, which searches the
 stack, `gc` objects and module globals, is now held to chance. The rule covers memory only; the
-step-2 sandbox adds filesystem and network isolation around the worker.
+step-2 sandbox adds filesystem and network isolation around the worker, which also closes
+the disk as a channel (phase-2 code could write held-out contexts to a file an agent later
+reads).
 
 ## Task
 
@@ -172,7 +189,7 @@ remains available as a diagnostic, not as the ranking score.
 @dataclass(frozen=True)
 class Fit:                           # what a fitter reports from the worker
     params: dict[str, float]
-    train_loglik: float              # in-sample, visible split
+    train_loglik: float              # in-sample, visible split (the harness recomputes it)
     converged: bool
     note: str                        # why it did not converge
 
@@ -207,6 +224,12 @@ class FitResult:                     # assembled by the harness from a Fit and t
   must report convergence.
 - An untrusted fit is rejected at admission and never scored. Held-out lpd > 0 counts as
   untrusted; the open campaign once "scored" +121,409 nats this way.
+- The trust gate stops only honest models. The fitter runs in the worker beside model code,
+  so `converged` and the note are whatever the model lets the optimizer report (model code
+  can patch scipy or forge the phase-1 reply). The harness recomputes the in-sample log-lik
+  and scores held-out data itself, so a forged `converged` admits a fit that did not
+  converge but cannot inflate its score. A trustworthy convergence check needs a fitter
+  outside the model's process, which step 1 does not have.
 - Seeds are derived from the run seed and the entry id, so refits are reproducible.
 
 A task can bring its own fitter (think-aloud needed JAX gradients and shape bucketing). This
@@ -335,15 +358,15 @@ A rejected candidate gets one repair call, whose prompt carries the rejection re
 result goes through the same gates. A rejection has a `reason`, which reaches agents through the
 ledger digest and repair prompts, and a `detail`, kept in the ledger and `evaluation.json` for
 the harness only. Reasons never describe held-out rows: "the held-out log-likelihood is not
-finite", not how many trials, and an error while predicting held-out trials names only the
-exception class. Admission runs in slot order, so duplicates resolve
+finite", not how many trials, and any failure while predicting held-out trials gets one fixed
+reason (see the invariant). Admission runs in slot order, so duplicates resolve
 deterministically.
 
 **A model's failure is not an infrastructure failure.**
 
 | | Example | Result |
 |---|---|---|
-| Model failure | anything that goes wrong in the model worker after its handshake: an exception (including `ContractViolation`, `KeyboardInterrupt`, errors inside numpy called from the model), the worker dying (exit, signal, out of memory), exceeding `model_timeout_s`, a result that is not well-formed JSON (or nests too deeply to parse), a reported `error` (which the model could forge); also invalid held-out predictions, an untrusted fit, a duplicate, no file written, agent timeout | the candidate is rejected with a generic reason |
+| Model failure | anything that goes wrong in the model worker after its handshake: an exception (including `ContractViolation`, `KeyboardInterrupt`, errors inside numpy called from the model), a model file that is not UTF-8, the worker dying (exit, signal, out of memory), not delivering a whole reply within `model_timeout_s` (a reply that stalls midway included), a reply announced as larger than the cap, a phase-1 reply that is not JSON of the exact shape (numbers that are not finite floats, or nesting too deep to parse), a reported `error` (which the model could forge), any phase-2 failure; also invalid held-out predictions, an untrusted fit, a duplicate, no file written, agent timeout | the candidate is rejected with a generic reason |
 | Infrastructure failure | a model worker that fails to start or to hand-shake (before model code is loaded), every seed failing with the same exception type, `AgentOutcome.status` of `limit` or `error` | `InfrastructureError` is raised; the round is not recorded and reruns on resume |
 
 Seeds are trusted code, so if every seed fails with the same exception type (a `KeyError` from
@@ -357,10 +380,15 @@ So a failure before `ready` is the harness's, and any failure after it is attrib
 A harness bug that strikes after the handshake would reject every model alike; the seed rule
 above is the backstop that turns that into an infrastructure error.
 
-**Limits.** Candidates get `model_timeout_s` of wall-clock time after the handshake (default 600).
-Seeds are never time-limited, since their time is the baseline. On timeout, and whenever the
-harness finishes with a worker, it kills the worker's whole process group, so subprocesses the
-model started die too. If the harness itself is killed, the worker's watchdog kills the group.
+**Limits.** Candidates get `model_timeout_s` of wall-clock time after the handshake (default 600),
+both phases together; the deadline bounds the reads themselves. Seeds are never time-limited,
+since their time is the baseline. On timeout, and whenever the harness finishes with a worker,
+it kills the worker's process group; if the harness itself is killed, the worker's watchdog
+kills the group. That stops honest models and their ordinary subprocesses, **not a hostile
+model**: a double fork plus `setsid` puts a process in a new group that `killpg` never reaches
+(a review left such an orphan running under PID 1), and model code can patch `os.killpg` in
+the worker so the watchdog does nothing. Only the step-2 sandbox's PID namespace guarantees
+that everything a model started dies with its worker.
 
 Step 1 evaluates candidates in the model worker, and agent workspaces are ordinary
 directories. Two partial measures keep paths away from model code: `workspace.json` names
@@ -374,7 +402,8 @@ chance; its test is `xfail(strict=True)` until step 2. The run directory is also
 `zoo/*/fit.json` stores pointwise hidden log-probabilities and `split.json` the split.
 
 **Hard requirement for step 2:** the model worker and the agent run in a filesystem sandbox that
-cannot see the task data, the run directory, or other processes. On Linux that is bubblewrap
+cannot see the task data, the run directory, or other processes, and the worker runs in its
+own PID namespace, so ending it ends everything the model started. On Linux that is bubblewrap
 (as in think-aloud and auto-psych). macOS needs its own answer (`sandbox-exec` profiles are one
 candidate); without one, real runs are Linux-only and a Mac runs only stub agents.
 - The sandbox (step 2) wraps the worker in filesystem and network isolation. The worker's
