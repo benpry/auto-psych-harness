@@ -190,3 +190,65 @@ def test_jax_fitters_fail_with_clear_message_when_jax_missing(monkeypatch, write
         get_fitter("jax_mle").fit(model, logistic_data, seed=0)
     with pytest.raises(ImportError, match="jax"):
         get_fitter("numpyro_nuts").fit(model, logistic_data, seed=0)
+
+
+@pytest.mark.parametrize("fitter_name", ["mle", "jax_mle"])
+@pytest.mark.parametrize(
+    "options, match",
+    [
+        ({"n_starts": 0}, "n_starts"),
+        ({"n_starts": -1}, "n_starts"),
+        ({"n_starts": True}, "n_starts"),
+        ({"n_starts": False}, "n_starts"),
+        ({"n_starts": 1.5}, "n_starts"),
+        ({"n_starts": "4"}, "n_starts"),
+        ({"maxiter": 0}, "maxiter"),
+        ({"maxiter": -10}, "maxiter"),
+        ({"maxiter": True}, "maxiter"),
+        ({"maxiter": False}, "maxiter"),
+        ({"maxiter": 10.5}, "maxiter"),
+        ({"maxiter": "500"}, "maxiter"),
+    ],
+)
+def test_mle_fitters_reject_invalid_options(fitter_name, options, match):
+    with pytest.raises(ValueError, match=match):
+        get_fitter(fitter_name, **options)
+
+
+@pytest.mark.parametrize(
+    "options, match",
+    [
+        ({"num_warmup": 0}, "num_warmup"),
+        ({"num_warmup": -1}, "num_warmup"),
+        ({"num_warmup": True}, "num_warmup"),
+        ({"num_warmup": 10.5}, "num_warmup"),
+        ({"num_samples": 0}, "num_samples"),
+        ({"num_samples": -5}, "num_samples"),
+        ({"num_samples": -2, "num_chains": -2}, "num_samples"),
+        ({"num_samples": True}, "num_samples"),
+        ({"num_samples": 10.5}, "num_samples"),
+        ({"num_chains": 0}, "num_chains"),
+        ({"num_chains": -1}, "num_chains"),
+        ({"num_chains": True}, "num_chains"),
+        ({"num_chains": 2.5}, "num_chains"),
+        ({"target_accept_prob": 0}, "target_accept_prob"),
+        ({"target_accept_prob": 0.0}, "target_accept_prob"),
+        ({"target_accept_prob": -0.1}, "target_accept_prob"),
+        ({"target_accept_prob": 1}, "target_accept_prob"),
+        ({"target_accept_prob": 1.0}, "target_accept_prob"),
+        ({"target_accept_prob": 1.2}, "target_accept_prob"),
+        ({"target_accept_prob": float("nan")}, "target_accept_prob"),
+        ({"target_accept_prob": float("inf")}, "target_accept_prob"),
+        ({"target_accept_prob": float("-inf")}, "target_accept_prob"),
+        ({"target_accept_prob": True}, "target_accept_prob"),
+        ({"target_accept_prob": False}, "target_accept_prob"),
+        ({"target_accept_prob": "0.85"}, "target_accept_prob"),
+        ({"predictive_draws": True}, "predictive_draws"),
+        ({"predictive_draws": False}, "predictive_draws"),
+        ({"predictive_draws": 1.5}, "predictive_draws"),
+        ({"predictive_draws": 0}, "predictive_draws"),
+    ],
+)
+def test_numpyro_nuts_fitter_rejects_invalid_options(options, match):
+    with pytest.raises(ValueError, match=match):
+        get_fitter("numpyro_nuts", **options)
