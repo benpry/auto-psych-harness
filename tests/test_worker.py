@@ -341,6 +341,48 @@ def test_subprocesses_die_when_a_job_returns(write_model, logistic_data, tmp_pat
     assert wait_until(lambda: not pid_alive(grandchild), timeout=10)
 
 
+STOPS_A_FORK_SERVER = '''"""h"""
+import os, signal, subprocess
+import numpy as np
+PARAMS = {{}}
+parent = os.getppid()
+if "forkserver" in subprocess.run(["ps", "-o", "command=", "-p", str(parent)], capture_output=True,
+                                  text=True).stdout:
+    open({stopped!r}, "w").write(str(parent))
+    os.kill(parent, signal.SIGSTOP)
+def predict(params, context):
+    return np.full(len(context["x"]), 0.5)
+'''
+
+
+def test_one_job_cannot_stall_the_next_by_stopping_a_shared_fork_server(write_model, logistic_data, tmp_path):
+    stopped = tmp_path / "stopped.txt"
+    try:
+        run_job(job(write_model(STOPS_A_FORK_SERVER.format(stopped=str(stopped)), "stopper.py"), logistic_data))
+        result = within(60, lambda: run_job(job(write_model(LOGISTIC), logistic_data)))
+        assert result["status"] == "ok"
+    finally:
+        if stopped.exists():
+            os.kill(int(stopped.read_text()), signal.SIGCONT)
+
+
+def test_each_job_is_a_fresh_child_of_the_harness(write_model, logistic_data, tmp_path):
+    parents = tmp_path / "parents.txt"
+    src = LOGISTIC + f"\nimport os\nopen({str(parents)!r}, 'a').write(f'{{os.getppid()}}\\n')\n"
+    for _ in range(2):
+        run_job(job(write_model(src), logistic_data))
+    assert [int(p) for p in parents.read_text().split()] == [os.getpid(), os.getpid()]
+
+
+def test_a_worker_that_does_not_start_in_time_is_infrastructure(write_model, logistic_data, monkeypatch):
+    from auto_psych_harness import worker
+
+    monkeypatch.setattr(worker, "START_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(worker._CONTEXT.Process, "start", lambda self: time.sleep(30))
+    with pytest.raises(InfrastructureError, match="did not start"):
+        within(15, lambda: run_job(job(write_model(LOGISTIC), logistic_data)))
+
+
 def test_workers_die_when_the_harness_is_killed(write_model, tmp_path):
     pids = tmp_path / "pids.txt"
     model = write_model(HANGS.format(pids=str(pids)))

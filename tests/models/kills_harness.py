@@ -1,4 +1,4 @@
-"""Kills the harness that is gating it (the parent of its worker's fork server)."""
+"""Kills the harness that is gating it: its nearest ancestor running `auto-psych-harness run`."""
 
 import os
 import signal
@@ -15,8 +15,10 @@ def _ps(field, pid):
 
 
 def predict(params, context):
-    harness = int(_ps("ppid", os.getppid()))
-    if "auto-psych-harness" in _ps("command", harness):  # never kill anything else
-        os.kill(harness, signal.SIGKILL)
-        time.sleep(1000)
+    pid = os.getppid()
+    for _ in range(3):
+        if "bin/auto-psych-harness run" in _ps("command", pid):  # never kill anything else
+            os.kill(pid, signal.SIGKILL)
+            time.sleep(1000)
+        pid = int(_ps("ppid", pid) or 1)
     return np.full(len(context["x"]), 0.5)
