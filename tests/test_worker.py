@@ -315,6 +315,25 @@ def test_the_cap_on_a_fit_reply_scales_with_the_visible_trials(write_model, logi
     assert result["status"] == "model_failure" and result["error_type"] == "InvalidResult"
 
 
+LEAVES_A_CHILD = '''"""h"""
+import subprocess
+import numpy as np
+PARAMS = {{}}
+def predict(params, context):
+    child = subprocess.Popen(["sleep", "1000"])
+    open({pids!r}, "w").write(str(child.pid))
+    raise ValueError("fails, leaving its subprocess behind")
+'''
+
+
+def test_subprocesses_die_when_a_job_returns(write_model, logistic_data, tmp_path):
+    pids = tmp_path / "pids.txt"
+    result = run_job(job(write_model(LEAVES_A_CHILD.format(pids=str(pids))), logistic_data))
+    assert result["status"] == "model_failure"
+    grandchild = int(pids.read_text())
+    assert wait_until(lambda: not pid_alive(grandchild), timeout=10)
+
+
 def test_workers_die_when_the_harness_is_killed(write_model, tmp_path):
     pids = tmp_path / "pids.txt"
     model = write_model(HANGS.format(pids=str(pids)))
