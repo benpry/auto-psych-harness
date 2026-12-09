@@ -1,8 +1,11 @@
 import json
 import math
+import pickle
+import re
 import time
 from dataclasses import replace
 
+import numpy as np
 import pandas as pd
 import pytest
 from pyprojroot import here
@@ -108,29 +111,87 @@ def test_every_agent_call_saves_its_full_prompt(cfg):
     assert ledger_by_call(cfg)[BROKEN]["reason"] in repair
 
 
-def test_workspaces_and_prompts_hold_no_hidden_or_lockbox_data(cfg):
-    run(cfg)
+NUMBER = re.compile(r"(?<![\w.])(-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|true|false|True|False)(?![\w.])")
+
+
+def tokens(text):
+    """Every number or boolean in ``text``, in order, as (string, float)."""
+    out = []
+    for t in NUMBER.findall(text):
+        out.append((t, {"true": 1.0, "True": 1.0, "false": 0.0, "False": 0.0}.get(t) if t.isalpha() else float(t)))
+    return out
+
+
+def held_out_traces(text, split):
+    """Which traces of one held-out split (from ``sentinels``) ``text`` holds."""
+    found = [g for g in split["groups"] if g in text]
+    toks = tokens(text)
+    decimals = [v for t, v in toks if "." in t and len(t.split(".")[1].rstrip("0")) >= 3]
+    found += [f"context value {v}" for v in decimals if round(v, 4) in split["values"]]
+    bits = "".join(str(int(v)) if v in (0.0, 1.0) else "x" for _, v in toks)
+    if split["y_bits"] in bits or split["y_bits"] in text:
+        found.append("the response vector")
+    return found
+
+
+def sentinels(cfg, which_split):
     split = read_json(cfg.run_dir / "split.json")["groups"]
     data = load_task(TOY / "task.py").load_data()
     which = data["stimulus"].map(split)
-    visible, held_out = data[which == "visible"], data[which != "visible"]
-    held_out_lines = held_out.to_json(orient="records", lines=True).splitlines()
-    held_out_csv = held_out.to_csv(index=False, header=False).splitlines()
-    held_out_y = [json.dumps(held_out["choice"].tolist()), "".join(map(str, held_out["choice"])),
-                  ",".join(map(str, held_out["choice"]))]
-    workspaces = list(cfg.run_dir.glob("rounds/*/slot_*/workspace")) + list(
-        cfg.run_dir.glob("rounds/*/slot_*/repair/workspace"))
-    assert len(workspaces) == 11
-    for ws in workspaces:
-        shown = read_table(ws / "data/visible.jsonl")
-        pd.testing.assert_frame_equal(shown.reset_index(drop=True), visible.reset_index(drop=True),
-                                      check_dtype=False)
-        for f in [p for p in ws.rglob("*") if p.is_file()] + [ws.parent / "prompt.md"]:
-            text = f.read_bytes().decode("utf-8", errors="ignore")
-            leaked = [g for g in set(held_out["stimulus"]) if g in text]
-            assert not leaked, f"{f} names held-out groups {leaked}"
-            assert not any(line in text for line in held_out_lines + held_out_csv), f"{f} holds a held-out row"
-            assert not any(y in text for y in held_out_y), f"{f} holds the held-out responses"
+    rows = data[which == which_split]
+    visible = data[which == "visible"]
+    values = {round(v, 4) for v in pd.concat([rows["x"], rows["z"]])}
+    assert not values & {round(v, 4) for v in pd.concat([visible["x"], visible["z"]])}
+    return {"groups": set(rows["stimulus"]), "values": values,
+            "y_bits": "".join(map(str, rows["choice"])), "n": len(rows)}
+
+
+def workspace_texts(cfg):
+    """Every file of every slot workspace, and every saved prompt, as text
+    (the pickled ModelData is unpickled and dumped as JSON)."""
+    for ws in list(cfg.run_dir.glob("rounds/*/slot_*/workspace")) + list(
+            cfg.run_dir.glob("rounds/*/slot_*/repair/workspace")):
+        yield ws.parent / "prompt.md", (ws.parent / "prompt.md").read_text()
+        for f in (p for p in ws.rglob("*") if p.is_file()):
+            if f.suffix == ".pkl":
+                with f.open("rb") as handle:
+                    md = pickle.load(handle)
+                yield f, json.dumps({"context": {k: v.tolist() for k, v in md.context.items()},
+                                     "y": md.y.tolist(), "groups": list(md.groups)})
+            else:
+                yield f, f.read_bytes().decode("utf-8", errors="ignore")
+
+
+def test_workspaces_and_prompts_hold_no_hidden_or_lockbox_data(cfg):
+    run(cfg)
+    held_out = {name: sentinels(cfg, name) for name in ("hidden", "lockbox")}
+    texts = list(workspace_texts(cfg))
+    assert len({f.parent for f, _ in texts if f.name == "prompt.md"}) == 11
+    for path, text in texts:
+        for name, split in held_out.items():
+            leaked = held_out_traces(text, split)
+            assert not leaked, f"{path} holds {name} data: {leaked[:3]}"
+    split = read_json(cfg.run_dir / "split.json")["groups"]
+    visible = {g for g, s in split.items() if s == "visible"}
+    for ws in cfg.run_dir.glob("rounds/*/slot_*/workspace"):
+        assert set(read_table(ws / "data/visible.jsonl")["stimulus"]) == visible
+        with (ws / "data/visible_model_data.pkl").open("rb") as handle:
+            assert set(pickle.load(handle).groups) == visible
+
+
+def test_the_leak_detector_finds_each_held_out_split_on_its_own(cfg):
+    run(cfg)
+    for name in ("hidden", "lockbox"):
+        split = sentinels(cfg, name)
+        group = sorted(split["groups"])[0]
+        value = sorted(split["values"])[0]
+        y = [int(b) for b in split["y_bits"]]
+        assert held_out_traces(f"see {group}", split)
+        assert held_out_traces(f"x was {value:.4f}", split)
+        assert held_out_traces(json.dumps(y), split)
+        assert held_out_traces(str(np.array(y)), split)
+        assert held_out_traces(json.dumps([bool(v) for v in y]), split)
+        assert not held_out_traces("nothing here: 0.5, 1, 0, -108.49", split)
 
 
 def test_an_untrusted_fit_is_rejected(cfg):
