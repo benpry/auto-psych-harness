@@ -47,6 +47,8 @@ import hashlib
 import math
 import pickle
 import shutil
+import tempfile
+import weakref
 from dataclasses import dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
@@ -68,7 +70,7 @@ from auto_psych_harness.records import read_json, write_json, write_table, write
 from auto_psych_harness.runtime.provenance import code_commit
 from auto_psych_harness.runtime.spend import SpendTracker
 from auto_psych_harness.split import split_groups
-from auto_psych_harness.task import load_task, model_data, reveal_steps
+from auto_psych_harness.task import copy_task_code, load_task, model_data, reveal_steps
 from auto_psych_harness.worker import FitJob, run_job
 from auto_psych_harness.zoo import Zoo
 
@@ -123,6 +125,9 @@ class Run:
         self.cfg = cfg
         self.dir = Path(cfg.run_dir)
         self.task = load_task(cfg.task)
+        # Workers and workspaces get this copy of the task's code, never the task directory.
+        self.task_code = copy_task_code(cfg.task, Path(tempfile.mkdtemp(prefix="aph-task-code-")))
+        weakref.finalize(self, shutil.rmtree, self.task_code.dir, True)
         self.contract = get_contract(cfg.contract)
         self.family = get_family(self.task.family)
         if backend is not None:
@@ -199,7 +204,7 @@ class Run:
             seed=derived_seed(self.cfg.split.seed, entry_id), train=self.data["visible"],
             predict={split: self.steps[split]}, params=params, model_file=model_file,
         ), timeout_s=None if entry_id.startswith(SEED_PREFIX) else self.cfg.model_timeout_s,
-            sandbox=self.cfg.sandbox, blocked_paths=(self.cfg.task.parent, self.dir))
+            sandbox=self.cfg.sandbox, blocked_paths=(self.cfg.task.parent, self.dir), task_code=self.task_code)
 
     def _held_out_loglik(self, result: dict, split: str) -> np.ndarray:
         """Score the worker's predictions for ``split`` here, where the responses are."""
@@ -464,20 +469,24 @@ class Run:
     def _prepare_workspace(self, workspace: Path, previous: bytes | None) -> None:
         """The agent's directory: visible data (the table, and the
         ``ModelData`` its models receive, which ``check-model`` reads), the
-        zoo's models and the task description. Nothing held out, and no path
-        outside the workspace."""
+        task's code (``task_code/``, needed to unpickle that ``ModelData``;
+        no data), the zoo's models and the task description. Nothing held
+        out, and no path outside the workspace."""
         write_table(workspace / "data" / "visible.jsonl", self.visible_rows)
         with (workspace / "data" / "visible_model_data.pkl").open("wb") as f:
             pickle.dump(self.data["visible"], f)
         (workspace / "zoo").mkdir(parents=True)
         for entry in self.zoo.entries():
             shutil.copyfile(entry.model_path, workspace / "zoo" / f"{entry.entry_id}.py")
+        shutil.copytree(self.task_code.dir, workspace / "task_code")
         write_text_atomic(workspace / "TASK.md", self.task.description())
         write_json(workspace / "workspace.json", {
             "contract": self.contract.name,
             "family": self.task.family,
             "fitter": {"name": self.cfg.fitter.name, **self.cfg.fitter.options},
             "model_data": "data/visible_model_data.pkl",
+            "task_module": self.task_code.module,
+            "task_file": f"task_code/{self.task_code.file.name}",
         })
         if previous is not None:  # the rejected model's bytes, for a repair
             (workspace / self.contract.model_filename).write_bytes(previous)

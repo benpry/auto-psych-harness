@@ -73,7 +73,7 @@ from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import ContractViolation, InfrastructureError
 from auto_psych_harness.modelfile import ModelFile, read_model_file
 from auto_psych_harness.runtime.sandbox import worker_environment, wrap_worker_command
-from auto_psych_harness.task import Step
+from auto_psych_harness.task import Step, TaskCode, load_pickle
 
 HELD_OUT_FAILURE = "the model failed while predicting held-out trials"
 INVALID_RESULT = "the model's worker returned an invalid result"
@@ -172,7 +172,8 @@ def _die_with_harness(alive: Connection) -> None:
         os._exit(1)
 
 
-def _child_main(job: FitJob, conn: Connection, alive: Connection, held_out: Connection) -> None:
+def _child_main(job: FitJob, conn: Connection, alive: Connection, held_out: Connection,
+                code: TaskCode | None = None) -> None:
     try:
         os.setsid()
         threading.Thread(target=_die_with_harness, args=(alive,), daemon=True).start()
@@ -193,7 +194,7 @@ def _child_main(job: FitJob, conn: Connection, alive: Connection, held_out: Conn
     conn.send_bytes(payload.encode("utf-8"))
     if model is None:
         return
-    while (step := pickle.loads(held_out.recv_bytes())) is not None:
+    while (step := load_pickle(held_out.recv_bytes(), code)) is not None:
         conn.send_bytes(predict_step(model, params, plugins[2], *step))
     conn.close()
 
@@ -204,13 +205,16 @@ def _worker_cli(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--reply-fd", type=int, required=True)
     parser.add_argument("--alive-fd", type=int, required=True)
     parser.add_argument("--held-out-fd", type=int, required=True)
+    parser.add_argument("--task-module")
+    parser.add_argument("--task-file")
     args = parser.parse_args(argv)
+    code = TaskCode(args.task_module, Path(args.task_file)) if args.task_file else None
     job_conn = Connection(args.job_fd, writable=False)
     reply_conn = Connection(args.reply_fd, readable=False)
     alive_conn = Connection(args.alive_fd, writable=False)
     held_out_conn = Connection(args.held_out_fd, writable=False)
     try:
-        job = pickle.loads(job_conn.recv_bytes())
+        job = load_pickle(job_conn.recv_bytes(), code)
         job_conn.close()
     except BaseException:  # noqa: BLE001
         try:
@@ -218,7 +222,7 @@ def _worker_cli(argv: Sequence[str] | None = None) -> int:
         except OSError:
             pass
         return 1
-    _child_main(job, reply_conn, alive_conn, held_out_conn)
+    _child_main(job, reply_conn, alive_conn, held_out_conn, code)
     return 0
 
 
@@ -453,6 +457,7 @@ def run_job(
     *,
     sandbox: bool = True,
     blocked_paths: Sequence[Path] = (),
+    task_code: TaskCode | None = None,
 ) -> dict:
     """Run ``job`` in a fresh (and by default OS-sandboxed) child subprocess, in
     the two phases of the module docstring, and return the result. ``timeout_s``
@@ -466,7 +471,13 @@ def run_job(
     plus the family's nuisance parameters (with no collisions).
     The child never learns where the model file lives: the bytes are written
     into a fresh temporary directory, which becomes the child's working
-    directory after plug-ins are loaded and is removed afterwards."""
+    directory after plug-ins are loaded and is removed afterwards.
+
+    ``task_code`` (a copy of the task's code, no data) is readable in the
+    sandbox and on the child's ``sys.path``; the child unpickles the job and
+    each step with it (``task.load_pickle``), so contexts may hold objects of
+    classes the task defines and a family may live beside the task file.
+    ``blocked_paths`` (the task directory, the run directory) stay unreadable."""
     from auto_psych_harness.families import get_family, nuisance
 
     name = Path(job.model_path).name
@@ -505,6 +516,10 @@ def run_job(
         "--alive-fd", str(alive_r),
         "--held-out-fd", str(held_out_r),
     ]
+    readable = list(plugin_dirs)
+    if task_code is not None:
+        raw_cmd += ["--task-module", task_code.module, "--task-file", str(task_code.file)]
+        readable.append(task_code.dir)
     stderr_file = tempfile.TemporaryFile()
     process: subprocess.Popen | None = None
     job_sender: Connection | None = None
@@ -519,7 +534,7 @@ def run_job(
                 raw_cmd,
                 workdir=workdir,
                 blocked_paths=blocked_paths,
-                readable_paths=plugin_dirs,
+                readable_paths=readable,
                 env=base_env,
             )
             spawn_cwd = Path.cwd() if sys.platform == "darwin" else workdir

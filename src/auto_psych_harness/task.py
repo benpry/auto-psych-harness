@@ -22,6 +22,15 @@ A task is a Python file that defines ``TASK``, an object with
 - ``simulate(model, params, rng)``: the real design with responses drawn
   from ``model`` at ``params``.
 
+**Task code and task data.** The harness loads the task file under a module
+name of its own (``task_module_name``) and puts its directory on
+``sys.path``, so modules beside it (a family named ``module:attr``, helpers)
+import by name. Model workers and agents never see the task directory,
+which holds the data. They get a copy of its code instead: the ``.py`` files
+beside the task file (``copy_task_code``), which ``load_pickle`` uses to
+unpickle contexts holding objects of classes the task defines. Keep data out
+of those ``.py`` files, and do not read data when the task file is imported.
+
 See ``docs/design.md``.
 """
 
@@ -29,6 +38,9 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
+import pickle
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,17 +72,80 @@ class Task(Protocol):
     def simulate(self, model: Any, params: Mapping[str, float], rng: np.random.Generator) -> pd.DataFrame: ...
 
 
-def load_task(path: Path) -> Task:
-    """Execute a task file and return its ``TASK``."""
-    path = Path(path).resolve()
-    name = f"apharness_task_{hashlib.sha256(str(path).encode()).hexdigest()[:16]}"
+def task_module_name(path: Path) -> str:
+    """The module name a task file is loaded under, here and wherever its code is copied."""
+    return f"apharness_task_{hashlib.sha256(str(Path(path).resolve()).encode()).hexdigest()[:16]}"
+
+
+def _on_path(folder: Path) -> None:
+    if str(folder) not in sys.path:
+        sys.path.append(str(folder))
+
+
+def _exec_module(name: str, path: Path) -> Any:
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     spec.loader.exec_module(module)
+    return module
+
+
+def load_task(path: Path) -> Task:
+    """Execute a task file and return its ``TASK``. Its directory goes on
+    ``sys.path`` (at the end), so modules beside it import by name."""
+    path = Path(path).resolve()
+    _on_path(path.parent)
+    module = _exec_module(task_module_name(path), path)
     if not hasattr(module, "TASK"):
         raise ValueError(f"{path} must define TASK")
     return module.TASK
+
+
+@dataclass(frozen=True)
+class TaskCode:
+    """A copy of a task's code and no data: ``file`` is the copy of the task
+    file, beside copies of the other ``.py`` files of its directory, and
+    ``module`` the name the harness loaded the task file under."""
+
+    module: str
+    file: Path
+
+    @property
+    def dir(self) -> Path:
+        return self.file.parent
+
+
+def copy_task_code(task_path: Path, dest: Path) -> TaskCode:
+    """Copy the ``.py`` files beside ``task_path`` (not subdirectories, not
+    data) into ``dest``."""
+    task_path = Path(task_path).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    for source in sorted(task_path.parent.glob("*.py")):
+        if source.is_file():
+            shutil.copyfile(source, dest / source.name)
+    return TaskCode(task_module_name(task_path), dest / task_path.name)
+
+
+class _TaskUnpickler(pickle.Unpickler):
+    def __init__(self, file: Any, code: TaskCode) -> None:
+        super().__init__(file)
+        self.code = code
+
+    def find_class(self, module: str, name: str) -> Any:
+        if module == self.code.module and module not in sys.modules:
+            _exec_module(module, self.code.file)
+        return super().find_class(module, name)
+
+
+def load_pickle(data: bytes, code: TaskCode | None) -> Any:
+    """Unpickle what the harness pickled from task-built data, outside the
+    harness process (a model worker, ``check-model``). With ``code``, its
+    directory goes on ``sys.path`` and the task file is loaded under its
+    module name the first time the data name a class from it."""
+    if code is None:
+        return pickle.loads(data)
+    _on_path(code.dir)
+    return _TaskUnpickler(io.BytesIO(data), code).load()
 
 
 @dataclass(frozen=True)

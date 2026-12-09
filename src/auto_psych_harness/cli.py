@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import pickle
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -16,7 +15,9 @@ from auto_psych_harness.contracts import get_contract
 from auto_psych_harness.families import get_family
 from auto_psych_harness.fitting import get_fitter
 from auto_psych_harness.modelfile import read_model_file
+from auto_psych_harness.data import ModelData
 from auto_psych_harness.records import read_json
+from auto_psych_harness.task import TaskCode, load_pickle
 
 
 def run(config: Path) -> int:
@@ -29,6 +30,15 @@ def run(config: Path) -> int:
 
     print(json.dumps(run_loop(load_config(config)), indent=2))
     return 0
+
+
+def visible_model_data(workspace: Path = Path(".")) -> ModelData:
+    """The visible ``ModelData`` of an agent workspace, as its models receive
+    it. Its contexts may hold objects of classes the task defines, so it is
+    unpickled with the copy of the task's code in the workspace."""
+    spec = read_json(workspace / "workspace.json")
+    code = TaskCode(spec["task_module"], (workspace / spec["task_file"]).absolute())
+    return load_pickle((workspace / spec["model_data"]).read_bytes(), code)
 
 
 def check_model(workspace: Path = Path("."), model: str | None = None) -> int:
@@ -45,8 +55,7 @@ def check_model(workspace: Path = Path("."), model: str | None = None) -> int:
     contract = get_contract(spec["contract"])
     fitter_options = dict(spec["fitter"])
     fitter = get_fitter(fitter_options.pop("name"), **fitter_options)
-    with (workspace / spec["model_data"]).open("rb") as f:
-        data = pickle.load(f)
+    data = visible_model_data(workspace)
     path = (workspace / (model or contract.model_filename)).absolute()
     try:
         read_model_file(path, contract)  # the harness's own reading: links, FIFOs, size, PARAMS
