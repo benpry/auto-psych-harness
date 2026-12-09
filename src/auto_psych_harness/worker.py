@@ -68,6 +68,7 @@ import json
 import math
 import multiprocessing
 import os
+import pickle
 import select
 import shutil
 import signal
@@ -206,7 +207,7 @@ def _child_main(job: FitJob, conn, alive, held_out) -> None:
     conn.send_bytes(payload.encode("utf-8"))
     if model is None:
         return
-    while (step := held_out.recv()) is not None:
+    while (step := pickle.loads(held_out.recv_bytes())) is not None:
         conn.send_bytes(predict_step(model, params, plugins[2], *step))
     conn.close()
 
@@ -312,10 +313,21 @@ def _decode(payload: bytes, n_numbers: int, param_names: tuple[str, ...] | None)
     return result
 
 
-def _send_quietly(conn, obj: Any) -> None:
-    """Send ``obj`` to the child; if the child is gone, the read side reports it."""
+def _pickled(obj: Any, what: str) -> bytes:
+    """``obj`` pickled here, in the harness's main thread: a context the harness
+    built and cannot pickle is the harness's failure, not the model's."""
     try:
-        conn.send(obj)
+        return pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception as exc:  # noqa: BLE001  (pickling raises many types)
+        raise InfrastructureError(f"the harness could not send {what} to the model worker: "
+                                  f"{type(exc).__name__}: {exc}") from exc
+
+
+def _send_quietly(conn, payload: bytes) -> None:
+    """Send pickled bytes to the child (in a thread, as the child may not
+    read); if the child is gone, the read side reports it."""
+    try:
+        conn.send_bytes(payload)
     except (OSError, ValueError):
         pass
 
@@ -334,7 +346,8 @@ def _held_out_predictions(receiver, held_out, job: FitJob, family: Any,
         trial_sizes = np.zeros(n_split, dtype=int)
         for t, step in enumerate(steps):
             step_sizes = np.asarray(family.prediction_sizes(step.context, step.n), dtype=int)
-            threading.Thread(target=_send_quietly, args=(held_out, (step.context, step.n)), daemon=True).start()
+            message = _pickled((step.context, step.n), f"step {t} of the {split} split")
+            threading.Thread(target=_send_quietly, args=(held_out, message), daemon=True).start()
             expected = 1 + 8 * int(step_sizes.sum())
             try:
                 payload = _recv(receiver, deadline, cap=expected)
@@ -353,7 +366,7 @@ def _held_out_predictions(receiver, held_out, job: FitJob, family: Any,
             trial_sizes[step.index] = step_sizes
         predictions[split] = np.concatenate(trial_values) if n_split else np.zeros(0)
         sizes[split] = trial_sizes
-    _send_quietly(held_out, None)
+    _send_quietly(held_out, pickle.dumps(None))
     return predictions, sizes
 
 
