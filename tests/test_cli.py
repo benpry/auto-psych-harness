@@ -71,3 +71,15 @@ def test_a_model_that_kills_the_harness_is_rejected_when_the_run_resumes(tmp_pat
         evaluation = json.loads((tmp_path / "run/rounds" / call_id / "evaluation.json").read_text())
         assert evaluation["attempts"] == 2
     assert (tmp_path / "run/final/lockbox.json").exists()
+
+
+def test_check_model_gives_admissions_verdict_on_a_symbolic_link(tmp_path, capsys):
+    main(["run", "--config", str(toy_config(tmp_path))])
+    capsys.readouterr()
+    workspace = tmp_path / "run/rounds/round_001/slot_0/workspace"
+    real = tmp_path / "elsewhere.py"
+    real.write_bytes((workspace / "model.py").read_bytes())
+    (workspace / "model.py").unlink()
+    (workspace / "model.py").symlink_to(real)
+    assert main(["check-model", "--workspace", str(workspace)]) == 1
+    assert "symbolic link" in capsys.readouterr().out

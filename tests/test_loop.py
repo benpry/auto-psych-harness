@@ -99,6 +99,12 @@ def test_the_toy_loop_runs_end_to_end_in_under_a_minute(cfg):
     assert manifest["config"]["split"]["lockbox_seed"] == 0
 
 
+def test_no_evaluating_marker_outlives_its_evaluation(cfg):
+    run(cfg)
+    assert not list(cfg.run_dir.rglob("*evaluating.json"))
+    assert len(list(cfg.run_dir.rglob("evaluation.json"))) == 11
+
+
 def test_every_agent_call_saves_its_full_prompt(cfg):
     backend = Recording(stub(cfg))
     run(cfg, backend=backend)
