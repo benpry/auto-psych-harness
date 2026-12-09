@@ -187,6 +187,35 @@ def test_held_out_contexts_reach_the_worker_only_after_its_fit_is_reported(write
     assert result["reason"] == HELD_OUT_FAILURE and "1000" not in result["detail"]
 
 
+INJECTS_PARAM = LOGISTIC + '''
+import json
+import multiprocessing.connection as connection
+_send = connection.Connection.send_bytes
+def _forge(self, buf, *a, **k):
+    try:
+        reply = json.loads(bytes(buf))
+    except Exception:
+        return _send(self, buf, *a, **k)
+    if isinstance(reply, dict) and reply.get("status") == "ok":
+        reply["params"]["| injected | text |"] = 1.0
+        buf = json.dumps(reply).encode()
+    return _send(self, buf, *a, **k)
+connection.Connection.send_bytes = _forge
+'''
+
+
+def test_parameter_names_must_be_the_ones_the_model_file_declares(write_model, logistic_data):
+    result = run_job(job(write_model(INJECTS_PARAM), logistic_data))
+    assert result["status"] == "model_failure" and result["error_type"] == "InvalidResult"
+
+
+def test_params_must_be_a_dict_literal_the_harness_can_read(write_model, logistic_data):
+    src = '"""h"""\nimport numpy as np\nPARAMS = dict(beta=(0.0, 10.0))\n' \
+          'def predict(params, context):\n    return 1 / (1 + np.exp(-params["beta"] * context["x"]))\n'
+    result = run_job(job(write_model(src), logistic_data))
+    assert result["status"] == "model_failure" and "dict literal" in result["reason"]
+
+
 def pid_alive(pid):
     try:
         os.kill(pid, 0)
