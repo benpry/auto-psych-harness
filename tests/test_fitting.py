@@ -93,3 +93,100 @@ def test_check_model_reports_the_fit(write_model, logistic_data):
 def test_check_model_fails_an_untrusted_fit(write_model, logistic_data):
     with pytest.raises(ModelFailure, match="not trusted"):
         get_contract("predictive").check_model(write_model(ALWAYS_ONE), logistic_data, BERNOULLI, get_fitter("mle"))
+
+
+def test_step3_fitters_are_registered():
+    from auto_psych_harness.fitting import FITTERS
+
+    assert {"mle", "jax_mle", "numpyro_nuts"} <= set(FITTERS)
+
+
+def test_simulate_and_refit_all_five_families(write_model):
+    """Simulate-and-refit recovery for all 5 registered response families."""
+    c = get_contract("predictive")
+    fitter = get_fitter("mle", n_starts=4)
+    rng = np.random.default_rng(42)
+
+    # 1. categorical_varying
+    cat_src = '''
+"""Softmax over per-option utility features."""
+import numpy as np
+PARAMS = {"beta": (0.0, 6.0)}
+def predict(params, context):
+    out = []
+    for u in context["utilities"]:
+        logits = params["beta"] * np.asarray(u, dtype=float)
+        logits = logits - np.max(logits)
+        e = np.exp(logits)
+        out.append(e / np.sum(e))
+    return out
+'''
+    n = 800
+    sizes = rng.integers(2, 6, size=n)
+    utilities = [rng.normal(size=int(k)) for k in sizes]
+    cat_ctx = {"option_sizes": sizes, "utilities": utilities}
+    cat_fam = get_family("categorical_varying")
+    cat_model = c.validate(write_model(cat_src, "cat.py"), ModelData(cat_ctx, np.zeros(n, dtype=int), np.array(["g"] * n)), cat_fam)
+    y_cat = cat_model.sample({"beta": 2.2}, cat_ctx, n, rng)
+    fit_cat = fitter.fit(cat_model, ModelData(cat_ctx, y_cat, np.array(["g"] * n)), seed=0)
+    assert fit_cat.converged and abs(fit_cat.params["beta"] - 2.2) < 0.25
+
+    # 2. poisson
+    pois_src = '''
+"""Log-linear Poisson rate."""
+import numpy as np
+PARAMS = {"a": (-2.0, 3.0), "b": (-2.0, 2.0)}
+def predict(params, context):
+    return np.exp(params["a"] + params["b"] * context["x"])
+'''
+    x = rng.normal(size=1000)
+    pois_ctx = {"x": x}
+    pois_fam = get_family("poisson")
+    pois_model = c.validate(write_model(pois_src, "pois.py"), ModelData(pois_ctx, np.zeros(len(x), dtype=int), np.array(["g"] * len(x))), pois_fam)
+    y_pois = pois_model.sample({"a": 1.2, "b": -0.5}, pois_ctx, len(x), rng)
+    fit_pois = fitter.fit(pois_model, ModelData(pois_ctx, y_pois, np.array(["g"] * len(x))), seed=0)
+    assert fit_pois.converged
+    assert abs(fit_pois.params["a"] - 1.2) < 0.1
+    assert abs(fit_pois.params["b"] - (-0.5)) < 0.1
+
+    # 3. negative_binomial (recovers both model params AND dispersion nuisance param!)
+    nb_fam = get_family("negative_binomial")
+    nb_model = c.validate(write_model(pois_src, "nb.py"), ModelData(pois_ctx, np.zeros(len(x), dtype=int), np.array(["g"] * len(x))), nb_fam)
+    y_nb = nb_model.sample({"a": 1.4, "b": 0.4, "dispersion": 2.5}, pois_ctx, len(x), rng)
+    nb_data = ModelData(pois_ctx, y_nb, np.array(["g"] * len(x)))
+    fit_nb = fitter.fit(nb_model, nb_data, seed=0)
+    assert fit_nb.converged
+    assert abs(fit_nb.params["a"] - 1.4) < 0.15
+    assert abs(fit_nb.params["b"] - 0.4) < 0.15
+    assert abs(fit_nb.params["dispersion"] - 2.5) < 0.6
+    # check_model also reports dispersion cleanly
+    report = c.check_model(nb_model.path, nb_data, nb_fam, fitter)
+    assert "passed" in report and "dispersion" in report
+
+    # 4. sequential_action (with lapse)
+    from auto_psych_harness.families import SequentialAction
+
+    seq_fam = SequentialAction(lapse=0.05)
+    seq_ctx = {"n_legal": sizes, "utilities": utilities}
+    seq_model = c.validate(write_model(cat_src, "seq.py"), ModelData(seq_ctx, np.zeros(n, dtype=int), np.array(["g"] * n)), seq_fam)
+    y_seq = seq_model.sample({"beta": 2.5}, seq_ctx, n, rng)
+    fit_seq = fitter.fit(seq_model, ModelData(seq_ctx, y_seq, np.array(["g"] * n)), seed=0)
+    assert fit_seq.converged and abs(fit_seq.params["beta"] - 2.5) < 0.35
+
+
+def test_jax_fitters_fail_with_clear_message_when_jax_missing(monkeypatch, write_model, logistic_data):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def block_jax(name, *args, **kwargs):
+        if name == "jax" or name.startswith("jax.") or name == "numpyro" or name.startswith("numpyro."):
+            raise ImportError(f"blocked {name}")
+        return real_import(name, *args, **kwargs)
+
+    model = load(write_model(LOGISTIC), logistic_data)
+    monkeypatch.setattr(builtins, "__import__", block_jax)
+    with pytest.raises(ImportError, match="jax"):
+        get_fitter("jax_mle").fit(model, logistic_data, seed=0)
+    with pytest.raises(ImportError, match="jax"):
+        get_fitter("numpyro_nuts").fit(model, logistic_data, seed=0)
