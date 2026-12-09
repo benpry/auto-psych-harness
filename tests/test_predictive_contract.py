@@ -19,9 +19,18 @@ def test_predictive_contract_metadata():
     assert c.name == "predictive"
     assert c.model_filename == "model.py"
     assert "mle" in c.fitters
-    fragment = c.prompt_fragment()
+    fragment = c.prompt_fragment(BERNOULLI)
     assert "PARAMS" in fragment and "predict(params, context)" in fragment
     assert "check-model" in fragment
+
+
+def test_the_prompt_describes_the_prediction_in_the_familys_words():
+    from stub_family import RAGGED
+
+    assert BERNOULLI.prediction_description in contract().prompt_fragment(BERNOULLI)
+    assert "P(response = 1)" in BERNOULLI.prediction_description
+    ragged = contract().prompt_fragment(RAGGED)
+    assert RAGGED.prediction_description in ragged and "P(response = 1)" not in ragged
 
 
 def test_a_valid_model_loads(write_model, logistic_data):

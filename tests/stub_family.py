@@ -12,6 +12,8 @@ from auto_psych_harness.errors import ContractViolation
 
 class Ragged:
     name = "ragged"
+    prediction_description = ("For each trial, the prediction is a probability vector over its options "
+                              "(one entry per option, summing to 1).")
     nuisance_params = ()
 
     def prediction_sizes(self, context, n):
