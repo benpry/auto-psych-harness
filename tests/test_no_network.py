@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import platform
 import shutil
+import struct
+import subprocess
 import sys
 
 import pytest
@@ -22,7 +24,36 @@ def test_filter_program_is_valid_bpf_bytecode():
     assert isinstance(prog, bytes)
     assert len(prog) > 0 and len(prog) % 8 == 0
     # Contains AF_INET (2), AF_INET6 (10), and EACCES (13) constants.
-    assert len(prog) == 12 * 8
+    assert len(prog) == 14 * 8
+
+
+def test_filter_program_denies_io_uring_setup():
+    """io_uring can open sockets (IORING_OP_SOCKET) without calling socket(2), so the filter
+    must refuse io_uring_setup (x86-64 syscall 425) as well."""
+    prog = no_network.filter_program()
+    insns = [struct.unpack("HBBI", prog[i:i + 8]) for i in range(0, len(prog), 8)]
+    jeq = [i for i, (code, _jt, _jf, k) in enumerate(insns) if code == 0x15 and k == 425]
+    assert jeq, "no comparison against io_uring_setup"
+    code, jt, _jf, _k = insns[jeq[0]]
+    ret_code, _, _, ret_k = insns[jeq[0] + 1 + jt]
+    assert ret_code == 0x06 and ret_k >> 16 == 0x0005  # SECCOMP_RET_ERRNO
+
+
+@pytest.mark.slow
+@linux_x86
+def test_wrapper_blocks_io_uring_setup_on_x86_linux(tmp_path):
+    wrapper = no_network.write_shell_wrapper(tmp_path / "shell", sys.executable, shutil.which("bash"))
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import ctypes\n"
+        "libc = ctypes.CDLL(None, use_errno=True)\n"
+        "params = ctypes.create_string_buffer(120)\n"
+        "fd = libc.syscall(425, 8, params)\n"
+        "print('IO_URING_OPEN' if fd >= 0 else 'IO_URING_BLOCKED')\n"
+    )
+    out = subprocess.run([str(wrapper), "-c", f'"{sys.executable}" "{probe}"'],
+                         capture_output=True, text=True, timeout=60)
+    assert "IO_URING_BLOCKED" in out.stdout, out.stdout + out.stderr
 
 
 def test_apply_inet_filter_refuses_non_x86_linux():

@@ -3,7 +3,8 @@
 When an agent CLI must reach its LLM API over the network (so ``--unshare-net`` cannot be
 applied to the CLI itself), wrapping the agent's shell (``SHELL`` / ``CLAUDE_CODE_SHELL``)
 with this module installs a seccomp-BPF filter that denies ``socket(AF_INET|AF_INET6, ...)``
-with ``EACCES`` while allowing ``AF_UNIX`` and all other syscalls. The filter is inherited
+and ``io_uring_setup`` (io_uring can open sockets without ``socket(2)``) with ``EACCES``
+while allowing ``AF_UNIX`` and all other syscalls. The filter is inherited
 by every descendant and cannot be removed.
 
 This file also runs standalone (``python -I no_network.py <bash> [args...]``, stdlib only).
@@ -47,6 +48,7 @@ _SECCOMP_RET_ERRNO = 0x00050000
 _EACCES = 13
 _AUDIT_ARCH_X86_64 = 0xC000003E
 _NR_SOCKET_X86_64 = 41
+_NR_IO_URING_SETUP_X86_64 = 425
 _X32_SYSCALL_BIT = 0x40000000
 _AF_INET, _AF_INET6 = 2, 10
 _BPF_LD_W_ABS = 0x20
@@ -61,7 +63,8 @@ def _insn(code: int, jt: int, jf: int, k: int) -> bytes:
 
 
 def filter_program() -> bytes:
-    """BPF program: on x86-64, deny socket(AF_INET|AF_INET6) with EACCES; kill non-x86-64/x32."""
+    """BPF program: on x86-64, deny socket(AF_INET|AF_INET6) and io_uring_setup with EACCES;
+    kill non-x86-64/x32."""
     deny = _SECCOMP_RET_ERRNO | _EACCES
     prog = [
         _insn(_BPF_LD_W_ABS, 0, 0, _OFF_ARCH),
@@ -70,6 +73,8 @@ def filter_program() -> bytes:
         _insn(_BPF_LD_W_ABS, 0, 0, _OFF_NR),
         _insn(_BPF_JGE_K, 0, 1, _X32_SYSCALL_BIT),
         _insn(_BPF_RET_K, 0, 0, _SECCOMP_RET_KILL),
+        _insn(_BPF_JEQ_K, 0, 1, _NR_IO_URING_SETUP_X86_64),
+        _insn(_BPF_RET_K, 0, 0, deny),
         _insn(_BPF_JEQ_K, 0, 4, _NR_SOCKET_X86_64),
         _insn(_BPF_LD_W_ABS, 0, 0, _OFF_ARG0),
         _insn(_BPF_JEQ_K, 1, 0, _AF_INET),

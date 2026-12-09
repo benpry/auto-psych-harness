@@ -3,9 +3,16 @@
 Every agent call appends one versioned (``schema_version: 1``) JSONL record to
 ``<run_dir>/token_usage.jsonl`` via :func:`auto_psych_harness.records.append_jsonl`.
 When a CLI reports ``cost_usd`` directly, that reported value is used;
-otherwise the cost is estimated from :data:`MODEL_PRICES`. Unknown models are
-explicitly flagged with ``price_unknown: True`` and ``cost_usd: None`` rather
-than silently recorded as ``$0``.
+otherwise the cost is estimated from the run's own ``prices`` (if given) and then
+:data:`MODEL_PRICES`. Unknown models are explicitly flagged with
+``price_unknown: True`` and ``cost_usd: None`` rather than silently recorded as ``$0``.
+
+Budgets fail closed. :func:`require_priced_model` refuses to start a budgeted run
+whose agent model has no known price. :meth:`SpendTracker.check_budget` stops new
+calls once the spend so far, plus a per-call estimate (the costliest call so far,
+which also stands in for any call whose cost is unknown), would exceed the budget.
+A call already running is never stopped, so the one in-flight call can still
+overshoot the budget (by more than the estimate if it is the costliest yet).
 """
 
 from __future__ import annotations
@@ -14,7 +21,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from auto_psych_harness.agents import TokenUsage
 from auto_psych_harness.errors import InfrastructureError
@@ -79,11 +86,15 @@ def _normalize_model(model: str) -> str:
     return _DATE_SUFFIX.sub("", name)
 
 
-def lookup_price(model: str | None) -> ModelPrice | None:
-    """Return the :class:`ModelPrice` for ``model``, or ``None`` if unknown."""
+def lookup_price(model: str | None, prices: Mapping[str, ModelPrice] | None = None) -> ModelPrice | None:
+    """Return the :class:`ModelPrice` for ``model`` from ``prices`` (the run's own, by
+    model name) or else :data:`MODEL_PRICES`, or ``None`` if unknown."""
     if not model:
         return None
     normalized = _normalize_model(model)
+    own = {_normalize_model(name): price for name, price in (prices or {}).items()}
+    if normalized in own:
+        return own[normalized]
     if normalized in MODEL_PRICES:
         return MODEL_PRICES[normalized]
     # Prefix match for dated/suffixed variants (longest match wins).
@@ -93,19 +104,40 @@ def lookup_price(model: str | None) -> ModelPrice | None:
     return None
 
 
-def estimate_cost(model: str | None, usage: TokenUsage) -> float | None:
+def estimate_cost(
+    model: str | None, usage: TokenUsage, prices: Mapping[str, ModelPrice] | None = None
+) -> float | None:
     """Estimate USD cost for ``usage`` under ``model``, or ``None`` if model price is unknown."""
-    price = lookup_price(model)
+    price = lookup_price(model, prices)
     if price is None:
         return None
     return price.cost(usage)
 
 
+def require_priced_model(
+    backend: str,
+    model: str | None,
+    budget_usd: float | None,
+    prices: Mapping[str, ModelPrice] | None = None,
+) -> None:
+    """Raise ``ValueError`` if a run with ``budget_usd`` set would call a real agent whose
+    ``model`` has no known price (in ``prices`` or :data:`MODEL_PRICES`); such calls would
+    otherwise count as $0. ``model=None`` (the CLI's default model) has no known price.
+    Stub agents and runs without a budget pass."""
+    if budget_usd is None or backend == "stub" or lookup_price(model, prices) is not None:
+        return
+    raise ValueError(
+        f"budget_usd is set but agent model {model!r} has no known price, so its calls would "
+        f"count as $0; name a priced model or give its price in the run config's prices"
+    )
+
+
 class SpendTracker:
     """Tracks token usage and USD spend for one run directory."""
 
-    def __init__(self, run_dir: Path) -> None:
+    def __init__(self, run_dir: Path, prices: Mapping[str, ModelPrice] | None = None) -> None:
         self.path = Path(run_dir) / "token_usage.jsonl"
+        self.prices = dict(prices or {})
 
     def record(
         self,
@@ -118,7 +150,7 @@ class SpendTracker:
     ) -> dict[str, Any]:
         """Append one versioned usage record to ``token_usage.jsonl`` and return it."""
         reported = usage.cost_usd
-        estimated = None if usage.usage_missing else estimate_cost(model, usage)
+        estimated = None if usage.usage_missing else estimate_cost(model, usage, self.prices)
         cost = reported if reported is not None else estimated
         price_unknown = cost is None and not usage.usage_missing
         entry: dict[str, Any] = {
@@ -167,12 +199,20 @@ class SpendTracker:
         }
 
     def check_budget(self, budget_usd: float | None) -> None:
-        """Raise :class:`InfrastructureError` if cumulative spend has reached ``budget_usd``."""
+        """Raise :class:`InfrastructureError` unless one more call fits in ``budget_usd``.
+
+        The next call is estimated at the costliest recorded call; each recorded call of
+        unknown cost (no usage reported, or no price) also counts at that estimate. A call
+        is refused when ``spent + estimate`` would exceed the budget. The call that is then
+        allowed can still overshoot: its cost is known only once it ends."""
         if budget_usd is None:
             return
-        spent = self.summary()["total_cost_usd"]
-        if spent >= budget_usd:
+        costs = [r.get("cost_usd") for r in self.records()]
+        known = [float(c) for c in costs if c is not None]
+        estimate = max(known, default=0.0)
+        spent = sum(known) + estimate * (len(costs) - len(known))
+        if spent + estimate > budget_usd:
             raise InfrastructureError(
-                f"run budget exceeded: spent ${spent:.4f} >= budget_usd=${budget_usd:.4f} "
-                f"(see {self.path})"
+                f"run budget exceeded: spent ${spent:.4f} plus ${estimate:.4f} for the next call "
+                f"would pass budget_usd=${budget_usd:.4f} (see {self.path})"
             )

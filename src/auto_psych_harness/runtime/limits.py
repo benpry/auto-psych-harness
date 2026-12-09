@@ -3,7 +3,8 @@
 Account limits, rate limits, billing errors, and token usage are read strictly
 from structured JSON fields emitted by each CLI (``claude_code``, ``codex``,
 ``agy``, ``opencode``), never from regexes over assistant prose or result
-message text.
+message text. The one exception is Codex, whose error events carry only a
+message: there the CLI's own fixed limit messages are matched, in error events only.
 """
 
 from __future__ import annotations
@@ -40,6 +41,19 @@ NON_WAITABLE_ERROR_CODES = frozenset(
     }
 )
 WAITABLE_HTTP_STATUSES = frozenset({429, 529})
+
+# Codex's exec error events (``{"type": "error", "message": ...}`` and ``turn.failed`` with
+# ``error.message``) carry no code, only the CLI's own fixed error text. These prefixes of
+# that text mark limits; they are matched only in those error events, never in agent prose.
+CODEX_LIMIT_MESSAGES: tuple[tuple[str, bool], ...] = (
+    ("you've hit your usage limit", True),
+    ("usage limit reached", True),
+    ("exceeded retry limit, last status: 429", True),
+    ("quota exceeded", False),
+    ("your workspace is out of credits", False),
+    ("you're out of credits", False),
+    ("you hit your spend cap", False),
+)
 
 
 def _iter_events(stdout: str) -> list[dict[str, Any]]:
@@ -239,8 +253,23 @@ def parse_claude_output(stdout: str, stderr: str, returncode: int) -> AgentOutco
     )
 
 
+def _classify_codex_message(message: Any) -> AccountLimit | None:
+    """A limit for a Codex error event's fixed message (:data:`CODEX_LIMIT_MESSAGES`), else ``None``."""
+    if not isinstance(message, str):
+        return None
+    text = message.strip().lower()
+    for prefix, waitable in CODEX_LIMIT_MESSAGES:
+        if text.startswith(prefix):
+            return AccountLimit(waitable=waitable, resets_at=None)
+    return None
+
+
 def parse_codex_output(stdout: str, stderr: str, returncode: int) -> AgentOutcome:
-    """Parse ``codex exec --json`` NDJSON output using structured fields only."""
+    """Parse ``codex exec --json`` NDJSON output.
+
+    Limits come from structured error fields, or, for Codex's message-only ``error`` /
+    ``turn.failed`` events, from the CLI's fixed limit messages (:data:`CODEX_LIMIT_MESSAGES`).
+    Agent messages are never inspected."""
     events = _iter_events(stdout)
     inp = out = cache_read = 0
     saw_usage = False
@@ -265,10 +294,10 @@ def parse_codex_output(stdout: str, stderr: str, returncode: int) -> AgentOutcom
         elif t in ("error", "turn.failed"):
             terminal_error = True
             err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
-            found = _classify_structured_error(err, ev)
+            msg = err.get("message") or ev.get("message") or ""
+            found = _classify_structured_error(err, ev) or _classify_codex_message(msg)
             if found is not None:
                 limit = found
-            msg = err.get("message") or ev.get("message") or ""
             if msg:
                 errors.append(str(msg))
 
@@ -315,10 +344,10 @@ def parse_agy_output(stdout: str, stderr: str, returncode: int) -> AgentOutcome:
         elif t == "error":
             terminal_error = True
             err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
-            found = _classify_structured_error(err, ev)
+            msg = err.get("message") or ev.get("message") or ""
+            found = _classify_structured_error(err, ev) or _classify_codex_message(msg)
             if found is not None:
                 limit = found
-            msg = err.get("message") or ev.get("message") or ""
             if msg:
                 errors.append(str(msg))
         elif t == "result":

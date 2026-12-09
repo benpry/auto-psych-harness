@@ -85,13 +85,14 @@ def test_codex_argv_uses_stdin_marker():
     assert b.uses_stdin(call) is True
 
 
-def test_agy_argv():
+def test_agy_argv_passes_prompt_as_the_value_of_print():
+    """agy's ``-p``/``--print`` takes the prompt as its value (``agy --help``), so the
+    prompt must follow ``-p`` directly, after every other flag."""
     b = AgyBackend(sandbox=False)
     call = _make_call(Path("/tmp"), prompt="hello", model="gemini-3.1-pro-preview")
     argv = b.argv(call)
     assert argv[0] == "agy"
     for flag in (
-        "-p",
         "--output-format",
         "stream-json",
         "--dangerously-skip-permissions",
@@ -100,7 +101,17 @@ def test_agy_argv():
         "gemini-3.1-pro-preview",
     ):
         assert flag in argv
-    assert argv[-1] == "hello"
+    assert argv[-2:] == ["-p", "hello"]
+    assert argv.count("-p") == 1
+
+
+def test_agy_never_moves_a_large_prompt_to_stdin():
+    """agy has no stdin prompt mode for text input, so even a large prompt stays ``-p``'s value."""
+    b = AgyBackend(sandbox=False)
+    big = "x" * 200_000
+    call = _make_call(Path("/tmp"), prompt=big)
+    assert b.uses_stdin(call) is False
+    assert b.argv(call)[-2:] == ["-p", big]
 
 
 def test_opencode_argv():

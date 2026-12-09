@@ -209,6 +209,32 @@ def test_codex_structured_rate_limit_and_quota_errors():
     assert out_q.limit == AccountLimit(waitable=False, resets_at=None)
 
 
+@pytest.mark.parametrize(
+    "event, waitable",
+    [
+        # Codex's own error events carry only a message (ThreadErrorEvent / TurnFailedEvent).
+        ({"type": "error", "message": "You've hit your usage limit. Upgrade to Pro or try again later."}, True),
+        ({"type": "turn.failed", "error": {"message": "Usage limit reached. You've reached your usage limit."}}, True),
+        ({"type": "error", "message": "exceeded retry limit, last status: 429 Too Many Requests"}, True),
+        ({"type": "turn.failed", "error": {"message": "Quota exceeded. Check your plan and billing details."}}, False),
+        ({"type": "error", "message": "Your workspace is out of credits. Add credits to continue."}, False),
+        ({"type": "error", "message": "You hit your spend cap set in your workspace."}, False),
+    ],
+)
+def test_codex_message_only_limit_events_are_limits(event, waitable):
+    out = parse_codex_output(_ndjson(event), "", 1)
+    assert out.status == "limit", out
+    assert out.limit is not None and out.limit.waitable is waitable
+
+
+def test_codex_agent_prose_about_usage_limits_is_not_a_limit():
+    stdout = _ndjson(
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "You've hit your usage limit."}},
+        {"type": "error", "message": "stream disconnected before completion"},
+    )
+    assert parse_codex_output(stdout, "", 1).status == "error"
+
+
 def test_codex_transient_error_before_turn_completed_succeeds_but_terminal_fails():
     transient = _ndjson(
         {"type": "error", "code": "rate_limit_exceeded", "status": 429, "message": "retrying"},
