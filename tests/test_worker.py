@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from pyprojroot import here
 
+from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import InfrastructureError
 from auto_psych_harness.worker import HELD_OUT_FAILURE, FitJob, run_job
 
@@ -57,6 +58,42 @@ def test_a_model_file_that_is_not_utf8_is_the_models_failure(logistic_data, tmp_
     result = run_job(job(path, logistic_data))
     assert result["status"] == "model_failure"
     assert "UTF-8" in result["reason"]
+
+
+def ragged_data(seed, n=60):
+    rng = np.random.default_rng(seed)
+    k = rng.integers(2, 5, n)
+    return ModelData({"k": k, "x": rng.normal(size=n)}, rng.integers(0, k), np.array([f"g{i % 6}" for i in range(n)]))
+
+
+RAGGED_MODEL = '''"""Every option is equally likely, except on trials it was not first shown."""
+import numpy as np
+PARAMS = {}
+_FIRST_N = []
+def predict(params, context):
+    n = len(context["k"])
+    _FIRST_N.append(n) if not _FIRST_N else None
+    extra = 0 if n == _FIRST_N[0] or not WRONG_SIZE else 1
+    return [np.full(k + extra, 1.0 / (k + extra)) for k in context["k"]]
+'''
+
+
+def test_predictions_may_have_a_different_size_on_each_trial(write_model):
+    visible, held_out = ragged_data(0), ragged_data(1, n=45)
+    model = write_model(RAGGED_MODEL.replace("WRONG_SIZE", "False"))
+    result = run_job(job(model, visible, family="stub_family:RAGGED", predict={"hidden": (held_out.context, 45)}))
+    assert result["status"] == "ok", result
+    np.testing.assert_array_equal(result["sizes"]["hidden"], held_out.context["k"])
+    np.testing.assert_allclose(result["predictions"]["hidden"],
+                               np.concatenate([np.full(k, 1.0 / k) for k in held_out.context["k"]]))
+    assert result["train_loglik"] == pytest.approx(-np.sum(np.log(visible.context["k"])))
+
+
+def test_a_held_out_prediction_of_the_wrong_size_is_rejected(write_model):
+    visible, held_out = ragged_data(0), ragged_data(1, n=45)
+    model = write_model(RAGGED_MODEL.replace("WRONG_SIZE", "True"))
+    result = run_job(job(model, visible, family="stub_family:RAGGED", predict={"hidden": (held_out.context, 45)}))
+    assert result["status"] == "model_failure" and result["reason"] == HELD_OUT_FAILURE
 
 
 def test_a_harness_failure_before_the_handshake_is_infrastructure(write_model, logistic_data):
