@@ -1,5 +1,8 @@
+import json
+
 import pytest
 import yaml
+from pyprojroot import here
 
 from auto_psych_harness.config import load_config
 
@@ -165,3 +168,113 @@ def test_agent_network_opt_in_and_prices_defaults_and_overrides(tmp_path):
 def test_max_call_usd_default_and_override(tmp_path):
     assert load_config(write(tmp_path)).max_call_usd is None
     assert load_config(write(tmp_path, max_call_usd=2)).max_call_usd == 2.0
+
+
+def test_existing_toy_config_preserves_config_hash_and_hash_split_defaults():
+    cfg = load_config(here("examples/toy_binary/config.yaml"))
+    assert cfg.config_hash == "7f99d770e48d492b5b120292bb05c84975cc9cdaa556a31905fc76203209eeaf"
+    assert cfg.split.strategy == "hash"
+    assert cfg.split.stratify_by is None
+    assert (cfg.split.visible, cfg.split.hidden, cfg.split.lockbox) == (0.6, 0.2, 0.2)
+
+
+def test_split_strategies_parse_and_serialize(tmp_path):
+    hash_cfg = load_config(write(tmp_path, split={"strategy": "hash", "stratify_by": "cond", "seed": 7}))
+    assert hash_cfg.split.strategy == "hash"
+    assert hash_cfg.split.stratify_by == "cond"
+    assert hash_cfg.split.seed == 7
+
+    col_cfg = load_config(write(tmp_path, split={"strategy": "column", "column": "my_split"}))
+    assert col_cfg.split.strategy == "column"
+    assert col_cfg.split.column == "my_split"
+
+    val_cfg = load_config(
+        write(
+            tmp_path,
+            split={
+                "strategy": "values",
+                "by": "exp",
+                "hidden_values": [2, "2b"],
+                "lockbox_values": [3],
+            },
+        )
+    )
+    assert val_cfg.split.strategy == "values"
+    assert val_cfg.split.by == "exp"
+    assert val_cfg.split.hidden_values == ("2", "2b")
+    assert val_cfg.split.lockbox_values == ("3",)
+    assert val_cfg.split.visible_values is None
+
+    val_explicit = load_config(
+        write(
+            tmp_path,
+            split={
+                "strategy": "values",
+                "by": "exp",
+                "visible_values": [1],
+                "hidden_values": [2],
+                "lockbox_values": [3],
+            },
+        )
+    )
+    assert val_explicit.split.visible_values == ("1",)
+    record = val_explicit.to_record()
+    assert record["split"]["visible_values"] == ["1"]
+    assert json.loads(json.dumps(record)) == record
+
+
+@pytest.mark.parametrize(
+    "split_cfg, match",
+    [
+        ([], "split"),
+        ("hash", "split"),
+        (False, "split"),
+        (123, "split"),
+        ({"surprise": 1}, "surprise"),
+        ({"strategy": "random"}, "strategy"),
+        ({"strategy": ["hash"]}, "strategy"),
+        ({"strategy": True}, "strategy"),
+        ({"visible": True}, "visible"),
+        ({"hidden": False}, "hidden"),
+        ({"lockbox": True}, "lockbox"),
+        ({"seed": True}, "seed"),
+        ({"lockbox_seed": False}, "lockbox_seed"),
+        ({"seed": 1.5}, "seed"),
+        ({"visible": 0.0, "hidden": 0.5, "lockbox": 0.5}, "visible"),
+        ({"visible": -0.1, "hidden": 0.6, "lockbox": 0.5}, "visible"),
+        ({"visible": float("nan"), "hidden": 0.2, "lockbox": 0.2}, "visible"),
+        ({"visible": float("inf"), "hidden": 0.2, "lockbox": 0.2}, "visible"),
+        ({"visible": 0.5, "hidden": 0.2, "lockbox": 0.2}, "sum to 1"),
+        ({"stratify_by": ""}, "stratify_by"),
+        ({"stratify_by": 123}, "stratify_by"),
+        ({"strategy": "hash", "column": "s"}, "column"),
+        ({"strategy": "hash", "by": "exp"}, "by"),
+        ({"strategy": "column"}, "column"),
+        ({"strategy": "column", "column": ""}, "column"),
+        ({"strategy": "column", "column": 1}, "column"),
+        ({"strategy": "column", "column": "s", "visible": 0.6}, "visible"),
+        ({"strategy": "column", "column": "s", "seed": 2}, "seed"),
+        ({"strategy": "column", "column": "s", "by": "exp"}, "by"),
+        ({"strategy": "values", "hidden_values": ["a"], "lockbox_values": ["b"]}, "by"),
+        ({"strategy": "values", "by": "", "hidden_values": ["a"], "lockbox_values": ["b"]}, "by"),
+        ({"strategy": "values", "by": "exp", "lockbox_values": ["b"]}, "hidden_values"),
+        ({"strategy": "values", "by": "exp", "hidden_values": ["a"]}, "lockbox_values"),
+        ({"strategy": "values", "by": "exp", "hidden_values": [], "lockbox_values": ["b"]}, "hidden_values"),
+        ({"strategy": "values", "by": "exp", "hidden_values": ["a"], "lockbox_values": []}, "lockbox_values"),
+        ({"strategy": "values", "by": "exp", "visible_values": [], "hidden_values": ["a"], "lockbox_values": ["b"]}, "visible_values"),
+        ({"strategy": "values", "by": "exp", "hidden_values": "a", "lockbox_values": ["b"]}, "hidden_values"),
+        ({"strategy": "values", "by": "exp", "hidden_values": [True], "lockbox_values": ["b"]}, "hidden_values"),
+        ({"strategy": "values", "by": "exp", "hidden_values": [None], "lockbox_values": ["b"]}, "hidden_values"),
+        ({"strategy": "values", "by": "exp", "hidden_values": [{"a": 1}], "lockbox_values": ["b"]}, "hidden_values"),
+        ({"strategy": "values", "by": "exp", "hidden_values": [["a"]], "lockbox_values": ["b"]}, "hidden_values"),
+        ({"strategy": "values", "by": "exp", "hidden_values": [float("nan")], "lockbox_values": ["b"]}, "hidden_values"),
+        ({"strategy": "values", "by": "exp", "hidden_values": [1], "lockbox_values": ["1"]}, "overlap"),
+        ({"strategy": "values", "by": "exp", "visible_values": ["a"], "hidden_values": ["a"], "lockbox_values": ["b"]}, "overlap"),
+        ({"strategy": "values", "by": "exp", "visible_values": ["b"], "hidden_values": ["a"], "lockbox_values": ["b"]}, "overlap"),
+        ({"strategy": "values", "by": "exp", "hidden_values": ["a"], "lockbox_values": ["b"], "column": "s"}, "column"),
+        ({"strategy": "values", "by": "exp", "hidden_values": ["a"], "lockbox_values": ["b"], "visible": 0.6}, "visible"),
+    ],
+)
+def test_invalid_split_configs_are_refused(tmp_path, split_cfg, match):
+    with pytest.raises(ValueError, match=match):
+        load_config(write(tmp_path, split=split_cfg))
