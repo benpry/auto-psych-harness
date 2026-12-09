@@ -476,6 +476,25 @@ def predict(params, context):
     assert not outside_file.exists()
 
 
+def test_a_sandboxed_worker_cannot_list_the_harness_working_directory(write_model, logistic_data, tmp_path,
+                                                                    monkeypatch):
+    """The worker starts in its own temp dir, so the harness's directory is not even listable."""
+    harness_cwd = tmp_path / "harness"
+    harness_cwd.mkdir()
+    (harness_cwd / "notes.txt").write_text("x")
+    monkeypatch.chdir(harness_cwd)
+    src = LOGISTIC + f"""
+import os
+try:
+    LISTED = os.listdir({str(harness_cwd)!r})
+except OSError:
+    LISTED = None
+assert LISTED is None, f"LISTED {{LISTED}}"
+"""
+    result = run_job(job(write_model(src), logistic_data), sandbox=True)
+    assert result["status"] == "ok", result
+
+
 def test_worker_resolves_relative_cwd_family_import_before_chdir(write_model, logistic_data, tmp_path, monkeypatch):
     fam_file = tmp_path / "cwd_local_family.py"
     fam_file.write_text(

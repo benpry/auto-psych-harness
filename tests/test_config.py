@@ -82,6 +82,12 @@ def test_the_resolved_config_serializes_to_plain_json(tmp_path):
         ({"budget_usd": 0}, "budget_usd"),
         ({"budget_usd": -5.0}, "budget_usd"),
         ({"budget_usd": float("inf")}, "budget_usd"),
+        ({"allow_agent_network_on_macos": "yes"}, "allow_agent_network_on_macos"),
+        ({"prices": ["m"]}, "prices"),
+        ({"prices": {"m": {"input_per_m": 1.0}}}, "output_per_m"),
+        ({"prices": {"m": {"input_per_m": 1.0, "output_per_m": 2.0, "surprise": 1}}}, "surprise"),
+        ({"prices": {"m": {"input_per_m": -1.0, "output_per_m": 2.0}}}, "input_per_m"),
+        ({"prices": {"m": {"input_per_m": True, "output_per_m": 2.0}}}, "input_per_m"),
     ],
 )
 def test_invalid_configs_are_refused(tmp_path, changes, match):
@@ -140,3 +146,14 @@ def test_malformed_yaml_raises_value_error(tmp_path):
 def test_unhashable_fields_raise_value_error(tmp_path, changes, match):
     with pytest.raises(ValueError, match=match):
         load_config(write(tmp_path, **changes))
+
+
+def test_agent_network_opt_in_and_prices_defaults_and_overrides(tmp_path):
+    default_cfg = load_config(write(tmp_path))
+    assert default_cfg.allow_agent_network_on_macos is False
+    assert default_cfg.prices == {}
+    price = {"input_per_m": 2, "output_per_m": 12.0, "cache_read_per_m": 0.5}
+    cfg = load_config(write(tmp_path, allow_agent_network_on_macos=True, prices={"gemini-4-neon": price}))
+    assert cfg.allow_agent_network_on_macos is True
+    assert cfg.prices == {"gemini-4-neon": {"input_per_m": 2.0, "output_per_m": 12.0, "cache_read_per_m": 0.5}}
+    assert cfg.to_record()["prices"] == cfg.prices

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
 
 import pytest
@@ -10,7 +11,7 @@ from pyprojroot import here
 from auto_psych_harness.agents import AgentOutcome, StubAgentBackend, TokenUsage
 from auto_psych_harness.config import load_config
 from auto_psych_harness.errors import InfrastructureError
-from auto_psych_harness.loop import run
+from auto_psych_harness.loop import Run, run
 from auto_psych_harness.records import SCHEMA_VERSION, read_json, read_jsonl
 from auto_psych_harness.runtime import spend
 from auto_psych_harness.runtime.spend import ModelPrice, SpendTracker, estimate_cost
@@ -196,3 +197,45 @@ def test_check_budget_counts_a_call_of_unknown_cost_at_the_estimate(tmp_path):
     with pytest.raises(InfrastructureError, match="budget"):
         tracker.check_budget(1.0)
     tracker.check_budget(1.25)
+
+
+def _real_agent_cfg(tmp_path, **changes):
+    base = load_config(TOY / "config.yaml")
+    agent = replace(base.agent, backend="agy", model="gemini-4-neon-high", options={})
+    return replace(base, run_dir=tmp_path / "run", agent=agent, **changes)
+
+
+def test_a_budgeted_run_on_an_unpriced_model_is_refused_before_it_starts(tmp_path):
+    cfg = _real_agent_cfg(tmp_path, budget_usd=5.0, allow_agent_network_on_macos=True,
+                          prices={"other-model": {"input_per_m": 1.0, "output_per_m": 2.0}})
+    with pytest.raises(ValueError, match="gemini-4-neon-high"):
+        Run(cfg, backend=None)
+    assert not cfg.run_dir.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the macOS agent network refusal")
+def test_a_real_agent_on_macos_is_refused_without_the_network_opt_in(tmp_path):
+    with pytest.raises(ValueError, match="allow_agent_network_on_macos"):
+        Run(_real_agent_cfg(tmp_path), backend=None)
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.slow
+def test_the_run_prices_calls_from_the_config_and_records_the_agent_network_policy(tmp_path):
+    prices = {"gemini-4-neon-high": {"input_per_m": 2.0, "output_per_m": 12.0}}
+    with pytest.warns(UserWarning) if sys.platform == "darwin" else _no_warning():
+        opened = Run(_real_agent_cfg(tmp_path, budget_usd=5.0, allow_agent_network_on_macos=True,
+                                     prices=prices), backend=None)
+    assert opened.spend.prices == {"gemini-4-neon-high": ModelPrice(2.0, 12.0)}
+    record = read_json(tmp_path / "run/run.json")["agent_network"]
+    assert record == {"platform": sys.platform, "allow_agent_network_on_macos": True,
+                      "agent_network_unenforceable": sys.platform == "darwin"}
+    stub = Run(replace(load_config(TOY / "config.yaml"), run_dir=tmp_path / "stub"), backend=None)
+    assert read_json(tmp_path / "stub/run.json")["agent_network"]["agent_network_unenforceable"] is False
+    assert stub.spend.prices == {}
+
+
+def _no_warning():
+    import contextlib
+
+    return contextlib.nullcontext()
