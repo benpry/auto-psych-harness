@@ -102,6 +102,13 @@ def test_a_held_out_prediction_of_the_wrong_size_is_rejected(write_model):
     assert result["status"] == "model_failure" and result["reason"] == HELD_OUT_FAILURE
 
 
+def test_a_held_out_context_the_harness_cannot_send_is_infrastructure(write_model, logistic_data):
+    unpicklable = {"x": logistic_data.context["x"], "lock": threading.Lock()}
+    with pytest.raises(InfrastructureError, match="could not send"):
+        within(30, lambda: run_job(job(write_model(LOGISTIC), logistic_data,
+                                       predict={"hidden": one_step(unpicklable, len(logistic_data))}), timeout_s=10))
+
+
 def test_a_harness_failure_before_the_handshake_is_infrastructure(write_model, logistic_data):
     with pytest.raises(InfrastructureError, match="no_such_fitter"):
         run_job(job(write_model(LOGISTIC), logistic_data, fitter="no_such_fitter"))
