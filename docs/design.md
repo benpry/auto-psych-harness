@@ -400,6 +400,8 @@ rotation by round.
     round_complete.json     admitted, rejected, ranking with clustered SEs (the round is
                             immutable from here)
   final/selection.json      the model chosen on the hidden split, written before the lockbox
+  final/lockbox/            one record per zoo entry as it is scored, and a marker with
+                            the attempt count while its job runs
   final/lockbox.json        every zoo entry's lockbox score at its visible-split fit (no
                             refit); written once
 ```
