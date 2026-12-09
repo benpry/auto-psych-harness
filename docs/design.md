@@ -241,6 +241,15 @@ class Fitter(Protocol):               # runs in the model worker
   (`claude_code`, `codex`, `agy`, `opencode`; `runtime/cli_agents.py`) run in their own process
   group inside the sandbox, stream to `agent.jsonl`, kill the group on timeout, and read limits
   and usage from structured JSON fields only (`runtime/limits.py`), never from prose.
+- `agy` runs as `agy --output-format stream-json --dangerously-skip-permissions
+  --disable-slash-commands [--model M] [extra_args] -p <prompt>`: `-p` takes the prompt as its
+  value, so it comes last, and the prompt is never sent on stdin (agy reads stdin only with
+  `--input-format stream-json`).
+- **Agents' network on macOS.** Seatbelt cannot cut the network of an agent's shell commands
+  while its CLI reaches the API, so a run with a real (non-stub) agent on macOS is refused when
+  it opens unless the config sets `allow_agent_network_on_macos: true`; with it, the run warns.
+  Either way `run.json["agent_network"]` records the platform, the opt-in and whether the
+  network was unenforceable (`agent_network_policy`).
 
 ## RunConfig
 
@@ -259,6 +268,9 @@ duplicate_tolerance: 0.001  # nats: mean absolute pointwise held-out difference
 model_timeout_s: 600        # per candidate worker job, both phases; seeds have none
 budget_usd: null            # optional ceiling across agent calls
 sandbox: true               # model workers and CLI agents in the OS sandbox
+allow_agent_network_on_macos: false  # let real agents run on macOS (their shell has network)
+prices:                     # USD per 1M tokens for models not in MODEL_PRICES (or to override)
+  gemini-4-neon: {input_per_m: 2.0, output_per_m: 12.0, cache_read_per_m: 0.5, cache_write_per_m: 2.0}
 ```
 
 `config_hash` hashes the parsed YAML before paths resolve. **Slot roles:** one slot explores;
@@ -271,7 +283,8 @@ entries after the best in rotation by round.
 ```
 <run_dir>/
   run.json                  label, resolved config, config_hash, data_hash, code_commit,
-                            split sizes, predictive_draws, harness version, spend
+                            split sizes, predictive_draws, harness version, spend,
+                            agent_network
   split.json                group -> visible | hidden | lockbox
   token_usage.jsonl         one record per agent call
   ledger.jsonl              one line per seed or candidate attempt
@@ -308,8 +321,15 @@ entries after the best in rotation by round.
   `docs/sandbox.md`.
 - **Lockbox.** Scored only when `final/lockbox.json` is absent, after selection, which never
   reads lockbox scores. The lockbox data never reach disk.
-- **Spend.** Each agent call appends to `token_usage.jsonl` and updates `run.json["spend"]`;
-  unknown prices are marked, not logged as $0; `budget_usd` stops new calls once reached.
+- **Spend and budget.** Each agent call appends to `token_usage.jsonl` and updates
+  `run.json["spend"]`. A call's cost is the one the CLI reports, else an estimate from the
+  config's `prices`, then `MODEL_PRICES` (`runtime/spend.py`); an unknown price is marked
+  (`price_unknown`, `cost_usd: null`), never logged as $0. Budgets fail closed: a run with
+  `budget_usd` whose real agent model has no price (or no model named, the CLI's default) is
+  refused when it opens (`require_priced_model`), and before each call `check_budget` stops
+  the run (`InfrastructureError`) if the spend so far plus an estimate for the next call (the
+  costliest call so far, which also stands in for any call of unknown cost) would exceed the
+  budget. A call already running is not stopped, so that one call can still overshoot.
 
 ## Gates and failure attribution
 
@@ -336,15 +356,26 @@ process group.
 
 ## Sandbox
 
-Model workers and CLI agents run in the OS sandbox when `sandbox: true` (bubblewrap on Linux,
-Seatbelt on macOS), with scrubbed environments; see [`docs/sandbox.md`](sandbox.md). What the
-loop passes it:
+Model workers and CLI agents run in the OS sandbox when `sandbox: true`; the full account, per
+platform and channel, with the open channels, is [`docs/sandbox.md`](sandbox.md). In short:
 
-- **Workers:** blocked: the task directory and the run directory. Readable: the run's copy of
-  the task code and the import roots of custom `module:attr` plug-ins outside blocked paths.
-  Writable: only the worker's temp dir. No network.
-- **Agents:** blocked: the task directory and the run directory, except their own workspace
-  (which holds `task_code/` and the visible data).
+- **Reads are allow-listed** on both platforms: bubblewrap mounts only what may be read; the
+  macOS Seatbelt profile denies reads by default and allows the system, the Python runtime,
+  venv and harness package, and the paths below. Blocked paths are denied even inside those.
+- **Workers:** readable: the run's copy of the task code and the import roots of custom
+  `module:attr` plug-ins outside blocked paths. Blocked: the task directory and the run
+  directory. Writable: only the worker's temp dir, where it starts. No network, no POSIX or
+  System V IPC (an IPC namespace on Linux; denied on macOS, where only a new System V key's
+  existence still leaks).
+- **Agents:** readable: the CLI's install (and a script CLI's interpreter), its login files
+  only (read-only, in a private `$HOME`), the workspace (which holds `task_code/` and
+  the visible data, so `auto-psych-harness check-model` works there). Blocked: the task
+  directory and the run directory, except the agent's own workspace. Network: see
+  AgentBackend.
+- **Environments** are allow-lists: workers get no keys; an agent gets the shared names plus
+  its backend's own variables by exact name (`BACKEND_ENV`).
+- **macOS is weaker:** no PID namespace (a model can signal the harness or leave an orphan),
+  agents' network, and metadata of allowed paths' ancestors.
 
 ## Planned
 

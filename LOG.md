@@ -300,3 +300,26 @@ design.md now states the current design only. Background that used to sit there:
 - Claude's result event can carry `is_error: true` with `api_error: "usage_limit_reached"` while
   its `subtype` reads `"success"`; limits are read from such structured fields only.
 - Lockbox scoring at stored point parameters was MLE-only; NUTS needed stored draws (done above).
+
+## 2026-12-09: core and runtime integration
+
+- **Read the other side's diff when merging a log, not only the conflict.** fix-runtime's LOG
+  commit held a copy of fix-core's entries (taken from the other worktree) instead of its own
+  lessons; the conflict looked like a one-line overlap. Kept fix-core's superset; the runtime
+  lessons live in `docs/sandbox.md`.
+- **Start a sandboxed worker in its own temp dir.** Started in the harness's directory, a
+  Seatbelt worker had to be allowed to list it (Python needs `getcwd`), and a model could list
+  it too. With `cwd = workdir` on both platforms the profile needs no listable start dir.
+- **Allow agent variables by exact name, never by prefix.** `CLAUDE_CODE_*` passed every
+  variable a host Claude Code session sets for itself (entry point, IDE port) to a nested
+  agent. Each backend now lists its login variable and the ones the harness itself sets
+  (`CLAUDE_CODE_SHELL`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY`, `OPENCODE_PERMISSION`).
+- **Refuse a run before it writes anything.** The unpriced-budget and macOS agent-network checks
+  run first in `Run.__init__`, so a refused config leaves no run directory to resume.
+- **Don't clean up what you cannot attribute.** macOS records no creator for System V
+  semaphores or message queues and the user's own apps hold some, so removing objects that
+  appeared during a job could delete another program's; the one-bit key-existence channel is
+  documented instead.
+- **An allow-list can already cover a new need; test it before building.** `check-model` in the
+  agent sandbox already worked (venv and package are on the allow-list, `task_code/` is in the
+  workspace); the new test is a regression test, not a RED one.
