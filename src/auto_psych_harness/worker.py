@@ -561,7 +561,7 @@ def run_job(
                 readable_paths=readable,
                 env=base_env,
             )
-            spawn_cwd = Path.cwd() if sys.platform == "darwin" else workdir
+            spawn_cwd = workdir
         else:
             argv = raw_cmd
             child_env = worker_environment(base_env)

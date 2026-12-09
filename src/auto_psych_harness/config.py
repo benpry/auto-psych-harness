@@ -64,6 +64,8 @@ class RunConfig:
     model_timeout_s: float = 600.0   # wall-clock limit per candidate worker job (seeds have none)
     budget_usd: float | None = None  # optional USD spend ceiling across agent calls
     sandbox: bool = True             # run model workers and CLI agents in the OS sandbox
+    allow_agent_network_on_macos: bool = False  # let real agents run on macOS, whose sandbox cannot cut their shell's network
+    prices: dict[str, dict[str, float]] = field(default_factory=dict)  # USD per 1M tokens, by model (``PRICE_KEYS``)
     config_hash: str = ""
     schema_version: int = SCHEMA_VERSION
 
@@ -90,7 +92,31 @@ TOP_LEVEL_KEYS = {
     "model_timeout_s",
     "budget_usd",
     "sandbox",
+    "allow_agent_network_on_macos",
+    "prices",
 }
+PRICE_KEYS = ("input_per_m", "output_per_m", "cache_read_per_m", "cache_write_per_m")
+REQUIRED_PRICE_KEYS = PRICE_KEYS[:2]
+
+
+def _prices(path: Path, raw: Any) -> dict[str, dict[str, float]]:
+    """Check ``prices``: model name -> {input_per_m, output_per_m[, cache_read_per_m, cache_write_per_m]},
+    each a non-negative finite number."""
+    if not isinstance(raw, dict) or not all(isinstance(m, str) and isinstance(p, dict) for m, p in raw.items()):
+        raise ValueError(f"{path}: prices must map model names to mappings of {PRICE_KEYS}")
+    out: dict[str, dict[str, float]] = {}
+    for model, price in raw.items():
+        unknown = set(price) - set(PRICE_KEYS)
+        if unknown:
+            raise ValueError(f"{path}: prices[{model!r}] has unknown keys {sorted(unknown)}; known: {PRICE_KEYS}")
+        missing = [k for k in REQUIRED_PRICE_KEYS if k not in price]
+        if missing:
+            raise ValueError(f"{path}: prices[{model!r}] is missing {missing}")
+        for key, value in price.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{path}: prices[{model!r}].{key} must be a non-negative finite number")
+        out[model] = {k: float(v) for k, v in price.items()}
+    return out
 
 
 def load_config(path: Path) -> RunConfig:
@@ -139,6 +165,10 @@ def load_config(path: Path) -> RunConfig:
     sandbox = raw.get("sandbox", True)
     if not isinstance(sandbox, bool):
         raise ValueError(f"{path}: sandbox must be a boolean")
+    allow_agent_network_on_macos = raw.get("allow_agent_network_on_macos", False)
+    if not isinstance(allow_agent_network_on_macos, bool):
+        raise ValueError(f"{path}: allow_agent_network_on_macos must be a boolean")
+    prices = _prices(path, raw.get("prices") or {})
     budget_raw = raw.get("budget_usd")
     budget_usd: float | None
     if budget_raw is None:
@@ -163,5 +193,7 @@ def load_config(path: Path) -> RunConfig:
         model_timeout_s=float(raw.get("model_timeout_s", 600.0)),
         budget_usd=budget_usd,
         sandbox=sandbox,
+        allow_agent_network_on_macos=allow_agent_network_on_macos,
+        prices=prices,
         config_hash=hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest(),
     )

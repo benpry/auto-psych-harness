@@ -24,7 +24,7 @@ Linux sandbox is the reference. The macOS sandbox is weaker, and this page says 
 
 | Channel | Model worker | Agent |
 |---|---|---|
-| File reads | Denied by default. Allowed: `/` itself, the system (`MACOS_SYSTEM_READ_PATHS`: `/System`, `/usr/{lib,libexec,share,bin,sbin}`, `/bin`, `/sbin`, `/dev`, `/private/etc`, the time-zone database, `/private/var/select`, `/Library/Apple`), the Python runtime, venv and harness package, the task's plug-in dirs, its temp dir. `blocked_paths` are denied even inside those. Ancestors of allowed paths can be `stat`ed, not listed. The harness package's import root (`src/` in an editable install) and the worker's start directory can be listed, not read. | The same, plus the CLI's install prefix, a script CLI's interpreter prefix, every symbolic link on the way to the CLI, the CLI's login (below), the caller's `readable_paths`, the workspace, private `$HOME` and `TMPDIR`. |
+| File reads | Denied by default. Allowed: `/` itself, the system (`MACOS_SYSTEM_READ_PATHS`: `/System`, `/usr/{lib,libexec,share,bin,sbin}`, `/bin`, `/sbin`, `/dev`, `/private/etc`, the time-zone database, `/private/var/select`, `/Library/Apple`), the Python runtime, venv and harness package, the task's plug-in dirs, its temp dir. `blocked_paths` are denied even inside those. Ancestors of allowed paths can be `stat`ed, not listed. The harness package's import root (`src/` in an editable install) can be listed, not read. The worker starts in its temp dir. | The same, plus the CLI's install prefix, a script CLI's interpreter prefix, every symbolic link on the way to the CLI, the CLI's login (below), the caller's `readable_paths`, the workspace, private `$HOME` and `TMPDIR`. |
 | File writes | Its temp dir, `/dev/null`, `/dev/zero`. | Workspace, private `$HOME` and `TMPDIR`, backend state dirs, `/dev/null`, `/dev/zero`, `/dev/tty`. |
 | Network | `(deny network*)`: TCP, UDP and Unix-domain sockets, localhost included. | Unrestricted, for the CLI and its tool commands alike: Seatbelt cannot tell them apart. Real agents are refused on macOS unless the config sets `allow_agent_network_on_macos: true` (`agent_network_policy`), which warns and is recorded in `run.json`. |
 | IPC | `(deny ipc-posix* ipc-sysv*)`: no POSIX shared memory or semaphores; no attaching to, reading or setting System V objects. | Same. |
@@ -72,13 +72,14 @@ Caveats:
   Linux closes this.
 - **macOS: System V key existence.** Seatbelt does not check the creation of a new System V
   object. A job can create objects under chosen keys; a later job tests each key
-  (`IPC_CREAT | IPC_EXCL` fails on an existing one), which leaks one bit per key. Closing
-  it needs the harness to remove System V objects created during a job (a hook in
-  `worker.run_job`), or Linux.
+  (`IPC_CREAT | IPC_EXCL` fails on an existing one), which leaks one bit per key. The
+  harness does not remove such objects after a job: it cannot tell a job's objects from
+  other programs' (macOS records no creator for semaphores or message queues, and the user's
+  own apps hold semaphores), so removing what appeared during a job could delete another
+  program's objects. Only Linux closes this.
 - **macOS: agents' network.** See the network row; the opt-in is explicit and recorded.
 - **macOS: metadata.** Ancestors of allowed paths can be `stat`ed (size and times, not
-  contents or listings). The worker's start directory can be listed while `worker.run_job`
-  starts it in the harness's working directory; starting it in its temp dir would remove this.
+  contents or listings).
 - **Linux: agents' network.** Without `network: false` the agent's shell has the host's
   network; with it, only on x86-64 (the seccomp filter refuses to install elsewhere).
 - **Both: credentials** are readable by the agent's own tool commands (above).

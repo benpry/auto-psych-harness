@@ -588,11 +588,9 @@ def _seatbelt_profile(
     blocked: Sequence[Path],
     allow_network: bool,
     dev_writable: Sequence[str],
-    listable: Sequence[Path] = (),
 ) -> str:
     """SBPL profile shared by workers and agents: reads denied except the system, ``readable``
-    and ``writable``; ``listable`` directories (and the harness package's import root) may be
-    listed but nothing in them read;
+    and ``writable``; the harness package's import root may be listed but nothing in it read;
     ``blocked`` denied even inside those; writes only in ``writable``; no POSIX/System V IPC
     and no :data:`MACOS_DENIED_SERVICES`. Later rules win in SBPL."""
     lines = ["(version 1)", "(allow default)"]
@@ -611,7 +609,7 @@ def _seatbelt_profile(
         lines.append(f"(allow file-read* {_sbpl_read_allow(p)})")
     # The harness package's import root (``src/`` in an editable install) must be listable.
     package_root = Path(auto_psych_harness.__file__).resolve().parent.parent
-    for p in _path_variants([package_root, *listable]):
+    for p in _path_variants([package_root]):
         lines.append(f"(allow file-read-data file-read-metadata (literal {_sbpl_quote(p)}))")
     for p in _path_variants(blocked):
         lines.append(f"(deny file-read* (subpath {_sbpl_quote(p)}))")
@@ -633,19 +631,16 @@ def seatbelt_worker_profile(
     workdir: Path,
     blocked_paths: Sequence[Path] = (),
     readable_paths: Sequence[Path] = (),
-    start_dir: Path | None = None,
 ) -> str:
     """macOS Seatbelt profile for a model worker: no network; reads only the system, the Python
-    runtime and venv, ``readable_paths`` (the task's code) and ``workdir``; writes only in
-    ``workdir``; ``blocked_paths`` unreadable; no IPC or stash services. ``start_dir``, the
-    directory the worker starts in, may be listed (Python needs ``getcwd``) but not read."""
+    runtime and venv, ``readable_paths`` (the task's code) and ``workdir`` (where the worker
+    starts); writes only in ``workdir``; ``blocked_paths`` unreadable; no IPC or stash services."""
     return _seatbelt_profile(
         readable=[*_python_read_paths(), *readable_paths],
         writable=[workdir],
         blocked=blocked_paths,
         allow_network=False,
         dev_writable=("/dev/null", "/dev/zero"),
-        listable=[start_dir] if start_dir is not None else [],
     )
 
 
@@ -680,9 +675,7 @@ def seatbelt_worker_command(
     sandbox_exec_path: str = MACOS_SANDBOX_EXEC,
 ) -> tuple[list[str], dict[str, str]]:
     """Wrap a model worker command in macOS ``/usr/bin/sandbox-exec`` (:func:`seatbelt_worker_profile`).
-
-    The harness's current directory is made listable, because ``worker.run_job`` starts the
-    worker there on macOS; a worker started in ``workdir`` would not need it."""
+    The caller starts it in ``workdir`` (``worker.run_job`` does)."""
     if not Path(sandbox_exec_path).exists():
         raise RuntimeError(f"macOS sandbox tool {sandbox_exec_path!r} does not exist")
     workdir = Path(workdir).resolve()
@@ -692,7 +685,7 @@ def seatbelt_worker_command(
     clean_env["TMPDIR"] = str(workdir)
     clean_env["PYTHONPYCACHEPREFIX"] = str(workdir / ".pycache")
     profile = seatbelt_worker_profile(
-        workdir=workdir, blocked_paths=blocked_paths, readable_paths=readable_paths, start_dir=Path.cwd()
+        workdir=workdir, blocked_paths=blocked_paths, readable_paths=readable_paths
     )
     return [sandbox_exec_path, "-p", profile, *cmd], clean_env
 

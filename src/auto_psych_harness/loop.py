@@ -2,10 +2,12 @@
 
 ``run(config)`` does, in order:
 
-1. **Open the run.** Load the task, split its groups into visible, hidden and
+1. **Open the run.** First refuse, before writing anything, a budgeted run whose agent model
+   has no price (``require_priced_model``) and, on macOS, a real agent without
+   ``allow_agent_network_on_macos`` (``agent_network_policy``). Load the task, split its groups into visible, hidden and
    lockbox (``split.py``), check that every response is one the family can
    score for its trial (else ``TaskError``, before any agent runs), and write ``run.json`` (the resolved config, config
-   and data hashes) and ``split.json``. An existing run directory is resumed, and refused if its
+   and data hashes, the agent-network record) and ``split.json``. An existing run directory is resumed, and refused if its
    config or data changed.
 2. **Seed the zoo** with the task's seed models for the run's contract,
    through the same gates as candidates. ``seeding_complete.json`` ends it.
@@ -70,7 +72,8 @@ from auto_psych_harness.prompts import ledger_digest, proposer_prompt, role_brie
 from auto_psych_harness.ranking import duplicate_of, rank
 from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
 from auto_psych_harness.runtime.provenance import code_commit
-from auto_psych_harness.runtime.spend import SpendTracker
+from auto_psych_harness.runtime.sandbox import agent_network_policy
+from auto_psych_harness.runtime.spend import ModelPrice, SpendTracker, require_priced_model
 from auto_psych_harness.split import split_groups
 from auto_psych_harness.task import copy_task_code, load_task, model_data, reveal_steps
 from auto_psych_harness.worker import FitJob, run_job
@@ -126,6 +129,12 @@ class Run:
     def __init__(self, cfg: RunConfig, backend: AgentBackend | None) -> None:
         self.cfg = cfg
         self.dir = Path(cfg.run_dir)
+        # Refuse before anything is written: a budget needs a priced model (fail closed), and
+        # on macOS a real agent's shell has the network unless the config opts in.
+        prices = {model: ModelPrice(**price) for model, price in cfg.prices.items()}
+        require_priced_model(cfg.agent.backend, cfg.agent.model, cfg.budget_usd, prices)
+        self.agent_network = agent_network_policy(
+            cfg.agent.backend, allow_agent_network_on_macos=cfg.allow_agent_network_on_macos)
         self.task = load_task(cfg.task)
         # Workers and workspaces get this copy of the task's code, never the task directory.
         self.task_code = copy_task_code(cfg.task, Path(tempfile.mkdtemp(prefix="aph-task-code-")))
@@ -143,7 +152,7 @@ class Run:
             self.backend = get_backend(cfg.agent.backend, **agent_opts)
         self.zoo = Zoo(self.dir / "zoo")
         self.ledger = Ledger(self.dir / "ledger.jsonl")
-        self.spend = SpendTracker(self.dir)
+        self.spend = SpendTracker(self.dir, prices=prices)
         self._open()
 
     # -- opening -----------------------------------------------------------
@@ -194,6 +203,7 @@ class Run:
                 "split_sizes": {s: sum(v == s for v in assignment.values()) for s in ("visible", "hidden", "lockbox")},
                 "harness_version": version("auto-psych-harness"),
                 "spend": self.spend.summary(),
+                "agent_network": self.agent_network,
             })
 
     def _check_responses(self, rows: dict) -> None:
