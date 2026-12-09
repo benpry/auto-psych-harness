@@ -65,7 +65,8 @@ def test_a_nuts_job_predicts_once_per_draw_and_given_draws_reproduce_it(write_mo
     assert result["status"] == "ok", result
     beta = np.asarray(result["draws"]["beta"])
     assert beta.shape == (12,) and len(set(beta)) > 1
-    np.testing.assert_allclose(result["predictions"]["hidden"], 1 / (1 + np.exp(-beta[:, None] * x[None, :])))
+    expected = 1 / (1 + np.exp(-beta[:, None] * x[None, :]))
+    np.testing.assert_allclose(result["predictions"]["hidden"], expected, rtol=1e-5)  # the model computes in float32
     again = run_job(replace(job, draws=result["draws"]), sandbox=False)
     assert again["status"] == "ok", again
     assert again["draws"] == result["draws"]

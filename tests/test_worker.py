@@ -41,14 +41,14 @@ def test_a_job_fits_in_a_child_process_and_returns_float_predictions(write_model
     assert abs(result["params"]["beta"] - 2.0) < 0.6
     assert result["converged"] is True and np.isfinite(result["train_loglik"])
     assert result["predictions"]["hidden"].dtype == np.float64
-    assert len(result["predictions"]["hidden"]) == len(logistic_data)
+    assert result["predictions"]["hidden"].shape == (1, len(logistic_data))  # one draw
 
 
-def test_given_params_the_job_predicts_without_fitting(write_model, logistic_data):
-    result = run_job(job(write_model(LOGISTIC), logistic_data, params={"beta": 1.0}))
-    assert result["params"] == {"beta": 1.0}
+def test_given_draws_the_job_predicts_without_fitting(write_model, logistic_data):
+    result = run_job(job(write_model(LOGISTIC), logistic_data, draws={"beta": [1.0]}))
+    assert result["params"] == {"beta": 1.0} and result["draws"] == {"beta": [1.0]}
     expected = 1 / (1 + np.exp(-logistic_data.context["x"]))
-    np.testing.assert_allclose(result["predictions"]["hidden"], expected)
+    np.testing.assert_allclose(result["predictions"]["hidden"], [expected])
 
 
 def test_an_error_in_model_code_is_a_model_failure(write_model, logistic_data):
@@ -100,7 +100,7 @@ def test_predictions_may_have_a_different_size_on_each_trial(write_model):
     assert result["status"] == "ok", result
     np.testing.assert_array_equal(result["sizes"]["hidden"], held_out.context["k"])
     np.testing.assert_allclose(result["predictions"]["hidden"],
-                               np.concatenate([np.full(k, 1.0 / k) for k in held_out.context["k"]]))
+                               [np.concatenate([np.full(k, 1.0 / k) for k in held_out.context["k"]])])
     assert result["train_loglik"] == pytest.approx(-np.sum(np.log(visible.context["k"])))
 
 

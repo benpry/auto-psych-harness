@@ -12,20 +12,22 @@ handshake must finish within ``START_TIMEOUT_S``, or the harness raises
 ``InfrastructureError``. The child works in two phases.
 
 - **Phase 1 (visible).** The child gets only the visible rows, with their
-  responses. It validates the model, fits it (or takes given parameters) and
-  predicts the visible rows. It replies in JSON: parameters, convergence,
-  the fitter's note and the visible predictions, or the model's error. This
-  is the only phase whose text may reach agents. The harness computes the
-  in-sample log-likelihood from the visible predictions and responses, so the
-  model cannot forge it.
+  responses. It validates the model, fits it (or takes given draws) and
+  predicts the visible rows once for each of the fitter's
+  ``predictive_draws`` S draws of the parameters (one for MLE). It replies
+  in JSON: parameters, their S draws, convergence, the fitter's note and the
+  visible predictions (S rows, flattened), or the model's error. This is the
+  only phase whose text may reach agents. The harness computes the in-sample
+  log-likelihood from the visible predictions and responses, so the model
+  cannot forge it.
 - **Phase 2 (held out), step by step.** Only after phase 1's reply does the
   harness reveal held-out trials, in the causal order of
   ``task.reveal_steps``: at step t it sends the context of every held-out
   group's t-th trial, which the task built from the responses of steps
   before t, and nothing else. The child replies with numbers only: one byte
-  ``1`` and then exactly the little-endian float64 values the family's
-  ``prediction_sizes`` asks for (the harness computes them from the
-  context; one per trial for ``bernoulli``). Only then does the harness send
+  ``1`` and then exactly S times the little-endian float64 values the
+  family's ``prediction_sizes`` asks for, draw after draw (the harness
+  computes the sizes from the context; one per trial for ``bernoulli``). Only then does the harness send
   step t + 1, whose contexts may hold step t's responses. Anything else (an
   error, a wrong size, death, the time limit) rejects the candidate with the
   fixed reason ``HELD_OUT_FAILURE``.
@@ -84,7 +86,8 @@ BYTES_PER_NUMBER = 40         # a JSON float and its separator, with room to spa
 
 
 def fit_reply_cap(n_numbers: int) -> int:
-    """The most bytes a phase-1 reply may announce, for ``n_numbers`` visible prediction values."""
+    """The most bytes a phase-1 reply may announce, for ``n_numbers`` numbers
+    (the visible predictions and the parameters, at every draw)."""
     return FIT_REPLY_BASE_BYTES + BYTES_PER_NUMBER * n_numbers
 
 
@@ -102,7 +105,7 @@ class FitJob:
     seed: int
     train: ModelData                          # the visible rows, with responses (phase 1)
     predict: dict[str, list[Step]]            # split -> its reveal steps (phase 2; see task.reveal_steps)
-    params: dict[str, float] | None = None    # given: skip fitting and predict at these
+    draws: dict[str, list[float]] | None = None  # given (the lockbox): skip fitting, predict at these
     model_file: ModelFile | None = None       # the model file as the harness read it, if it did
 
 
@@ -120,35 +123,45 @@ def _plugins(job: FitJob) -> tuple:
 
 def fit_visible(job: FitJob, contract: Any, family: Any, fitter: Any) -> tuple[dict, Any, dict | None]:
     """Phase 1, in the child after the handshake: validate, fit (or take
-    ``job.params``) and predict the visible rows. Returns the reply and, if
-    it succeeded, the model and its parameters for phase 2."""
-    from auto_psych_harness.fitting import Fit
-
+    ``job.draws``) and predict the visible rows at each draw. Returns the
+    reply and, if it succeeded, the model and the parameters of each draw
+    for phase 2."""
     path = Path(job.model_path)
     try:
         model = contract.validate(path, job.train, family)
-        if job.params is None:
+        if job.draws is None:
             fit = fitter.fit(model, job.train, seed=job.seed)
+            params, converged, note = fit.params, fit.converged, fit.note
+            draws = fit.draws if fit.draws is not None else {k: [v] for k, v in fit.params.items()}
         else:
-            fit = Fit(dict(job.params), float("nan"), True, "")
-        visible = fitter.predict(model, fit.params, job.train.context, len(job.train))
+            draws, converged, note = job.draws, True, ""
+            params = {k: float(np.mean(v)) for k, v in draws.items()}
+        at = [{k: float(v[s]) for k, v in draws.items()} for s in range(fitter.predictive_draws)]
+        visible = predict_draws(model, at, fitter, job.train.context, len(job.train))
     except BaseException as exc:  # noqa: BLE001  (model code may raise anything)
         reason = model_failure_reason(exc, path)
         if reason is None:
             return {"status": "error", "detail": _clip(traceback.format_exc())}, None, None
         return _failure(_clip(reason), _clip(reason), type(exc).__name__), None, None
-    reply = {"status": "ok", "params": fit.params, "converged": fit.converged, "note": _clip(fit.note),
-             "visible": visible}
-    return reply, model, fit.params
+    reply = {"status": "ok", "params": params, "draws": {k: [float(x) for x in v] for k, v in draws.items()},
+             "converged": converged, "note": _clip(note), "visible": visible.ravel()}
+    return reply, model, at
 
 
-def predict_step(model: Any, params: dict, fitter: Any, context: Any, n: int) -> bytes:
-    """One phase-2 step, in the child: ``b"\\x01"`` and the flat float64
-    predictions for the step's ``n`` trials, or ``b"\\x00"`` if anything
-    fails. The harness checks the count against the sizes it computes."""
+def predict_draws(model: Any, at: list[dict], fitter: Any, context: Any, n: int) -> np.ndarray:
+    """The fitter's prediction for ``n`` trials at each parameter setting in
+    ``at``, one row per draw (float64)."""
+    return np.stack([np.asarray(fitter.predict(model, params, context, n), dtype="<f8") for params in at])
+
+
+def predict_step(model: Any, at: list[dict], fitter: Any, context: Any, n: int) -> bytes:
+    """One phase-2 step, in the child: ``b"\\x01"`` and the float64
+    predictions for the step's ``n`` trials at each draw, draw after draw, or
+    ``b"\\x00"`` if anything fails. The harness checks the count against the
+    sizes it computes."""
     try:
-        prediction = np.asarray(fitter.predict(model, params, context, n), dtype="<f8")
-        return b"\x01" + prediction.tobytes() if prediction.ndim == 1 else b"\x00"
+        prediction = predict_draws(model, at, fitter, context, n)
+        return b"\x01" + prediction.tobytes() if prediction.ndim == 2 else b"\x00"
     except BaseException:  # noqa: BLE001
         return b"\x00"
 
@@ -187,7 +200,7 @@ def _child_main(job: FitJob, conn: Connection, alive: Connection, held_out: Conn
     # Model code runs from here on.
     model = None
     try:
-        reply, model, params = fit_visible(job, *plugins)
+        reply, model, at = fit_visible(job, *plugins)
         payload = json.dumps(reply, default=_plain)
     except BaseException:  # noqa: BLE001
         model, payload = None, json.dumps({"status": "error", "detail": _clip(traceback.format_exc())})
@@ -195,7 +208,7 @@ def _child_main(job: FitJob, conn: Connection, alive: Connection, held_out: Conn
     if model is None:
         return
     while (step := load_pickle(held_out.recv_bytes(), code)) is not None:
-        conn.send_bytes(predict_step(model, params, plugins[2], *step))
+        conn.send_bytes(predict_step(model, at, plugins[2], *step))
     conn.close()
 
 
@@ -237,12 +250,13 @@ def _real(value: Any, finite: bool = True) -> bool:
     return math.isfinite(value) or not finite
 
 
-def _well_formed(result: Any, n_numbers: int, param_names: tuple[str, ...] | None) -> bool:
+def _well_formed(result: Any, n_numbers: int, param_names: tuple[str, ...] | None, n_draws: int) -> bool:
     """The exact shape of a phase-1 reply. A success has exactly ``status``,
     ``params`` (the model's declared parameter names plus the family's
-    nuisance parameters, with no collisions, each a finite float),
+    nuisance parameters, with no collisions, each a finite float), ``draws``
+    (the same names, each a list of ``n_draws`` finite floats),
     ``converged``, ``note`` and ``visible`` (``n_numbers`` floats: the
-    visible predictions, flat)."""
+    visible predictions at each draw, flat)."""
     if not isinstance(result, dict):
         return False
     status = result.get("status")
@@ -251,15 +265,17 @@ def _well_formed(result: Any, n_numbers: int, param_names: tuple[str, ...] | Non
     if status == "model_failure":
         return (isinstance(result.get("reason"), str) and isinstance(result.get("detail"), str)
                 and isinstance(result.get("error_type"), (str, type(None))))
-    params, visible = result.get("params"), result.get("visible")
+    params, draws, visible = result.get("params"), result.get("draws"), result.get("visible")
     return (
-        set(result) == {"status", "params", "converged", "note", "visible"}
+        set(result) == {"status", "params", "draws", "converged", "note", "visible"}
         and status == "ok"
         and isinstance(params, dict)
         and param_names is not None
         and len(set(param_names)) == len(param_names)
         and sorted(params) == sorted(param_names)
         and all(_real(v) for v in params.values())
+        and isinstance(draws, dict) and sorted(draws) == sorted(param_names)
+        and all(isinstance(v, list) and len(v) == n_draws and all(_real(x) for x in v) for v in draws.values())
         and isinstance(result["converged"], bool)
         and isinstance(result["note"], str)
         and isinstance(visible, list) and len(visible) == n_numbers
@@ -318,19 +334,20 @@ def _recv(conn: Connection, deadline: float | None, cap: int) -> bytes:
     return _read_exact(conn.fileno(), size, deadline)
 
 
-def _decode(payload: bytes, n_numbers: int, param_names: tuple[str, ...] | None) -> dict:
+def _decode(payload: bytes, n_numbers: int, param_names: tuple[str, ...] | None, n_draws: int) -> dict:
     """A phase-1 reply; anything malformed is the model's failure."""
     try:
         result = json.loads(payload)
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         return _failure(INVALID_RESULT, f"the result could not be parsed: {type(exc).__name__}", "InvalidResult")
-    if not _well_formed(result, n_numbers, param_names):
+    if not _well_formed(result, n_numbers, param_names, n_draws):
         return _failure(INVALID_RESULT, f"unexpected result shape: {str(result)[:200]}", "InvalidResult")
     if result["status"] == "error":
         return _failure("the model's worker reported an error", result["detail"], "WorkerError")
     if result["status"] == "ok":
         result["params"] = {k: float(v) for k, v in result["params"].items()}
-        result["visible"] = np.asarray(result["visible"], dtype=float)
+        result["draws"] = {k: [float(x) for x in v] for k, v in result["draws"].items()}
+        result["visible"] = np.asarray(result["visible"], dtype=float).reshape(n_draws, -1)
     return result
 
 
@@ -354,12 +371,13 @@ def _send_quietly(conn: Connection, payload: bytes) -> None:
 
 
 def _held_out_predictions(receiver: Connection, held_out: Connection, job: FitJob, family: Any,
-                          deadline: float | None) -> tuple[dict, dict] | str:
+                          deadline: float | None, n_draws: int) -> tuple[dict, dict] | str:
     """Phase 2: for each split, reveal its steps one at a time (send a
-    step's context and size, then read back exactly the number of floats the
-    family's ``prediction_sizes`` gives for it, before sending the next).
-    Returns the flat predictions and the sizes per split, in the split's
-    trial order, or a harness-only detail."""
+    step's context and size, then read back exactly ``n_draws`` times the
+    number of floats the family's ``prediction_sizes`` gives for it, before
+    sending the next). Returns the predictions per split (one row per draw,
+    each flat in the split's trial order) and the sizes, or a harness-only
+    detail."""
     predictions, sizes = {}, {}
     for split, steps in job.predict.items():
         n_split = sum(step.n for step in steps)
@@ -369,7 +387,7 @@ def _held_out_predictions(receiver: Connection, held_out: Connection, job: FitJo
             step_sizes = np.asarray(family.prediction_sizes(step.context, step.n), dtype=int)
             message = _pickled((step.context, step.n), f"step {t} of the {split} split")
             threading.Thread(target=_send_quietly, args=(held_out, message), daemon=True).start()
-            expected = 1 + 8 * int(step_sizes.sum())
+            expected = 1 + 8 * n_draws * int(step_sizes.sum())
             try:
                 payload = _recv(receiver, deadline, cap=expected)
             except _Stalled:
@@ -380,12 +398,12 @@ def _held_out_predictions(receiver: Connection, held_out: Connection, job: FitJo
                 return f"phase 2, {split} step {t}: the worker died"
             if len(payload) != expected or payload[:1] != b"\x01":
                 return f"phase 2, {split} step {t}: a reply of {len(payload)} bytes, not a success of {expected}"
-            values = np.frombuffer(payload, dtype="<f8", offset=1).astype(float)
+            values = np.frombuffer(payload, dtype="<f8", offset=1).astype(float).reshape(n_draws, -1)
             bounds = np.cumsum([0, *step_sizes])
             for j, i in enumerate(step.index):
-                trial_values[i] = values[bounds[j]:bounds[j + 1]]
+                trial_values[i] = values[:, bounds[j]:bounds[j + 1]]
             trial_sizes[step.index] = step_sizes
-        predictions[split] = np.concatenate(trial_values) if n_split else np.zeros(0)
+        predictions[split] = np.concatenate(trial_values, axis=1) if n_split else np.zeros((n_draws, 0))
         sizes[split] = trial_sizes
     _send_quietly(held_out, pickle.dumps(None))
     return predictions, sizes
@@ -468,7 +486,12 @@ def run_job(
     The model file is ``job.model_file`` or, if that is ``None``, read with
     ``read_model_file`` (an unreadable file is the model's failure). Its bytes
     go to the child; a fit must report exactly its declared parameter names
-    plus the family's nuisance parameters (with no collisions).
+    plus the family's nuisance parameters (with no collisions), and S draws of
+    each, S being the fitter's ``predictive_draws``. Predictions come back
+    as S rows; the in-sample ``train_loglik`` is the summed log posterior
+    predictive over the draws (``families.log_posterior_predictive``). With
+    ``job.draws`` (the lockbox) the result's ``draws`` are those, and
+    ``params`` their means.
     The child never learns where the model file lives: the bytes are written
     into a fresh temporary directory, which becomes the child's working
     directory after plug-ins are loaded and is removed afterwards.
@@ -478,7 +501,8 @@ def run_job(
     each step with it (``task.load_pickle``), so contexts may hold objects of
     classes the task defines and a family may live beside the task file.
     ``blocked_paths`` (the task directory, the run directory) stay unreadable."""
-    from auto_psych_harness.families import get_family, nuisance
+    from auto_psych_harness.families import get_family, log_posterior_predictive
+    from auto_psych_harness.fitting import get_fitter
 
     name = Path(job.model_path).name
     model_file = job.model_file
@@ -597,9 +621,17 @@ def run_job(
         start = time.monotonic()
         deadline = None if timeout_s is None else start + timeout_s
         family = get_family(job.family)
+        n_draws = get_fitter(job.fitter, **job.fitter_options).predictive_draws
         visible_sizes = np.asarray(family.prediction_sizes(job.train.context, len(job.train)), dtype=int)
+        n_visible = n_draws * int(visible_sizes.sum())
+        expected_params = (
+            None
+            if model_file.param_names is None
+            else (*model_file.param_names, *getattr(family, "nuisance_params", ()))
+        )
+        n_param_numbers = n_draws * (1 + len(expected_params or ()))
         try:
-            payload = _recv(receiver, deadline, cap=fit_reply_cap(int(visible_sizes.sum())))
+            payload = _recv(receiver, deadline, cap=fit_reply_cap(n_visible + n_param_numbers))
         except _Stalled as exc:
             return _failure(f"the model exceeded its time limit of {timeout_s:g} s",
                             f"no complete result after {timeout_s:g} s: {exc}", "Timeout")
@@ -611,29 +643,29 @@ def run_job(
             except subprocess.TimeoutExpired:
                 pass
             return _failure("the model's worker process died", f"exit code {process.returncode}", "WorkerDied")
-        expected_params = (
-            None
-            if model_file.param_names is None
-            else (*model_file.param_names, *getattr(family, "nuisance_params", ()))
-        )
-        result = _decode(payload, int(visible_sizes.sum()), expected_params)
+        result = _decode(payload, n_visible, expected_params, n_draws)
         if result["status"] != "ok":
             return result
-        params = dict(job.params) if job.params is not None else result["params"]
+        if job.draws is None:
+            params, draws = result["params"], result["draws"]
+        else:
+            draws = {k: [float(x) for x in v] for k, v in job.draws.items()}
+            params = {k: float(np.mean(v)) for k, v in draws.items()}
         try:
-            visible = family.check_prediction(result["visible"], visible_sizes)
+            train_loglik = float(np.sum(log_posterior_predictive(family, job.train.y, result["visible"],
+                                                                 visible_sizes, draws)))
         except ContractViolation as exc:
             return _failure(f"its predictions for the visible trials are invalid: {exc}", str(exc),
                             "ContractViolation")
-        held_out = _held_out_predictions(receiver, held_out_sender, job, family, deadline)
+        held_out = _held_out_predictions(receiver, held_out_sender, job, family, deadline, n_draws)
         if isinstance(held_out, str):
             return _failure(HELD_OUT_FAILURE, held_out, "HeldOutFailure")
         predictions, sizes = held_out
         return {
             "status": "ok",
             "params": params,
-            "train_loglik": float(np.sum(family.log_prob(job.train.y, visible, visible_sizes,
-                                                         nuisance(family, params)))),
+            "draws": draws,
+            "train_loglik": train_loglik,
             "converged": result["converged"],
             "note": result["note"],
             "predictions": predictions,

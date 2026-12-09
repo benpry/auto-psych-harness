@@ -1,4 +1,4 @@
-"""Tests for NumPyroNUTSFitter: recovery, posterior-mean predictions, and convergence gates."""
+"""Tests for NumPyroNUTSFitter: recovery, posterior draws, and convergence gates."""
 
 import numpy as np
 import pytest
@@ -193,30 +193,28 @@ def test_severe_failure_or_already_high_target_accept_does_not_refit(monkeypatch
 # -- end-to-end NumPyro NUTS fits -----------------------------------------
 
 
-def test_numpyro_nuts_recovers_bernoulli_and_returns_posterior_mean_predictions(write_model, logistic_data):
+def test_numpyro_nuts_recovers_bernoulli_and_reports_thinned_posterior_draws(write_model, logistic_data):
     model = _load(write_model, JAX_LOGISTIC, logistic_data, get_family("bernoulli"))
-    fitter = get_fitter("numpyro_nuts", num_warmup=200, num_samples=250, num_chains=2)
+    fitter = get_fitter("numpyro_nuts", num_warmup=200, num_samples=250, num_chains=2, predictive_draws=50)
     fit = fitter.fit(model, logistic_data, seed=0)
 
     assert fit.converged and fit.note == "" and np.isfinite(fit.train_loglik)
     assert abs(fit.params["beta"] - 2.0) < 0.6
+    assert fitter.predictive_draws == 50 and len(fit.draws["beta"]) == 50
+    assert abs(np.mean(fit.draws["beta"]) - fit.params["beta"]) < 0.1 and np.std(fit.draws["beta"]) > 0
+    assert get_fitter("numpyro_nuts", num_samples=50, num_chains=2).predictive_draws == 100
+    with pytest.raises(ValueError, match="predictive_draws"):
+        get_fitter("numpyro_nuts", num_samples=50, num_chains=2, predictive_draws=101)
 
-    # Posterior-mean prediction on held-out x differs slightly from plug-in at posterior mean (Jensen's inequality)
+    # predict evaluates at the parameters it is given (the worker calls it once per draw)
     test_x = np.array([-2.0, -0.5, 0.5, 2.0])
-    post_pred = fitter.predict(model, fit.params, {"x": test_x}, len(test_x))
-    plugin_pred = model.predict(fit.params, {"x": test_x}, len(test_x))
-    assert post_pred.shape == (4,) and np.all((post_pred > 0) & (post_pred < 1))
-    assert not np.allclose(post_pred, plugin_pred, atol=1e-7)
-    # Specifically, for sigmoid(beta * x) with beta > 0 and x > 0 (concave), E[f(beta)] < f(E[beta])
-    assert post_pred[-1] < plugin_pred[-1]
-
-    # Fresh fitter without cached draws falls back cleanly to evaluating at explicit point params
     fresh = get_fitter("numpyro_nuts")
     np.testing.assert_allclose(fresh.predict(model, {"beta": 1.5}, {"x": test_x}, len(test_x)),
                                1.0 / (1.0 + np.exp(-1.5 * test_x)))
 
     # Determinism given seed
-    fit_again = get_fitter("numpyro_nuts", num_warmup=200, num_samples=250, num_chains=2).fit(model, logistic_data, seed=0)
+    fit_again = get_fitter("numpyro_nuts", num_warmup=200, num_samples=250, num_chains=2,
+                           predictive_draws=50).fit(model, logistic_data, seed=0)
     assert fit_again == fit
 
 

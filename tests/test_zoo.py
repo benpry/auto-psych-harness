@@ -12,7 +12,7 @@ GROUPS = np.array(["a", "a", "b", "b", "c", "c"], dtype=object)
 
 
 def fit(pointwise, params=None):
-    return FitResult(params=params or {}, train_loglik=-1.0, heldout_pointwise=np.asarray(pointwise, float),
+    return FitResult(params=params or {}, draws={k: [v] for k, v in (params or {}).items()}, train_loglik=-1.0, heldout_pointwise=np.asarray(pointwise, float),
                      heldout_groups=GROUPS, converged=True, trusted=True, reason="", wall_time_s=0.1, fitter="mle")
 
 

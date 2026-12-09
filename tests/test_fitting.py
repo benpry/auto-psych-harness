@@ -70,11 +70,11 @@ def test_assess_trusts_only_converged_finite_fits():
 
 
 def test_fit_results_round_trip_through_json():
-    fit = FitResult(params={"beta": 1.5}, train_loglik=-3.0, heldout_pointwise=np.array([-0.1, -0.2]),
+    fit = FitResult(params={"beta": 1.5}, draws={"beta": [1.4, 1.6]}, train_loglik=-3.0, heldout_pointwise=np.array([-0.1, -0.2]),
                     heldout_groups=np.array(["a", "b"], dtype=object), converged=True, trusted=True, reason="",
                     wall_time_s=0.5, fitter="mle")
     back = FitResult.from_record(fit.to_record())
-    assert back.params == fit.params and back.score == fit.score and back.trusted
+    assert back.params == fit.params and back.draws == fit.draws and back.score == fit.score and back.trusted
     np.testing.assert_array_equal(back.heldout_pointwise, fit.heldout_pointwise)
     assert list(back.heldout_groups) == ["a", "b"]
 

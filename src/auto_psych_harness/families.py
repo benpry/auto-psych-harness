@@ -22,6 +22,9 @@ a family defines:
 - ``sample(prediction, sizes, rng, nuisance=None)``: draws responses for
   simulation and simulate-and-refit checks.
 
+``log_posterior_predictive`` turns per-draw predictions into each trial's
+held-out score, ``log mean_s p(y | theta_s)``.
+
 Families are found by name (``get_family``), or by ``module:attribute`` for
 a family a task or test brings; a task names its family.
 """
@@ -32,7 +35,7 @@ import importlib
 from typing import Any, Mapping, Protocol, Sequence
 
 import numpy as np
-from scipy.special import gammaln
+from scipy.special import gammaln, logsumexp
 
 from auto_psych_harness.errors import ContractViolation
 
@@ -491,3 +494,23 @@ def get_family(name: str) -> ResponseFamily:
 def nuisance(family: ResponseFamily, params: Mapping[str, float]) -> dict[str, float]:
     """The family's nuisance parameters among fitted ``params``."""
     return {k: params[k] for k in family.nuisance_params}
+
+
+def log_posterior_predictive(family: ResponseFamily, y: np.ndarray, predictions: np.ndarray, sizes: np.ndarray,
+                             draws: Mapping[str, Sequence[float]]) -> np.ndarray:
+    """Each trial's log posterior predictive, ``log mean_s p(y | theta_s)``.
+
+    ``predictions`` has one row per draw s, each the family's prediction for
+    every trial (checked with ``check_prediction``, which raises
+    ``ContractViolation``); ``draws`` gives each parameter's value at every
+    draw, and draw s's nuisance values enter its own term, so a count family
+    is scored as a mixture, never at an averaged prediction. With one draw it
+    is ``log p(y | theta)``."""
+    predictions = np.asarray(predictions, dtype=float)
+    if predictions.ndim != 2 or len(predictions) < 1:
+        raise ContractViolation(f"expected one prediction row per draw; got shape {predictions.shape}")
+    terms = [np.asarray(family.log_prob(y, family.check_prediction(row, sizes), sizes,
+                                        {k: float(draws[k][s]) for k in family.nuisance_params}), dtype=float)
+             for s, row in enumerate(predictions)]
+    with np.errstate(divide="ignore"):
+        return logsumexp(np.stack(terms), axis=0) - np.log(len(terms))

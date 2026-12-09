@@ -1,18 +1,22 @@
 """Fitters, and the record of a scored fit.
 
 A ``Fitter`` runs in the model worker (``worker.py``), next to the model's
-code, and never sees held-out responses. It has a ``name`` and two methods:
+code, and never sees held-out responses. It has a ``name``, a fixed number
+of ``predictive_draws`` S (1 for maximum likelihood), and two methods:
 
 - ``fit(model, train, *, seed) -> Fit``: fit on the visible rows (with their
-  responses) and report the parameters, the in-sample log-likelihood and
-  whether the optimizer converged;
+  responses) and report the parameters, the in-sample log-likelihood,
+  whether it converged, and S draws of the parameters (``Fit.draws``; none
+  means one draw at ``params``);
 - ``predict(model, params, context, n)``: the family's prediction for ``n``
-  trials described by ``context`` (held-out trials come without responses).
+  trials described by ``context``, at one parameter setting (held-out trials
+  come without responses).
 
-The harness, which loads no model code, recomputes the in-sample
-log-likelihood from the worker's visible predictions (it does not trust the
-fitter's ``train_loglik``) and turns held-out predictions into a
-``FitResult`` with ``family.log_prob`` and ``assess``.
+The worker predicts once per draw. The harness, which loads no model code,
+recomputes the in-sample log-likelihood from the worker's visible
+predictions (it does not trust the fitter's ``train_loglik``) and scores
+each held-out trial by its log posterior predictive over the draws
+(``families.log_posterior_predictive``), then judges trust with ``assess``.
 """
 
 from __future__ import annotations
@@ -27,7 +31,6 @@ from scipy.optimize import minimize
 from scipy.stats import norm, rankdata
 
 from auto_psych_harness.data import ModelData
-from auto_psych_harness.families import nuisance
 
 # The objective at a point where the log-likelihood is not finite.
 NON_FINITE_PENALTY = 1e10
@@ -40,15 +43,18 @@ MCMC_ESCALATED_TARGET_ACCEPT = 0.95
 MCMC_NEAR_MISS_MAX_R_HAT = 1.2
 MCMC_NEAR_MISS_MIN_BULK_ESS = 20.0
 MCMC_NEAR_MISS_MAX_DIVERGENCE_FRACTION = 0.02
+DEFAULT_PREDICTIVE_DRAWS = 200  # posterior draws at which a NUTS fit predicts
 
 
 @dataclass(frozen=True)
 class FitResult:
-    """A scored fit, assembled by the harness: parameters, in-sample log-lik,
-    pointwise held-out log-lik with group ids, and trust. ``score`` is the
-    summed held-out log-lik."""
+    """A scored fit, assembled by the harness: parameters, their draws (the
+    ones the held-out scores used, which the lockbox reuses), in-sample
+    log-lik, pointwise held-out log posterior predictive with group ids, and
+    trust. ``score`` is the summed held-out log-lik."""
 
     params: dict[str, float]
+    draws: dict[str, list[float]]
     train_loglik: float
     heldout_pointwise: np.ndarray
     heldout_groups: np.ndarray
@@ -69,6 +75,7 @@ class FitResult:
     def to_record(self) -> dict:
         return {
             "params": self.params,
+            "draws": self.draws,
             "train_loglik": self.train_loglik,
             "heldout_score": self.score,
             "heldout_pointwise": [float(v) for v in self.heldout_pointwise],
@@ -84,6 +91,7 @@ class FitResult:
     def from_record(cls, record: dict) -> "FitResult":
         return cls(
             params={k: float(v) for k, v in record["params"].items()},
+            draws={k: [float(x) for x in v] for k, v in record["draws"].items()},
             train_loglik=float(record["train_loglik"]),
             heldout_pointwise=np.asarray(record["heldout_pointwise"], dtype=float),
             heldout_groups=np.asarray(record["heldout_groups"], dtype=object),
@@ -97,16 +105,20 @@ class FitResult:
 
 @dataclass(frozen=True)
 class Fit:
-    """What a fitter reports from the worker: no held-out numbers."""
+    """What a fitter reports from the worker: no held-out numbers. ``draws``
+    holds each parameter's values at the fitter's ``predictive_draws``
+    draws; ``None`` means a single draw at ``params``."""
 
     params: dict[str, float]
     train_loglik: float
     converged: bool
     note: str  # why it did not converge ("" if it did)
+    draws: dict[str, list[float]] | None = None
 
 
 class Fitter(Protocol):
     name: str
+    predictive_draws: int
 
     def fit(self, model: Any, train: ModelData, *, seed: int) -> Fit: ...
 
@@ -148,9 +160,10 @@ class MLEFitter:
     """Maximum likelihood by L-BFGS-B (finite-difference gradients) from
     ``n_starts`` uniform starts within the bounds; the best start wins and
     must report convergence. Optimizes both model parameters and any family
-    nuisance parameters (``all_param_bounds``)."""
+    nuisance parameters (``all_param_bounds``). One draw: the estimate."""
 
     name = "mle"
+    predictive_draws = 1
 
     def __init__(self, n_starts: int = 4, maxiter: int = 500) -> None:
         self.n_starts = n_starts
@@ -186,9 +199,10 @@ class JaxMLEFitter:
     """Maximum likelihood by L-BFGS-B with exact JAX automatic differentiation
     (``jax.value_and_grad`` compiled with ``jax.jit`` under float64) from
     ``n_starts`` uniform starts within the bounds. Optimizes both model
-    parameters and any family nuisance parameters."""
+    parameters and any family nuisance parameters. One draw: the estimate."""
 
     name = "jax_mle"
+    predictive_draws = 1
 
     def __init__(self, n_starts: int = 4, maxiter: int = 500) -> None:
         self.n_starts = n_starts
@@ -337,10 +351,12 @@ class NumPyroNUTSFitter:
 
     Enforces the convergence gate (``R-hat <= 1.05``, ``bulk ESS >= 100``,
     ``divergences <= 0.1%``) with one automatic near-miss refit at
-    ``target_accept_prob = 0.95`` using a derived seed. Posterior draws are
-    cached on the fitter during ``fit()`` so ``predict()`` returns the
-    posterior-mean predictive distribution; calling ``predict()`` with explicit
-    point parameters and no cached draws falls back to evaluating at ``params``.
+    ``target_accept_prob = 0.95`` using a derived seed. ``Fit.params`` are
+    posterior means; ``Fit.draws`` are ``predictive_draws`` posterior samples
+    thinned evenly across all chains (default ``DEFAULT_PREDICTIVE_DRAWS`` or
+    ``num_samples * num_chains`` if fewer; never more than that),
+    at which the worker predicts. ``predict`` evaluates at the parameters it
+    is given.
     """
 
     name = "numpyro_nuts"
@@ -351,16 +367,18 @@ class NumPyroNUTSFitter:
         num_samples: int = 500,
         num_chains: int = 4,
         target_accept_prob: float = 0.85,
-        max_predict_draws: int = 200,
+        predictive_draws: int | None = None,
     ) -> None:
+        if predictive_draws is None:
+            predictive_draws = min(DEFAULT_PREDICTIVE_DRAWS, num_samples * num_chains)
+        if not 1 <= predictive_draws <= num_samples * num_chains:
+            raise ValueError(f"predictive_draws must be between 1 and num_samples * num_chains "
+                             f"({num_samples * num_chains}); got {predictive_draws}")
         self.num_warmup = num_warmup
         self.num_samples = num_samples
         self.num_chains = num_chains
         self.target_accept_prob = target_accept_prob
-        self.max_predict_draws = max_predict_draws
-        self._posterior_draws: dict[str, np.ndarray] | None = None
-        self._posterior_means: dict[str, float] | None = None
-        self._fitted_model: Any = None
+        self.predictive_draws = predictive_draws
 
     def _run_nuts(
         self,
@@ -398,10 +416,7 @@ class NumPyroNUTSFitter:
     def fit(self, model: Any, train: ModelData, *, seed: int) -> Fit:
         param_bounds = _all_param_bounds(model)
         if not param_bounds:
-            self._posterior_draws = None
-            self._posterior_means = {}
-            self._fitted_model = model
-            return Fit({}, float(np.sum(model.pointwise_loglik({}, train))), True, "")
+            return Fit({}, float(np.sum(model.pointwise_loglik({}, train))), True, "", draws={})
 
         samples, diverging = self._run_nuts(model, train, seed=seed, target_accept_prob=self.target_accept_prob)
         diag = mcmc_diagnostics(samples, diverging)
@@ -419,44 +434,17 @@ class NumPyroNUTSFitter:
             diag = mcmc_diagnostics(samples, diverging)
             problems = mcmc_convergence_problems(diag)
 
-        self._posterior_draws = {k: np.asarray(v, dtype=float).reshape(-1) for k, v in samples.items()}
-        self._posterior_means = {k: float(np.mean(v)) for k, v in self._posterior_draws.items()}
-        self._fitted_model = model
-
+        flat = {k: np.asarray(v, dtype=float).reshape(-1) for k, v in samples.items()}
+        means = {k: float(np.mean(v)) for k, v in flat.items()}
+        keep = np.linspace(0, len(next(iter(flat.values()))) - 1, self.predictive_draws).astype(int)
         jax, _ = _require_jax(self.name)
-        sizes = model.family.prediction_sizes(train.context, len(train))
         with jax.enable_x64():
-            train_pred = self.predict(model, self._posterior_means, train.context, len(train))
-        train_ll = float(np.sum(model.family.log_prob(
-            train.y, train_pred, sizes, nuisance(model.family, self._posterior_means)
-        )))
-        return Fit(dict(self._posterior_means), train_ll, not problems, "; ".join(problems))
-
-    def _matches_cached_means(self, params: Mapping[str, float]) -> bool:
-        if self._posterior_means is None or set(params) != set(self._posterior_means):
-            return False
-        return all(
-            np.isclose(float(params[k]), self._posterior_means[k], rtol=1e-9, atol=1e-12)
-            for k in self._posterior_means
-        )
+            train_ll = float(np.sum(model.pointwise_loglik(means, train)))
+        return Fit(means, train_ll, not problems, "; ".join(problems),
+                   draws={k: [float(x) for x in v[keep]] for k, v in flat.items()})
 
     def predict(self, model: Any, params: Mapping[str, float], context: Any, n: int) -> Any:
-        if (
-            self._posterior_draws is None
-            or model is not self._fitted_model
-            or not self._matches_cached_means(params)
-        ):
-            return model.predict(params, context, n)
-        if n == 0:
-            return model.predict(params, context, 0)
-        n_total = len(next(iter(self._posterior_draws.values())))
-        n_use = min(self.max_predict_draws, n_total)
-        indices = np.linspace(0, n_total - 1, n_use).astype(int)
-        preds = [
-            model.predict({k: float(v[i]) for k, v in self._posterior_draws.items()}, context, n)
-            for i in indices
-        ]
-        return np.mean(preds, axis=0)
+        return model.predict(params, context, n)
 
 
 def assess(train_loglik: float, converged: bool, note: str,

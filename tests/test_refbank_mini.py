@@ -138,15 +138,15 @@ def test_refbank_message_length_runs_through_sandboxed_worker(fitter_name):
     assert 0.0 < result["params"]["dispersion"] < 10.0
     assert result["converged"] is True
     assert np.isfinite(result["train_loglik"])
-    assert len(result["predictions"]["hidden"]) == len(hid_rows)
+    assert result["predictions"]["hidden"].shape == (1, len(hid_rows))
 
     nb_fam = get_family("negative_binomial")
     hid_y = hid_rows[MESSAGE_LENGTH_TASK.response_column].to_numpy(int)
     hid_sizes = result["sizes"]["hidden"]
-    hid_ll = nb_fam.log_prob(hid_y, result["predictions"]["hidden"], hid_sizes, nuisance(nb_fam, result["params"]))
+    hid_ll = nb_fam.log_prob(hid_y, result["predictions"]["hidden"][0], hid_sizes, nuisance(nb_fam, result["params"]))
     assert np.all(np.isfinite(hid_ll))
 
-    # Re-predicting at fixed fitted params (lockbox path) also accepts nuisance params.
+    # Re-predicting at the fitted draws (lockbox path) also accepts nuisance params.
     fixed_job = FitJob(
         model_path=str(seed_path),
         contract="predictive",
@@ -156,7 +156,7 @@ def test_refbank_message_length_runs_through_sandboxed_worker(fitter_name):
         seed=0,
         train=vis,
         predict={"hidden": hid_steps},
-        params=result["params"],
+        draws=result["draws"],
     )
     fixed = run_job(fixed_job, sandbox=True)
     assert fixed["status"] == "ok", fixed

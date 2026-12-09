@@ -60,8 +60,8 @@ from auto_psych_harness.agents import AgentBackend, AgentCall, AgentOutcome, get
 from auto_psych_harness.config import RunConfig
 from auto_psych_harness.contracts import get_contract
 from auto_psych_harness.errors import ContractViolation, InfrastructureError
-from auto_psych_harness.families import get_family, nuisance
-from auto_psych_harness.fitting import FitResult, assess
+from auto_psych_harness.families import get_family, log_posterior_predictive
+from auto_psych_harness.fitting import FitResult, assess, get_fitter
 from auto_psych_harness.ledger import Ledger
 from auto_psych_harness.modelfile import ModelFile, read_model_file
 from auto_psych_harness.prompts import ledger_digest, proposer_prompt, role_brief, zoo_table
@@ -130,6 +130,7 @@ class Run:
         weakref.finalize(self, shutil.rmtree, self.task_code.dir, True)
         self.contract = get_contract(cfg.contract)
         self.family = get_family(self.task.family)
+        self.predictive_draws = get_fitter(cfg.fitter.name, **cfg.fitter.options).predictive_draws
         if backend is not None:
             self.backend = backend
         else:
@@ -177,6 +178,7 @@ class Run:
                 "contract": self.contract.name,
                 "family": self.task.family,
                 "fitter": self.cfg.fitter.name,
+                "predictive_draws": self.predictive_draws,
                 "split_sizes": {s: sum(v == s for v in assignment.values()) for s in ("visible", "hidden", "lockbox")},
                 "harness_version": version("auto-psych-harness"),
                 "spend": self.spend.summary(),
@@ -189,30 +191,30 @@ class Run:
 
     # -- gates -------------------------------------------------------------
 
-    def _run_job(self, model_path: Path, entry_id: str, split: str, params: dict | None = None,
+    def _run_job(self, model_path: Path, entry_id: str, split: str, draws: dict | None = None,
                  model_file: ModelFile | None = None) -> dict:
         """Run the model in a worker that gets the visible rows and then the
         ``split``'s trials step by step (``reveal_steps``), never a response
         of a trial it has yet to predict. Candidates get
         ``model_timeout_s``; seeds are never time-limited. Raises
         ``InfrastructureError`` only if the worker fails before loading the
-        model; anything later comes back as a model failure."""
+        model; anything later comes back as a model failure. With ``draws``
+        (the lockbox) the worker predicts at those instead of fitting."""
         held_out = self.data[split]
         return run_job(FitJob(
             model_path=str(model_path), contract=self.contract.name, family=self.task.family,
             fitter=self.cfg.fitter.name, fitter_options=dict(self.cfg.fitter.options),
             seed=derived_seed(self.cfg.split.seed, entry_id), train=self.data["visible"],
-            predict={split: self.steps[split]}, params=params, model_file=model_file,
+            predict={split: self.steps[split]}, draws=draws, model_file=model_file,
         ), timeout_s=None if entry_id.startswith(SEED_PREFIX) else self.cfg.model_timeout_s,
             sandbox=self.cfg.sandbox, blocked_paths=(self.cfg.task.parent, self.dir), task_code=self.task_code)
 
     def _held_out_loglik(self, result: dict, split: str) -> np.ndarray:
-        """Score the worker's predictions for ``split`` here, where the responses are."""
-        data = self.data[split]
-        sizes = result["sizes"][split]
-        prediction = self.family.check_prediction(result["predictions"][split], sizes)
-        return np.asarray(self.family.log_prob(data.y, prediction, sizes, nuisance(self.family, result["params"])),
-                          dtype=float)
+        """Score the worker's predictions for ``split`` here, where the
+        responses are: each trial's log posterior predictive over the job's
+        draws, the same way for hidden and lockbox trials."""
+        return log_posterior_predictive(self.family, self.data[split].y, result["predictions"][split],
+                                        result["sizes"][split], result["draws"])
 
     def evaluate(self, model_path: Path, entry_id: str) -> Evaluation:
         """Gate one model file: it is a readable regular file
@@ -242,6 +244,7 @@ class Run:
         hidden = self.data["hidden"]
         fit = FitResult(
             params={k: float(v) for k, v in result["params"].items()},
+            draws=result["draws"],
             train_loglik=float(result["train_loglik"]),
             heldout_pointwise=pointwise,
             heldout_groups=hidden.groups,
@@ -511,8 +514,9 @@ class Run:
 
     def _score_lockbox(self) -> dict[str, dict]:
         """Every zoo entry's lockbox log-likelihood at its visible-split fit:
-        the worker predicts the lockbox contexts at the stored parameters, and
-        the responses are scored here. A model that fails on the lockbox gets
+        the worker predicts the lockbox contexts at the stored draws (the ones
+        its hidden score used; no refit), and the responses are scored here
+        as hidden ones are. A model that fails on the lockbox gets
         an error, not a score.
 
         Each entry's result is saved in ``final/lockbox/<entry_id>.json`` as
@@ -545,7 +549,7 @@ class Run:
         return scores
 
     def _lockbox_score(self, entry) -> dict:
-        result = self._run_job(entry.model_path.resolve(), entry.entry_id, "lockbox", params=entry.fit().params)
+        result = self._run_job(entry.model_path.resolve(), entry.entry_id, "lockbox", draws=entry.fit().draws)
         if result["status"] == "model_failure":
             return {"score": None, "error": result["reason"]}
         try:
