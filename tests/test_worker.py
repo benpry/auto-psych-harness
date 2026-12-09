@@ -266,6 +266,12 @@ def test_a_reply_announced_as_too_large_is_refused_at_once(logistic_data):
     assert result["status"] == "model_failure" and result["error_type"] == "InvalidResult"
 
 
+def test_the_cap_on_a_fit_reply_scales_with_the_visible_trials(write_model, logistic_data):
+    src = here("tests/models/oversized_reply.py").read_text().replace("2**31 - 1", "10 * 2**20")
+    result = within(20, lambda: run_job(job(write_model(src), logistic_data), timeout_s=120))
+    assert result["status"] == "model_failure" and result["error_type"] == "InvalidResult"
+
+
 def test_workers_die_when_the_harness_is_killed(write_model, tmp_path):
     pids = tmp_path / "pids.txt"
     model = write_model(HANGS.format(pids=str(pids)))
