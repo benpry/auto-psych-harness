@@ -285,7 +285,10 @@ def test_agy_transient_error_before_success_result_succeeds_but_terminal_fails()
     assert parse_agy_output(terminal, "", 0).status == "limit"
 
     # Error alone without completion fails even with returncode == 0.
-    assert parse_agy_output(lim_stdout, "", 0).status == "limit"
+    only_err = _ndjson(
+        {"type": "error", "code": "RESOURCE_EXHAUSTED", "status_code": 429, "message": "quota exceeded"}
+    )
+    assert parse_agy_output(only_err, "", 0).status == "limit"
 
 
 # ── OpenCode ───────────────────────────────────────────────────────────────
@@ -390,7 +393,13 @@ def test_opencode_transient_error_before_step_finish_succeeds_but_terminal_fails
     assert parse_opencode_output(terminal, "", 0).status == "limit"
 
     # Error alone without completion fails even with returncode == 0.
-    assert parse_opencode_output(auth_stdout, "", 0).status == "error"
+    only_err = _ndjson(
+        {
+            "type": "error",
+            "error": {"name": "APIError", "data": {"statusCode": 401, "message": "unauthorized"}},
+        }
+    )
+    assert parse_opencode_output(only_err, "", 0).status == "error"
 
 
 # ── Wait / retry helper ────────────────────────────────────────────────────

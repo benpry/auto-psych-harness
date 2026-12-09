@@ -205,12 +205,16 @@ def _python_install_mounts() -> list[tuple[Path, Path]]:
     return out
 
 
-def _cli_mount_target(executable: str) -> tuple[str, Path | None]:
+def _cli_mount_target(executable: str, *, user_home: Path | None = None) -> tuple[str, Path | None]:
     found = shutil.which(executable) if not Path(executable).is_absolute() else executable
     if not found or not Path(found).exists():
         raise RuntimeError(f"CLI executable {executable!r} not found on PATH")
     resolved = Path(found).resolve()
     prefix = resolved.parent.parent if resolved.parent.name == "bin" else resolved.parent
+    if user_home is not None:
+        home = Path(user_home).resolve()
+        if prefix == home / ".local" or home.is_relative_to(prefix):
+            prefix = resolved.parent
     mount = prefix if _outside_system_dirs(prefix) else None
     return str(resolved), mount
 
@@ -340,7 +344,7 @@ def bwrap_agent_command(
     python_mounts = _python_install_mounts()
     for src, dst in python_mounts:
         args += ["--ro-bind", str(src), str(dst)]
-    executable, cli_mount = _cli_mount_target(cmd[0])
+    executable, cli_mount = _cli_mount_target(cmd[0], user_home=user_home)
     if cli_mount is not None:
         args += ["--ro-bind", str(cli_mount), str(cli_mount)]
     if shell_dir is not None:

@@ -235,7 +235,8 @@ def _real(value: Any, finite: bool = True) -> bool:
 
 def _well_formed(result: Any, n_numbers: int, param_names: tuple[str, ...] | None) -> bool:
     """The exact shape of a phase-1 reply. A success has exactly ``status``,
-    ``params`` (the declared ``param_names``, each a finite float),
+    ``params`` (the model's declared parameter names plus the family's
+    nuisance parameters, with no collisions, each a finite float),
     ``converged``, ``note`` and ``visible`` (``n_numbers`` floats: the
     visible predictions, flat)."""
     if not isinstance(result, dict):
@@ -251,7 +252,9 @@ def _well_formed(result: Any, n_numbers: int, param_names: tuple[str, ...] | Non
         set(result) == {"status", "params", "converged", "note", "visible"}
         and status == "ok"
         and isinstance(params, dict)
-        and param_names is not None and sorted(params) == sorted(param_names)
+        and param_names is not None
+        and len(set(param_names)) == len(param_names)
+        and sorted(params) == sorted(param_names)
         and all(_real(v) for v in params.values())
         and isinstance(result["converged"], bool)
         and isinstance(result["note"], str)
@@ -397,14 +400,23 @@ def _plugin_import_paths(job: FitJob, blocked: Sequence[Path]) -> list[Path]:
         if ":" not in spec_str:
             continue
         mod_name = spec_str.split(":", 1)[0]
+        top_name = mod_name.split(".", 1)[0]
+        if not top_name:
+            continue
         try:
-            spec = importlib.util.find_spec(mod_name)
+            spec = importlib.util.find_spec(top_name)
         except (ImportError, ValueError):
             spec = None
-        if spec is not None and spec.origin:
-            parent = Path(spec.origin).resolve().parent
-            if not _is_blocked(parent) and parent not in paths:
-                paths.append(parent)
+        if spec is None:
+            continue
+        roots: list[Path] = []
+        if spec.submodule_search_locations:
+            roots.extend(Path(loc).parent.resolve() for loc in spec.submodule_search_locations)
+        elif spec.has_location and spec.origin:
+            roots.append(Path(spec.origin).parent.resolve())
+        for root in roots:
+            if not _is_blocked(root) and root not in paths:
+                paths.append(root)
     return paths
 
 
@@ -450,7 +462,8 @@ def run_job(
 
     The model file is ``job.model_file`` or, if that is ``None``, read with
     ``read_model_file`` (an unreadable file is the model's failure). Its bytes
-    go to the child; a fit must report exactly its declared parameter names.
+    go to the child; a fit must report exactly its declared parameter names
+    plus the family's nuisance parameters (with no collisions).
     The child never learns where the model file lives: the bytes are written
     into a fresh temporary directory, which becomes the child's working
     directory after plug-ins are loaded and is removed afterwards."""
@@ -583,7 +596,8 @@ def run_job(
             except subprocess.TimeoutExpired:
                 pass
             return _failure("the model's worker process died", f"exit code {process.returncode}", "WorkerDied")
-        result = _decode(payload, int(visible_sizes.sum()), model_file.param_names)
+        expected_params = (*model_file.param_names, *getattr(family, "nuisance_params", ()))
+        result = _decode(payload, int(visible_sizes.sum()), expected_params)
         if result["status"] != "ok":
             return result
         params = dict(job.params) if job.params is not None else result["params"]

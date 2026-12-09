@@ -241,12 +241,16 @@ def parse_codex_output(stdout: str, stderr: str, returncode: int) -> AgentOutcom
     events = _iter_events(stdout)
     inp = out = cache_read = 0
     saw_usage = False
+    saw_completion = False
+    terminal_error = False
     limit: AccountLimit | None = None
     errors: list[str] = []
 
     for ev in events:
         t = ev.get("type")
         if t == "turn.completed":
+            saw_completion = True
+            terminal_error = False
             u = ev.get("usage")
             if isinstance(u, dict):
                 saw_usage = True
@@ -255,6 +259,7 @@ def parse_codex_output(stdout: str, stderr: str, returncode: int) -> AgentOutcom
                 cache_read += cached
                 out += int(u.get("output_tokens", 0) or 0) + int(u.get("reasoning_output_tokens", 0) or 0)
         elif t in ("error", "turn.failed"):
+            terminal_error = True
             err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
             found = _classify_structured_error(err, ev)
             if found is not None:
@@ -270,9 +275,11 @@ def parse_codex_output(stdout: str, stderr: str, returncode: int) -> AgentOutcom
         cache_write_tokens=0,
         usage_missing=not saw_usage,
     )
+    if returncode == 0 and saw_completion and not terminal_error:
+        return AgentOutcome(status="completed", usage=usage)
     if limit is not None:
         return AgentOutcome(status="limit", limit=limit, usage=usage, detail="; ".join(errors)[:400])
-    if returncode == 0 and not errors:
+    if returncode == 0 and not errors and not terminal_error:
         return AgentOutcome(status="completed", usage=usage)
     return AgentOutcome(
         status="error",
@@ -286,6 +293,8 @@ def parse_agy_output(stdout: str, stderr: str, returncode: int) -> AgentOutcome:
     events = _iter_events(stdout)
     result_event: dict[str, Any] | None = None
     usages: list[dict[str, Any]] = []
+    saw_completion = False
+    terminal_error = False
     limit: AccountLimit | None = None
     errors: list[str] = []
 
@@ -295,7 +304,11 @@ def parse_agy_output(stdout: str, stderr: str, returncode: int) -> AgentOutcome:
             u = ev.get("usage") or (ev.get("message") or {}).get("usage")
             if isinstance(u, dict):
                 usages.append(u)
+            if t in ("assistant", "turn_complete"):
+                saw_completion = True
+                terminal_error = False
         elif t == "error":
+            terminal_error = True
             err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
             found = _classify_structured_error(err, ev)
             if found is not None:
@@ -305,6 +318,11 @@ def parse_agy_output(stdout: str, stderr: str, returncode: int) -> AgentOutcome:
                 errors.append(str(msg))
         elif t == "result":
             result_event = ev
+            if not ev.get("is_error") and ev.get("subtype", "success") == "success":
+                saw_completion = True
+                terminal_error = False
+            else:
+                terminal_error = True
 
     cost = None
     if result_event is not None:
@@ -323,9 +341,11 @@ def parse_agy_output(stdout: str, stderr: str, returncode: int) -> AgentOutcome:
     else:
         usage = _sum_usages(usages)
 
+    if returncode == 0 and saw_completion and not terminal_error:
+        return AgentOutcome(status="completed", usage=usage)
     if limit is not None:
         return AgentOutcome(status="limit", limit=limit, usage=usage, detail="; ".join(errors)[:400])
-    if returncode == 0 and not errors:
+    if returncode == 0 and not errors and not terminal_error:
         return AgentOutcome(status="completed", usage=usage)
     return AgentOutcome(
         status="error",
@@ -341,6 +361,8 @@ def parse_opencode_output(stdout: str, stderr: str, returncode: int) -> AgentOut
     cost = 0.0
     saw_cost = False
     saw_usage = False
+    saw_completion = False
+    terminal_error = False
     limit: AccountLimit | None = None
     errors: list[str] = []
 
@@ -348,6 +370,11 @@ def parse_opencode_output(stdout: str, stderr: str, returncode: int) -> AgentOut
         t = ev.get("type")
         if t == "step_finish":
             part = ev.get("part") or {}
+            if part.get("reason") != "error":
+                saw_completion = True
+                terminal_error = False
+            else:
+                terminal_error = True
             tokens = part.get("tokens")
             if isinstance(tokens, dict):
                 saw_usage = True
@@ -361,6 +388,7 @@ def parse_opencode_output(stdout: str, stderr: str, returncode: int) -> AgentOut
                 saw_cost = True
                 cost += float(c)
         elif t == "error":
+            terminal_error = True
             err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
             data = err.get("data") if isinstance(err.get("data"), dict) else {}
             found = _classify_structured_error(data, err, ev)
@@ -378,9 +406,11 @@ def parse_opencode_output(stdout: str, stderr: str, returncode: int) -> AgentOut
         cost_usd=cost if saw_cost else None,
         usage_missing=not saw_usage,
     )
+    if returncode == 0 and saw_completion and not terminal_error:
+        return AgentOutcome(status="completed", usage=usage)
     if limit is not None:
         return AgentOutcome(status="limit", limit=limit, usage=usage, detail="; ".join(errors)[:400])
-    if returncode == 0 and not errors:
+    if returncode == 0 and not errors and not terminal_error:
         return AgentOutcome(status="completed", usage=usage)
     return AgentOutcome(
         status="error",
