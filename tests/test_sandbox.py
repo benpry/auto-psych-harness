@@ -90,7 +90,7 @@ def test_worker_environment_strips_all_secrets_and_api_keys():
         ("claude_code", {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}, {"OPENAI_API_KEY", "GEMINI_API_KEY", "AGY_API_KEY"}),
         ("codex", {"OPENAI_API_KEY", "CODEX_HOME"}, {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "GEMINI_API_KEY"}),
         ("agy", {"GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_API_KEY"}, {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}),
-        ("opencode", {"GEMINI_API_KEY", "OPENCODE_MODEL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"}, {"CLAUDE_CODE_OAUTH_TOKEN", "AGY_API_KEY"}),
+        ("opencode", {"GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"}, {"CLAUDE_CODE_OAUTH_TOKEN", "AGY_API_KEY"}),
     ],
 )
 def test_agent_environment_keeps_only_own_backend_credentials(backend, kept, stripped):
@@ -101,6 +101,27 @@ def test_agent_environment_keeps_only_own_backend_credentials(backend, kept, str
         assert k in clean, f"{backend} should keep {k}"
     for k in (*_ALWAYS_STRIPPED, *stripped):
         assert k not in clean, f"{backend} must strip {k}"
+
+
+@pytest.mark.parametrize(
+    "backend, own",
+    [
+        ("claude_code", {"CLAUDE_CODE_SHELL", "CLAUDE_CODE_DISABLE_AUTO_MEMORY"}),
+        ("opencode", {"OPENCODE_PERMISSION"}),
+        ("codex", set()),
+        ("agy", set()),
+    ],
+)
+def test_agent_environment_passes_named_variables_only_not_whole_prefixes(backend, own):
+    """A host app's own session variables (Claude Code sets ``CLAUDE_CODE_*`` for itself) must
+    not reach the agent; only the variables the harness sets for the CLI do."""
+    host = {
+        "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_CODE_SSE_PORT": "12345", "ANTHROPIC_BASE_URL": "http://proxy",
+        "CODEX_SANDBOX": "seatbelt", "AGY_TRACE": "1", "ANTIGRAVITY_SESSION": "s", "OPENCODE_MODEL": "m",
+        "CLAUDE_CODE_SHELL": "/bin/bash", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "OPENCODE_PERMISSION": "{}",
+    }
+    clean = agent_environment(host, backend)
+    assert set(clean) == own, backend
 
 
 def test_agent_environment_rejects_unknown_backend():
