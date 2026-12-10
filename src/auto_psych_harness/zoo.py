@@ -13,6 +13,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from auto_psych_harness.complexity import CodeComplexity, measure_complexity
 from auto_psych_harness.fitting import FitResult
 from auto_psych_harness.records import build_dir_atomic, read_json, write_json
 
@@ -63,6 +64,18 @@ class Zoo:
 
     def fits(self) -> dict[str, FitResult]:
         return {e.entry_id: e.fit() for e in self.entries()}
+
+    def complexities(self) -> dict[str, CodeComplexity]:
+        """Each entry's active-code complexity: as recorded in its ``origin.json``
+        at admission, or measured from its ``model.py`` if none was recorded."""
+        out: dict[str, CodeComplexity] = {}
+        for entry in self.entries():
+            rec = entry.origin().get("complexity")
+            if isinstance(rec, dict):
+                out[entry.entry_id] = CodeComplexity.from_record(rec)
+            else:
+                out[entry.entry_id] = measure_complexity(entry.model_path.read_bytes())
+        return out
 
     def drop_from_round(self, round_index: int) -> None:
         """Remove entries admitted in ``round_index`` or later (an unfinished round being redone)."""

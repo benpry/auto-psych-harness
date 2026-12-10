@@ -1,9 +1,12 @@
-"""The command line: ``run`` a loop from a config, or ``check-model`` in an agent workspace."""
+"""The command line: ``check`` a config before a run, ``run`` the loop, ``check-model`` in an
+agent workspace, and the read-only ``status`` and ``report`` of a run directory."""
 
 from __future__ import annotations
 
 import json
 import sys
+import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Sequence
 
@@ -16,8 +19,14 @@ from auto_psych_harness.families import get_family
 from auto_psych_harness.fitting import get_fitter
 from auto_psych_harness.modelfile import read_model_file
 from auto_psych_harness.data import ModelData
+from auto_psych_harness.errors import InfrastructureError, TaskError
+from auto_psych_harness.ledger import Ledger
+from auto_psych_harness.ranking import rank, select_winner
 from auto_psych_harness.records import read_json
+from auto_psych_harness.runtime.sandbox import check_sandbox
+from auto_psych_harness.runtime.spend import SpendTracker
 from auto_psych_harness.task import TaskCode, load_pickle
+from auto_psych_harness.zoo import Zoo
 
 
 def run(config: Path) -> int:
@@ -69,8 +78,161 @@ def check_model(workspace: Path = Path("."), model: str | None = None) -> int:
     return 0
 
 
+def check(config: Path) -> int:
+    """Check a run config before running it, and print PASS or FAIL for each check.
+
+    Opens the run (task, splits, response validity, the budget and network
+    refusals) and seeds the zoo exactly as ``run`` would, but in a temporary
+    run directory with a stub agent: the config's ``run_dir`` is never
+    created, and no agent is called. Every seed must be admitted to pass. With ``sandbox: true`` it also probes the
+    OS sandbox (``check_sandbox``). Returns 1 if any check fails.
+
+    Args:
+        config: The run's YAML config.
+    """
+    from auto_psych_harness.agents import StubAgentBackend
+    from auto_psych_harness.loop import Run
+
+    cfg = load_config(config)
+    ok = True
+    if cfg.sandbox:
+        probe = check_sandbox()
+        ok = probe.available
+        print(f"[{'PASS' if ok else 'FAIL'}] sandbox ({probe.mechanism} on {probe.platform}): {probe.detail}")
+    else:
+        print("[SKIP] sandbox: disabled in the config")
+    with tempfile.TemporaryDirectory(prefix="aph-check-") as tmp:
+        try:
+            loop = Run(replace(cfg, run_dir=Path(tmp) / "run"), StubAgentBackend())
+        except (TaskError, ValueError, InfrastructureError) as exc:
+            print(f"[FAIL] task and splits: {exc}")
+            print("FAIL")
+            return 1
+        print(f"[PASS] task and splits: {loop.task.name}, {len(loop.visible_rows)} visible trials, "
+              f"every response valid for {loop.family.name}")
+        try:
+            loop.seed_zoo()
+        except (ValueError, InfrastructureError) as exc:
+            print(f"[FAIL] seeds: {exc}")
+            ok = False
+        for line in loop.ledger.entries():
+            admitted = line["outcome"] == "admitted"
+            outcome = f"hidden log-likelihood {line['heldout_score']:.2f}" if admitted else line["reason"]
+            print(f"[{'PASS' if admitted else 'FAIL'}] {line['call_id']}: {outcome}")
+            ok = ok and admitted
+    print("PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+def _existing_run(run_dir: Path | None, config: Path | None) -> Path | None:
+    """The run directory named by ``run_dir`` or by ``config``'s ``run_dir``,
+    or None (with a message) if it is not exactly one of them or holds no run."""
+    if (run_dir is None) == (config is None):
+        print("give exactly one of --run-dir and --config")
+        return None
+    target = Path(run_dir) if run_dir is not None else load_config(config).run_dir
+    if not (target / "run.json").exists():
+        print(f"no run in {target} (no run.json)")
+        return None
+    return target
+
+
+def _summary(target: Path) -> dict:
+    """What ``status`` and ``report`` show, read from the run directory only."""
+    manifest = read_json(target / "run.json")
+    zoo = Zoo(target / "zoo")
+    fits, complexities = zoo.fits(), zoo.complexities()
+    ranking = rank(fits, complexities) if fits else []
+    cfg = manifest["config"]
+    final = target / "final"
+    return {
+        "manifest": manifest,
+        "rounds": f"{len(list((target / 'rounds').glob('round_*/round_complete.json')))}/{cfg['rounds']}",
+        "ranking": ranking,
+        "complexities": complexities,
+        "leader": (select_winner(ranking, rule=cfg["selection_rule"], parsimony_k=cfg["parsimony_k"]).entry_id
+                   if ranking else None),
+        "lockbox": read_json(final / "lockbox.json") if (final / "lockbox.json").exists() else None,
+        "spend": SpendTracker(target).summary(),
+    }
+
+
+def status(run_dir: Path | None = None, config: Path | None = None) -> int:
+    """Print a short summary of a run: label, rounds done, zoo size, the
+    leader under the run's selection rule, spend, and whether the lockbox
+    has been scored. Reads the run directory only; writes nothing.
+
+    Args:
+        run_dir: The run directory.
+        config: The run's YAML config, instead of ``run_dir``.
+    """
+    target = _existing_run(run_dir, config)
+    if target is None:
+        return 1
+    s = _summary(target)
+    m, spend = s["manifest"], s["spend"]
+    print(f"run: {target} ({m['label']}; task {m['task']})")
+    print(f"rounds complete: {s['rounds']}")
+    print(f"zoo: {len(s['ranking'])} entries; leader: {s['leader']} ({m['config']['selection_rule']} rule)")
+    print(f"spend: ${spend['total_cost_usd']:.4f} over {spend['n_calls']} calls "
+          f"(budget: {m['config']['budget_usd']})")
+    print(f"lockbox scored: {'yes' if s['lockbox'] is not None else 'no'}")
+    return 0
+
+
+def report(run_dir: Path | None = None, config: Path | None = None) -> int:
+    """Print a Markdown report of a run: provenance, the ranked zoo with its
+    complexity (``n_params``, ``ast_nodes``, hand-set numbers), the leader,
+    lockbox scores (once scored), every rejection with its reason, and spend.
+    Reads the run directory only; writes nothing.
+
+    Args:
+        run_dir: The run directory.
+        config: The run's YAML config, instead of ``run_dir``.
+    """
+    target = _existing_run(run_dir, config)
+    if target is None:
+        return 1
+    s = _summary(target)
+    m, spend = s["manifest"], s["spend"]
+    lines = [
+        f"# Run report: {m['task']}", "",
+        f"- Run directory: `{target}`",
+        f"- Label: {m['label']}",
+        f"- Contract, family, fitter: {m['contract']}, {m['family']}, {m['fitter']}",
+        f"- Code commit: `{m['code_commit']}`; config hash: `{m['config_hash']}`",
+        f"- Split sizes (groups): {m['split_sizes']}",
+        f"- Rounds complete: {s['rounds']}",
+        f"- Leader ({m['config']['selection_rule']} rule): `{s['leader']}`", "",
+        "## Zoo (hidden split)", "",
+        "| entry | score | gap | gap SE | n_params | ast_nodes | hand_set_numbers |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for row in s["ranking"]:
+        lines.append(f"| `{row.entry_id}` | {row.score:.2f} | {row.gap:.2f} | {row.gap_se:.2f} | {row.n_params} "
+                     f"| {row.ast_nodes} | {len(s['complexities'][row.entry_id].hand_set_numbers)} |")
+    lines += ["", "## Lockbox", ""]
+    if s["lockbox"] is None:
+        lines.append("Not scored yet.")
+    else:
+        lines += ["| entry | score | error |", "|---|---:|---|"]
+        for entry_id, info in sorted(s["lockbox"]["scores"].items()):
+            score = "" if info["score"] is None else f"{info['score']:.2f}"
+            lines.append(f"| `{entry_id}` | {score} | {info['error'] or ''} |")
+    rejected = [e for e in Ledger(target / "ledger.jsonl").entries() if e["outcome"] == "rejected"]
+    lines += ["", f"## Rejections ({len(rejected)})", ""]
+    lines += [f"- `{e['call_id']}`: {e['reason']}" for e in rejected]
+    lines += ["", "## Spend", "",
+              f"- {spend['n_calls']} agent calls, {spend['total_tokens']} tokens, "
+              f"${spend['total_cost_usd']:.4f} (budget: {m['config']['budget_usd']}; "
+              f"complete: {spend['cost_complete']})"]
+    print("\n".join(lines))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    return tyro.extras.subcommand_cli_from_dict({"run": run, "check-model": check_model}, args=argv)
+    return tyro.extras.subcommand_cli_from_dict(
+        {"check": check, "run": run, "check-model": check_model, "status": status, "report": report}, args=argv)
 
 
 if __name__ == "__main__":

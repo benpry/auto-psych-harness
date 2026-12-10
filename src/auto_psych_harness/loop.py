@@ -329,16 +329,6 @@ class Run:
             return Evaluation(False, str(exc), "", detail=str(exc), error_type="ModelFile")
         return replace(self._gate(model_path, entry_id, model_file), source=model_file.source)
 
-    def _zoo_complexities(self) -> dict[str, CodeComplexity]:
-        out: dict[str, CodeComplexity] = {}
-        for entry in self.zoo.entries():
-            rec = entry.origin().get("complexity")
-            if isinstance(rec, dict):
-                out[entry.entry_id] = CodeComplexity.from_record(rec)
-            else:
-                out[entry.entry_id] = measure_complexity(entry.model_path.read_bytes())
-        return out
-
     def _gate(self, model_path: Path, entry_id: str, model_file: ModelFile) -> Evaluation:
         hypothesis = model_file.docstring
         complexity: CodeComplexity | None = None
@@ -512,7 +502,7 @@ class Run:
     def _round_snapshot(self) -> _RoundSnapshot:
         entries = self.zoo.entries()
         fits = {e.entry_id: e.fit() for e in entries}
-        complexities = self._zoo_complexities()
+        complexities = self.zoo.complexities()
         ranking = rank(fits, complexities)
         hypotheses = {e.entry_id: e.origin()["hypothesis"] for e in entries}
         params = {k: f.params for k, f in fits.items()}
@@ -563,7 +553,7 @@ class Run:
             for s, role, target, lens in specs:
                 self._run_slot(r, s, role, target, lens)
 
-        final = rank(self.zoo.fits(), self._zoo_complexities())
+        final = rank(self.zoo.fits(), self.zoo.complexities())
         round_lines = [e for e in self.ledger.entries() if e["round"] == r]
         write_json(rdir / "round_complete.json", {
             "round": r,
@@ -584,7 +574,7 @@ class Run:
         else:
             fits = self.zoo.fits()
             hypotheses = {e.entry_id: e.origin()["hypothesis"] for e in self.zoo.entries()}
-            table = zoo_table(rank(fits, self._zoo_complexities()), hypotheses, {k: f.params for k, f in fits.items()})
+            table = zoo_table(rank(fits, self.zoo.complexities()), hypotheses, {k: f.params for k, f in fits.items()})
             digest = ledger_digest(self.ledger.entries())
         return proposer_prompt(
             assignment=assignment,
@@ -866,7 +856,7 @@ class Run:
     def finish(self) -> dict[str, Any]:
         final = self.dir / "final"
         if not (final / "selection.json").exists():
-            complexities = self._zoo_complexities()
+            complexities = self.zoo.complexities()
             ranking = rank(self.zoo.fits(), complexities)
             winner = select_winner(
                 ranking, rule=self.cfg.selection_rule, parsimony_k=self.cfg.parsimony_k
