@@ -422,3 +422,22 @@ design.md now states the current design only. Background that used to sit there:
   Invalid intermediate optimizer states (such as negative `cov_diag` in `LowRankMultivariateNormal`)
   raise `_LinAlgError` (`RuntimeError`) inside PyTorch; translating them to `ContractViolation` lets
   `TorchMLEFitter` treat probes as `NON_FINITE_PENALTY` and ensures `check-model` never crashes.
+
+## 2026-12-10: step 4a standalone sandboxed critic package
+
+- **Isolate each critic statistic in its own OS-sandboxed subprocess after a pre-import handshake.**
+  Running one fresh worker per `stat_*.py` via `wrap_worker_command` prevents cross-statistic state
+  poisoning (in-place DataFrame mutation, monkeypatching) and gives hard process-group timeout kills
+  and crash isolation (`os._exit`, sandbox `PermissionError`) without risking the harness or sibling
+  statistics; pre-pickling the shared `(human_df, replicate_dfs, boot_indices)` payload once keeps
+  per-stat overhead small.
+- **Encode zero-SD infinite `gap_human_sds` as `"+inf"`/`"-inf"` in JSON records.**
+  When a statistic is constant across human bootstrap resamples (`human_boot_sd == 0`) while the
+  model differs, Python's signed `inf` preserves both direction and top ranking by `|gap_human_sds|`,
+  while string encoding in `to_record`/`from_record` guarantees strict RFC 8259 JSON (`allow_nan=False`)
+  with lossless round-trip.
+- **Account for BH multiplicity when sizing test replicate fixtures.**
+  With `m` valid statistics and `n_replicates` replicates, the smallest achievable BH q-value for a
+  single extreme statistic is `2 * m / (n_replicates + 1)` (so `n_replicates = 45` with `m = 2`
+  yields `q = 4/46 = 0.087 > 0.05` even though `2/(n_replicates + 1) < 0.05`).
+

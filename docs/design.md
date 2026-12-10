@@ -446,6 +446,40 @@ platform and channel, with the open channels, is [`docs/sandbox.md`](sandbox.md)
   keychain from agents, and metadata of allowed paths' ancestors. **macOS runs are for
   development and stub agents; real-agent runs belong on Linux.**
 
+## Critic
+
+The standalone critic package (`critic/scoring.py`, `critic/evaluator.py`, `prompts/critic.md`)
+evaluates agent-written posterior predictive statistics against visible human data and simulated
+incumbent replicates without ever importing statistic code in the harness process:
+
+- **Statistic contract.** At most `MAX_STATS` (12) regular `stat_*.py` files per round, read once
+  with `modelfile.read_model_bytes` (no symlinks, FIFOs, or > 1 MiB files). Each defines
+  `DESCRIPTION: str`, optional `DIRECTION: str`, and `test_statistic(df: pd.DataFrame) -> float`.
+- **Sandboxed per-statistic workers.** `evaluate_statistics` spawns one fresh subprocess per
+  `stat_*.py` wrapped with `runtime/sandbox.py`'s `wrap_worker_command` (when `sandbox=True`). Each
+  worker starts its own process group, unpickles the visible data, replicates and bootstrap index
+  arrays, and sends `ready` before importing the statistic file. Failures before `ready` raise
+  `InfrastructureError`; after `ready`, each statistic has a fresh `per_stat_timeout_s` deadline
+  (default 2.0 s) and strict byte-capped JSON reply (never unpickled). Timeouts (killed by process
+  group), crashes, exceptions, and sandbox denials are isolated in `StatisticResult.error` without
+  affecting other statistics.
+- **Statistical scoring.** The harness owns all scoring: `validate_critic_params` refuses any
+  `n_replicates` whose minimum two-sided rank p-value `2 / (n_replicates + 1)` is `>= alpha`.
+  `score_statistic` computes `model_mean`, `model_sd` (`ddof=1`), `human_boot_sd` (`ddof=1`) from
+  whole-group bootstrap resamples (`group_bootstrap_indices`, clustered by `group_column`, never
+  individual trials), `gap_human_sds = (human_value - model_mean) / human_boot_sd` (with zero
+  bootstrap SD yielding `0.0` on equality or signed `inf`, encoded as `"+inf"`/`"-inf"` in strict
+  JSON records so `NaN`/`Infinity` never appear on disk), and the two-sided rank p-value
+  `min(1, 2 * min(n_le + 1, n_ge + 1) / (n_rep + 1))`. `benjamini_hochberg` computes exact step-up
+  q-values across computed (non-failed) statistics.
+- **Source binding, rendering, and carry-over.** `CriticReport` carries `schema_version: 1` and
+  `source_hashes` (SHA-256 of each `stat_*.py` via `hash_statistics`); `verify_report_freshness`
+  raises `ValueError` if any statistic file was added, removed, or modified. `render_critiques_md`
+  ranks computed findings by `|gap_human_sds|` descending (not p-value) and lists failed statistics
+  separately. `prepare_critic_workspace` stages `data/visible.jsonl`, `data/replicates/rep_*.jsonl`,
+  valid non-errored `stat_*.py` files carried over from the prior round, and versioned atomic
+  `previous_results.json`.
+
 ## Planned
 
 - **Critic** before a round's slots, its output entering the prompt like the zoo summary.
