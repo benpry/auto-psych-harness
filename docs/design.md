@@ -389,6 +389,10 @@ entries after the best in rotation by round.
   entry is recorded as unscored, and a seed raises `InfrastructureError`. Where there is no PID
   namespace (macOS), a model can still stop the harness with `SIGSTOP` or leave an orphan; see
   `docs/sandbox.md`.
+- **Parallel slots and interruption.** A crash of the harness marks every evaluation in flight
+  at that moment, not just the one that caused it, so two crashes during parallel evaluations
+  can reject innocent slots as unfinished. Ctrl-C (or any exception in a slot) waits for the
+  agent calls already in flight to finish before the run stops.
 - **Lockbox.** Scored only when `final/lockbox.json` is absent, after selection, which never
   reads lockbox scores. The lockbox data never reach disk.
 - **Spend and budget.** Each agent call appends to `token_usage.jsonl` and updates
@@ -400,11 +404,11 @@ entries after the best in rotation by round.
   call `check_budget` stops the run (`InfrastructureError`) if the spend so far plus an
   estimate of the next call would exceed the budget. The estimate is the larger of
   `max_call_usd` and the costliest call so far; a call of unknown cost (no usage
-  reported, as after a timeout) is charged `max_call_usd`. A call already running is not
-  stopped, so that one call can still overshoot if it costs more than its estimate.
-  With parallel slots, each call in flight reserves that estimate, and a call launches only if
-  spent plus reserved plus its own estimate fits; while no cost is known (the estimate is 0),
-  at most one call is in flight.
+  reported, as after a timeout) is charged `max_call_usd`. With parallel slots, each call in
+  flight reserves that estimate, and a call launches only if spent plus reserved plus its own
+  estimate fits; while no cost is known (the estimate is 0), at most one call is in flight.
+  Calls already running are not stopped, so the budget can still be overshot by every call in
+  flight (up to `slots` of them) that costs more than its estimate.
 
 ## Command line
 
