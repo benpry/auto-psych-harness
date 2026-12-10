@@ -213,3 +213,26 @@ def test_assign_splits_common_errors():
         assign_splits(pd.DataFrame({"group": []}), "group", SplitConfig())
     with pytest.raises(ValueError, match="strategy"):
         assign_splits(pd.DataFrame({"group": ["g0"]}), "group", SplitConfig(strategy="bogus"))
+
+
+@pytest.mark.parametrize("key, values, unmatched", [
+    ("lockbox_values", ("kilograms", "tangrams"), "kilograms"),  # a typo
+    ("hidden_values", ("1",), "1"),  # YAML 1 against data 1.0
+    ("visible_values", ("kilogram", "nonesuch"), "nonesuch"),
+])
+def test_assign_splits_values_rejects_listed_values_that_match_no_data(key, values, unmatched):
+    """A listed value that matches nothing would silently send the groups it
+    was meant to hold out to visible."""
+    df = pd.DataFrame({
+        "group": [f"g{i}" for i in range(9)],
+        "corpus": ["tangrams"] * 3 + ["chairs"] * 3 + ["kilogram"] * 3,
+        "wave": [1.0] * 3 + [2.0] * 3 + [3.0] * 3,
+    })
+    by = "wave" if unmatched == "1" else "corpus"
+    lists = {"lockbox_values": ("tangrams",), "hidden_values": ("chairs",), "visible_values": None}
+    if by == "wave":
+        lists = {"lockbox_values": ("3.0",), "hidden_values": ("2.0",), "visible_values": None}
+    lists[key] = values
+    cfg = SplitConfig(strategy="values", by=by, **lists)
+    with pytest.raises(ValueError, match=f"match no.*{unmatched}"):
+        assign_splits(df, "group", cfg)
