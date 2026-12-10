@@ -25,6 +25,19 @@ def test_stub_writes_nothing_for_a_call_without_a_proposal(tmp_path):
     assert not (tmp_path / "ws" / "model.py").exists()
 
 
+def test_a_stub_critic_copies_every_file_of_a_proposal_directory(tmp_path):
+    stats = tmp_path / "stats"
+    stats.mkdir()
+    (stats / "stat_a.py").write_text("A = 1\n")
+    (stats / "stat_b.py").write_text("B = 2\n")
+    backend = get_backend("stub", proposals={"round_001/critic": stats})
+    outcome = backend.run(call(tmp_path, "round_001/critic"))
+    assert outcome.status == "completed"
+    ws = tmp_path / "ws"
+    assert sorted(p.name for p in ws.iterdir()) == ["stat_a.py", "stat_b.py"]
+    assert (ws / "stat_b.py").read_text() == "B = 2\n"
+
+
 def test_outcomes_serialize_their_limit_and_usage():
     outcome = AgentOutcome(status="limit", limit=AccountLimit(waitable=True, resets_at="2026-12-08T14:00:00Z"),
                            usage=TokenUsage(input_tokens=10, output_tokens=5))
