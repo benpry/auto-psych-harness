@@ -35,7 +35,7 @@ $zoo_table
 
 ## Hypotheses tried so far
 
-$ledger
+$ledger$critique
 
 $contract
 

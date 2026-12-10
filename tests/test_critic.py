@@ -288,6 +288,15 @@ class TestHashesAndFreshness:
         with pytest.raises(ValueError, match="missing values"):
             evaluate_statistics(tmp_path, bad_df, rep_dfs, group_column="group_id", n_bootstrap=20)
 
+    def test_a_stat_dir_that_is_not_a_directory_is_the_critics_contract_violation(self, tmp_path: Path):
+        # The critic agent writes the stat dir, so its absence is the agent's doing, not the harness's.
+        human_df, rep_dfs = _sample_data(n_groups=6, n_replicates=45, seed=2)
+        a_file = tmp_path / "a_file"
+        a_file.write_text("not a directory\n", encoding="utf-8")
+        for stat_dir in (tmp_path / "removed", a_file):
+            with pytest.raises(ContractViolation, match="not a directory"):
+                evaluate_statistics(stat_dir, human_df, rep_dfs, group_column="group_id", n_bootstrap=20)
+
     def test_hash_statistics_and_verify_freshness(self, tmp_path: Path):
         (tmp_path / "stat_a.py").write_text("DESCRIPTION = 'a'\n", encoding="utf-8")
         (tmp_path / "stat_b.py").write_text("DESCRIPTION = 'b'\n", encoding="utf-8")
@@ -655,3 +664,120 @@ class TestSandboxedEvaluator:
                 alpha=0.05,
                 sandbox=False,
             )
+
+
+# ---------------------------------------------------------------------------
+# Posterior predictive replicates of the visible data (critic/ppc.py)
+# ---------------------------------------------------------------------------
+
+
+class _RecordingFamily:
+    """A family whose sample returns the draw's nuisance value, to show which draw was used."""
+
+    name = "recording"
+    nuisance_params = ("dispersion",)
+
+    def sample(self, prediction, sizes, rng, nuisance=None):
+        return np.full(len(sizes), nuisance["dispersion"])
+
+
+class TestVisibleReplicates:
+    def test_replicate_j_samples_every_trial_from_draw_j_mod_s(self):
+        from auto_psych_harness.critic.ppc import replicate_responses
+        from auto_psych_harness.families import get_family
+
+        predictions = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])  # two draws, three trials
+        sizes = np.ones(3, dtype=int)
+        reps = replicate_responses(get_family("bernoulli"), predictions, sizes, {"b": [0.1, 0.2]},
+                                   n_replicates=5, seed=3)
+        assert reps.shape == (5, 3)
+        assert reps.tolist() == [[0, 0, 0], [1, 1, 1], [0, 0, 0], [1, 1, 1], [0, 0, 0]]
+
+    def test_each_replicate_uses_its_own_draws_nuisance_values(self):
+        from auto_psych_harness.critic.ppc import replicate_responses
+
+        reps = replicate_responses(_RecordingFamily(), np.zeros((3, 2)), np.ones(2, dtype=int),
+                                   {"rate": [1.0, 1.0, 1.0], "dispersion": [5.0, 6.0, 7.0]},
+                                   n_replicates=4, seed=0)
+        assert reps[:, 0].tolist() == [5.0, 6.0, 7.0, 5.0]
+
+    def test_replicates_are_deterministic_in_the_seed(self):
+        from auto_psych_harness.critic.ppc import replicate_responses
+        from auto_psych_harness.families import get_family
+
+        args = (get_family("bernoulli"), np.full((1, 50), 0.5), np.ones(50, dtype=int), {"rate": [0.5]})
+        a = replicate_responses(*args, n_replicates=3, seed=1)
+        assert np.array_equal(a, replicate_responses(*args, n_replicates=3, seed=1))
+        assert not np.array_equal(a, replicate_responses(*args, n_replicates=3, seed=2))
+        assert not np.array_equal(a[0], a[1])
+
+    def test_frames_replace_the_response_and_drop_columns_derived_from_it(self):
+        from types import SimpleNamespace
+
+        from auto_psych_harness.critic.ppc import critic_frames
+
+        task = SimpleNamespace(response_column="choice", response_derived_columns=("correct",))
+        rows = pd.DataFrame({"g": ["a", "a", "b"], "x": [1.0, 2.0, 3.0], "choice": [1, 0, 1],
+                             "correct": [True, False, True]})
+        human, reps = critic_frames(task, rows, np.array([[0, 0, 0], [1, 1, 0]]))
+        assert list(human.columns) == ["g", "x", "choice"]
+        assert human["choice"].tolist() == [1, 0, 1]
+        assert [r["choice"].tolist() for r in reps] == [[0, 0, 0], [1, 1, 0]]
+        assert all(list(r.columns) == ["g", "x", "choice"] and r["x"].tolist() == [1.0, 2.0, 3.0] for r in reps)
+        assert "correct" in rows.columns and rows["choice"].tolist() == [1, 0, 1]  # the input is untouched
+
+
+# ---------------------------------------------------------------------------
+# Prompts: the critic's own, and the misfits that reach proposers
+# ---------------------------------------------------------------------------
+
+
+def _report(*results):
+    return CriticReport(results=tuple(results), source_hashes={}, n_replicates=100, n_bootstrap=50, alpha=0.05)
+
+
+class TestCriticPrompts:
+    def test_misfit_summary_lists_the_top_misfits_by_absolute_gap_with_their_numbers(self):
+        from auto_psych_harness.prompts import misfit_summary
+
+        report = _report(
+            StatisticResult("stat_small", "a small gap", human_value=0.5, model_mean=0.49, model_sd=0.01,
+                            human_boot_sd=0.1, gap_human_sds=0.1, p_value=0.8, q_value=0.8),
+            StatisticResult("stat_big", "people use z", direction="higher means more z", human_value=0.41,
+                            model_mean=0.02, model_sd=0.03, human_boot_sd=0.075, gap_human_sds=5.2,
+                            p_value=0.0198, q_value=0.0396, significant=True),
+            StatisticResult("stat_negative", "too many yeses", human_value=0.3, model_mean=0.6, model_sd=0.02,
+                            human_boot_sd=0.1, gap_human_sds=-3.0, p_value=0.02, q_value=0.03, significant=True),
+            StatisticResult("stat_broken", "crashes", error="ZeroDivisionError: x"),
+        )
+        text = misfit_summary(report, incumbent="seed__logistic_x", top=2)
+        assert text.index("stat_big") < text.index("stat_negative")
+        assert "stat_small" not in text and "stat_broken" not in text
+        big = next(line for line in text.splitlines() if "stat_big" in line)
+        for piece in ("people use z", "higher means more z", "0.41", "0.02", "+5.20", "0.0396"):
+            assert piece in big, piece
+        assert "seed__logistic_x" in text and "100" in text
+
+    def test_an_empty_or_failed_report_gives_no_misfit_section(self):
+        from auto_psych_harness.prompts import misfit_summary
+
+        assert misfit_summary(_report(), incumbent="seed__bias", top=3) == ""
+        assert misfit_summary(_report(StatisticResult("stat_x", "d", error="boom")), incumbent="s", top=3) == ""
+
+    def test_the_proposer_prompt_carries_the_critique_after_the_hypotheses_tried(self):
+        from auto_psych_harness.prompts import proposer_prompt
+
+        kw = dict(assignment="A", task_description="T", group_column="g", zoo="Z", ledger="L", contract="C")
+        plain = proposer_prompt(**kw)
+        assert "misfit" not in plain.lower()
+        critiqued = proposer_prompt(**kw, critique="## Where the best model misfits\n\n- `stat_big`")
+        assert critiqued.index("Hypotheses tried so far") < critiqued.index("`stat_big`") < critiqued.index("C")
+        assert critiqued.replace("\n\n## Where the best model misfits\n\n- `stat_big`", "") == plain
+
+    def test_the_critic_prompt_fills_every_placeholder(self):
+        from auto_psych_harness.prompts import critic_prompt
+
+        text = critic_prompt(task_description="TASK TEXT", incumbent_summary="INCUMBENT TEXT",
+                             group_column="stimulus", max_stats=12, per_stat_timeout_s=2.0)
+        assert "TASK TEXT" in text and "INCUMBENT TEXT" in text and "stimulus" in text
+        assert "$" not in text

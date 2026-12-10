@@ -81,8 +81,10 @@ class AgentBackend(Protocol):
 class StubAgentBackend:
     """"Proposes" by copying a predetermined model file into the workspace.
 
-    ``proposals`` maps a call id to a file; a call with no entry writes
-    nothing, like an agent that gave up. For tests and the toy example.
+    ``proposals`` maps a call id to a file, copied as ``call.model_filename``,
+    or to a directory, whose files are copied under their own names (a stub
+    critic's ``stat_*.py``); a call with no entry writes nothing, like an
+    agent that gave up. For tests and the toy example.
     """
 
     name = "stub"
@@ -92,7 +94,10 @@ class StubAgentBackend:
 
     def run(self, call: AgentCall) -> AgentOutcome:
         source = self.proposals.get(call.call_id)
-        if source is not None:
+        if source is not None and source.is_dir():
+            for path in sorted(p for p in source.iterdir() if p.is_file()):
+                shutil.copyfile(path, call.workspace / path.name)
+        elif source is not None:
             shutil.copyfile(source, call.workspace / call.model_filename)
         return AgentOutcome(status="completed")
 

@@ -143,8 +143,8 @@ class CriticReport:
 
 def _discover_stat_paths(stat_dir: Path) -> list[Path]:
     directory = Path(stat_dir)
-    if not directory.is_dir():
-        raise ValueError(f"stat_dir is not a directory: {directory}")
+    if not directory.is_dir():  # the critic agent writes it, so this is the agent's doing
+        raise ContractViolation(f"stat_dir is not a directory: {directory}")
     return sorted(directory.glob("stat_*.py"), key=lambda p: p.name)
 
 
@@ -160,13 +160,17 @@ def _read_stat_sources(stat_dir: Path) -> list[tuple[str, bytes, str]]:
 
 
 def hash_statistics(stat_dir: Path) -> dict[str, str]:
-    """SHA-256 hex digest of every ``stat_*.py`` file in ``stat_dir``."""
+    """SHA-256 hex digest of every ``stat_*.py`` file in ``stat_dir``.
+
+    Raises ``ContractViolation`` if ``stat_dir`` is not a directory or a
+    statistic file is unreadable."""
     return {name: digest for name, _, digest in _read_stat_sources(stat_dir)}
 
 
 def verify_report_freshness(report: CriticReport, stat_dir: Path) -> None:
     """Raise ``ValueError`` if ``stat_dir``'s current ``stat_*.py`` hashes do
-    not exactly match ``report.source_hashes``."""
+    not exactly match ``report.source_hashes``, and ``ContractViolation`` if
+    ``stat_dir`` is not a directory or a statistic file is unreadable."""
     current = hash_statistics(stat_dir)
     if current == report.source_hashes:
         return
@@ -587,7 +591,13 @@ def evaluate_statistics(
     blocked_paths: Sequence[Path] = (),
     max_stats: int = MAX_STATS,
 ) -> CriticReport:
-    """Evaluate all ``stat_*.py`` files in ``stat_dir`` inside isolated OS-sandboxed workers."""
+    """Evaluate all ``stat_*.py`` files in ``stat_dir`` inside isolated OS-sandboxed workers.
+
+    Raises ``ContractViolation`` for what the critic agent wrote: ``stat_dir`` is not a
+    directory, or a statistic file is unreadable (``read_model_bytes``). Raises ``ValueError``
+    for the caller's arguments (parameters, ``human_df``) and for more than ``max_stats``
+    files (which a caller should count first, as the loop does), and ``InfrastructureError``
+    if a worker fails before loading its statistic."""
     n_replicates = len(replicate_dfs)
     validate_critic_params(n_replicates=n_replicates, alpha=alpha, n_bootstrap=n_bootstrap)
     if not _is_finite_real(per_stat_timeout_s) or float(per_stat_timeout_s) <= 0.0:

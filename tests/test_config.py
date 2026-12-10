@@ -463,3 +463,53 @@ def test_step4b_config_defaults_and_overrides(tmp_path):
 def test_step4b_invalid_config_fields_are_refused(tmp_path, changes, match):
     with pytest.raises(ValueError, match=match):
         load_config(write(tmp_path, **changes))
+
+
+def test_the_critic_is_off_by_default_and_an_existing_config_keeps_its_hash():
+    cfg = load_config(here("examples/toy_binary/config.yaml"))
+    assert cfg.critic.enabled is False
+    assert cfg.config_hash == "7f99d770e48d492b5b120292bb05c84975cc9cdaa556a31905fc76203209eeaf"
+
+
+def test_critic_config_defaults_and_overrides(tmp_path):
+    default = load_config(write(tmp_path)).critic
+    assert (default.enabled, default.n_replicates, default.n_bootstrap, default.top_misfits) == (False, 200, 200, 5)
+    cfg = load_config(write(tmp_path, critic={"enabled": True, "n_replicates": 60, "n_bootstrap": 30,
+                                              "top_misfits": 2}))
+    assert (cfg.critic.enabled, cfg.critic.n_replicates, cfg.critic.n_bootstrap, cfg.critic.top_misfits) == (
+        True, 60, 30, 2)
+    assert cfg.to_record()["critic"] == {"enabled": True, "n_replicates": 60, "n_bootstrap": 30, "top_misfits": 2}
+    assert cfg.config_hash != load_config(write(tmp_path)).config_hash
+
+
+@pytest.mark.parametrize(
+    "critic, match",
+    [
+        ("on", "critic must be a mapping"),
+        ({"enabled": "yes"}, "critic.enabled"),
+        ({"enabled": 1}, "critic.enabled"),
+        ({"n_replicates": 39}, "n_replicates"),   # 2 / 40 = 0.05: no p-value can reach alpha
+        ({"n_replicates": 100.0}, "n_replicates"),
+        ({"n_replicates": True}, "n_replicates"),
+        ({"n_bootstrap": 1}, "n_bootstrap"),
+        ({"n_bootstrap": "200"}, "n_bootstrap"),
+        ({"top_misfits": 0}, "top_misfits"),
+        ({"top_misfits": True}, "top_misfits"),
+        ({"top_misfits": 2.5}, "top_misfits"),
+        ({"alpha": 0.1}, "unknown critic keys"),
+    ],
+)
+def test_invalid_critic_configs_are_refused(tmp_path, critic, match):
+    with pytest.raises(ValueError, match=match):
+        load_config(write(tmp_path, critic=critic))
+
+
+def test_the_critic_needs_the_predictive_contract(tmp_path):
+    raw = {"critic": {"enabled": True}, "contract": {"name": "torch_distribution", "is_discrete": True},
+           "fitter": {"name": "torch_mle"}}
+    try:
+        get_contract("torch_distribution", is_discrete=True)
+    except ImportError:
+        pytest.skip("torch is not installed")
+    with pytest.raises(ValueError, match="critic.*predictive"):
+        load_config(write(tmp_path, **raw))

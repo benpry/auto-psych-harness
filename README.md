@@ -8,7 +8,7 @@ once.
 The task, the model contract, the fitter and the agent backend are plug-ins chosen in each run's
 config. See `docs/design.md` for the interfaces.
 
-**Status: steps 1 to 3 of the build plan are built, and much of step 4's loop (the critic is not wired in yet).**
+**Status: steps 1 to 4 of the build plan are built.**
 What exists:
 
 - the `predictive` contract; the families `bernoulli`, `categorical_varying`, `poisson`,
@@ -21,10 +21,12 @@ What exists:
 - resume, a run manifest with the code commit, and a lockbox scored once;
 - the selection rules `best` and `one_se`, active-code complexity, an optional no-hand-set-numbers
   gate, a fit cache and parallel slots;
+- an optional critic stage before each round (`critic: {enabled: true}`): a critic agent writes
+  test statistics, the harness scores them against replicates of the best model on the visible
+  data, and the largest misfits go into the proposer prompts;
 - the commands `check`, `run`, `check-model`, `status` and `report`.
 
-The critic is a standalone package (`critic/`), not yet wired into the loop. The `pymc_full` and
-`sequential_step` contracts are designs only (`docs/design.md`).
+The `pymc_full` and `sequential_step` contracts are designs only (`docs/design.md`).
 
 ## Try it
 
@@ -33,13 +35,14 @@ uv sync
 uv run auto-psych-harness check --config examples/toy_binary/config.yaml    # sandbox, task, splits, seeds; writes nothing
 uv run auto-psych-harness run --config examples/toy_binary/config.yaml      # writes examples/toy_binary/runs/toy
 uv run auto-psych-harness status --config examples/toy_binary/config.yaml   # or report, for a Markdown summary
-uv run pytest -m "not slow"   # the fast suite: 526 tests in about 6 s
-uv run pytest                 # everything: 197 more tests, about 18 min (model workers, the sandbox, the CLI, the loop and MCMC)
+uv run pytest -m "not slow"   # the fast suite: 554 tests in about 6 s
+uv run pytest                 # everything: 220 more tests, about 18 min (model workers, the sandbox, the CLI, the loop and MCMC)
 ```
 
 The toy task (`examples/toy_binary/`) has synthetic binary choices generated from a known model,
 two seed models, and stub proposals: the true model (admitted), a duplicate of a seed and a broken
-model (both rejected).
+model (both rejected). `config_critic.yaml` runs it with the critic on and a stub critic
+(`critic_stats/`) whose statistics show that the seeds ignore the feature `z`.
 
 **Calling `run()` from a script.** Model workers are fresh interpreters started as
 `python -m auto_psych_harness.worker`, not `multiprocessing` children, so they never re-import

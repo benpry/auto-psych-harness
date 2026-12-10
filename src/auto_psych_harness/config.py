@@ -21,6 +21,7 @@ from typing import Any
 import yaml
 
 from auto_psych_harness.contracts import CONTRACTS, get_contract
+from auto_psych_harness.critic.scoring import validate_critic_params
 from auto_psych_harness.fitting import get_fitter
 from auto_psych_harness.ranking import SELECTION_RULES
 from auto_psych_harness.records import SCHEMA_VERSION
@@ -47,6 +48,22 @@ class SplitConfig:
     hidden_values: tuple[str, ...] = ()
     lockbox_values: tuple[str, ...] = ()
     visible_values: tuple[str, ...] | None = None
+
+
+CRITIC_ALPHA = 0.05   # the BH level at which the critic's findings are flagged significant
+
+
+@dataclass(frozen=True)
+class CriticConfig:
+    """The critic stage before each round's slots (``loop.Run.critic_stage``); off by default."""
+
+    enabled: bool = False
+    n_replicates: int = 200   # datasets simulated from the incumbent's fit to the visible data
+    n_bootstrap: int = 200    # whole-group bootstrap resamples of the visible human data
+    top_misfits: int = 5      # how many of the largest misfits go into the proposer prompts
+
+
+CRITIC_KEYS = {"enabled", "n_replicates", "n_bootstrap", "top_misfits"}
 
 
 @dataclass(frozen=True)
@@ -87,6 +104,7 @@ class RunConfig:
     no_hand_set_numbers: bool = False
     fit_cache: bool = True
     parallel_slots: bool = True
+    critic: CriticConfig = field(default_factory=CriticConfig)
     config_hash: str = ""
     schema_version: int = SCHEMA_VERSION
 
@@ -123,6 +141,7 @@ TOP_LEVEL_KEYS = {
     "no_hand_set_numbers",
     "fit_cache",
     "parallel_slots",
+    "critic",
 }
 PRICE_KEYS = ("input_per_m", "output_per_m", "cache_read_per_m", "cache_write_per_m")
 REQUIRED_PRICE_KEYS = PRICE_KEYS[:2]
@@ -241,6 +260,31 @@ def _split(path: Path, raw: Any) -> SplitConfig:
         lockbox_values=lockbox_values,
         visible_values=visible_values,
     )
+
+
+def _critic(path: Path, raw: Any, contract: str) -> CriticConfig:
+    """Check the ``critic`` mapping: its keys, an ``enabled`` boolean, integer counts
+    (``n_replicates`` small enough a p-value cannot reach ``CRITIC_ALPHA`` is refused), a
+    positive ``top_misfits``; an enabled critic needs the ``predictive`` contract."""
+    if raw is None:
+        return CriticConfig()
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: critic must be a mapping")
+    unknown = [k for k in raw if k not in CRITIC_KEYS]
+    if unknown:
+        raise ValueError(f"{path}: unknown critic keys {unknown}; known: {sorted(CRITIC_KEYS)}")
+    critic = CriticConfig(**raw)
+    if not isinstance(critic.enabled, bool):
+        raise ValueError(f"{path}: critic.enabled must be a boolean")
+    try:
+        validate_critic_params(critic.n_replicates, CRITIC_ALPHA, critic.n_bootstrap)
+    except ValueError as exc:
+        raise ValueError(f"{path}: critic: {exc}") from exc
+    if isinstance(critic.top_misfits, bool) or not isinstance(critic.top_misfits, int) or critic.top_misfits < 1:
+        raise ValueError(f"{path}: critic.top_misfits must be a positive integer")
+    if critic.enabled and contract != "predictive":
+        raise ValueError(f"{path}: the critic needs the predictive contract, not {contract!r}")
+    return critic
 
 
 def _finite_number(path: Path, name: str, raw: Any, *, allow_zero: bool = False) -> float:
@@ -380,5 +424,6 @@ def load_config(path: Path) -> RunConfig:
         no_hand_set_numbers=no_hand_set_numbers,
         fit_cache=fit_cache,
         parallel_slots=parallel_slots,
+        critic=_critic(path, raw.get("critic"), contract_name),
         config_hash=hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest(),
     )
