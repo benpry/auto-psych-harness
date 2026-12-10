@@ -8,10 +8,12 @@ import pytest
 from pyprojroot import here
 
 from auto_psych_harness import loop
-from auto_psych_harness.agents import StubAgentBackend
+from auto_psych_harness.agents import AccountLimit, AgentOutcome, StubAgentBackend
 from auto_psych_harness.config import SplitConfig, load_config
 from auto_psych_harness.critic import CriticReport
+from auto_psych_harness.errors import InfrastructureError
 from auto_psych_harness.loop import run
+from auto_psych_harness.modelfile import MAX_MODEL_BYTES
 from auto_psych_harness.records import read_json, read_jsonl, read_table
 
 from test_loop import Recording, held_out_traces, sentinels
@@ -169,15 +171,16 @@ def test_a_sentinel_only_in_held_out_data_never_reaches_a_statistic_the_critic_o
         assert SENTINEL_TEXT not in text and "987654" not in text, path
 
 
-def interrupt(monkeypatch, name, times):
-    """Make ``Run.<name>`` stop (as Ctrl-C or a preemption would) its first ``times`` calls."""
+def interrupt(monkeypatch, name, times, exc=KeyboardInterrupt):
+    """Make ``Run.<name>`` stop (as Ctrl-C or a preemption would, or with ``exc``) its first
+    ``times`` calls."""
     original = getattr(loop.Run, name)
     calls = {"n": 0}
 
     def interrupted(self, *args, **kwargs):
         calls["n"] += 1
         if calls["n"] <= times:
-            raise KeyboardInterrupt(f"interrupted in {name}")
+            raise exc(f"interrupted in {name}")
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(loop.Run, name, interrupted)
@@ -253,6 +256,83 @@ def test_a_critic_that_removes_its_workspace_fails_for_the_round_at_once(cfg):
     assert "not a directory" in record["reason"]
     assert not (cfg.run_dir / "rounds/round_001/critic/evaluating.json").exists()
     assert MISFITS not in prompt(cfg, "round_001/slot_0")
+
+
+@pytest.mark.parametrize("outcome", [
+    AgentOutcome(status="limit", limit=AccountLimit(waitable=True, resets_at="2026-12-10T22:00:00Z")),
+    AgentOutcome(status="error", detail="the CLI crashed"),
+], ids=["limit", "error"])
+def test_a_critic_agent_limit_or_error_is_infrastructure_and_a_resume_calls_it_again(cfg, outcome):
+    with pytest.raises(InfrastructureError, match="round_001/critic"):
+        run(cfg, backend=Recording(stub(cfg), outcome_at={"round_001/critic": outcome}))
+    cdir = cfg.run_dir / "rounds/round_001/critic"
+    assert not (cdir / "agent.json").exists() and not (cdir / "critic.json").exists()
+    backend = Recording(stub(cfg))
+    run(cfg, backend=backend)
+    assert backend.call_ids.count("round_001/critic") == 1
+    assert critic_record(cfg, 1)["status"] == "ok"
+
+
+def _visible_job_fails(original):
+    def fails(self, model_path, entry_id, split, **kwargs):
+        if split == "visible":
+            return {"status": "model_failure", "detail": "BOOM in the incumbent"}
+        return original(self, model_path, entry_id, split, **kwargs)
+    return fails
+
+
+def _visible_job_predicts_out_of_range(original):
+    def invalid(self, model_path, entry_id, split, **kwargs):
+        result = original(self, model_path, entry_id, split, **kwargs)
+        if split == "visible":
+            result["predictions"]["visible"] = [np.full(np.shape(row), 1.5) for row in result["predictions"]["visible"]]
+        return result
+    return invalid
+
+
+@pytest.mark.parametrize("breaks, reason", [
+    (_visible_job_fails, "the incumbent failed while predicting the visible trials: BOOM"),
+    (_visible_job_predicts_out_of_range, "the incumbent's predictions for the visible trials are invalid"),
+], ids=["fails", "invalid"])
+def test_an_incumbent_that_cannot_predict_the_visible_trials_fails_the_critic_stage(cfg, monkeypatch, breaks,
+                                                                                    reason):
+    monkeypatch.setattr(loop.Run, "_run_job", breaks(loop.Run._run_job))
+    backend = Recording(stub(cfg))
+    summary = run(cfg, backend=backend)
+    assert summary["selected"] == "round_001__slot_0"
+    for r in (1, 2):
+        record = critic_record(cfg, r)
+        assert record["status"] == "failed" and record["reason"].startswith(reason)
+        assert not (cfg.run_dir / f"rounds/round_{r:03d}/critic/replicates.json").exists()
+        assert not (cfg.run_dir / f"rounds/round_{r:03d}/critic/replicating.json").exists()
+    assert not any(c.endswith("/critic") for c in backend.call_ids)   # no replicates, no critic call
+    for p in cfg.run_dir.glob("rounds/*/slot_*/**/prompt.md"):
+        assert MISFITS not in p.read_text(), p
+
+
+def test_an_unreadable_statistic_file_fails_the_critic_stage(cfg, tmp_path):
+    stats = tmp_path / "huge"
+    stats.mkdir()
+    (stats / "stat_huge.py").write_text("DESCRIPTION = 'd'\n" + "#" * MAX_MODEL_BYTES)
+    run(cfg, backend=stub(cfg, **{"round_001/critic": stats}))
+    record = critic_record(cfg, 1)
+    assert record["status"] == "failed" and record["attempts"] == 1
+    assert "stat_huge.py is larger than" in record["reason"]
+    assert MISFITS not in prompt(cfg, "round_001/slot_0")
+
+
+@pytest.mark.parametrize("phase, marker", [("_evaluate_critic", "evaluating.json"),
+                                           ("_visible_replicates", "replicating.json")])
+def test_an_infrastructure_error_in_a_critic_step_removes_its_marker_and_costs_no_attempt(cfg, monkeypatch,
+                                                                                          phase, marker):
+    interrupt(monkeypatch, phase, times=1, exc=InfrastructureError)
+    with pytest.raises(InfrastructureError, match=phase):
+        run(cfg, backend=stub(cfg))
+    cdir = cfg.run_dir / "rounds/round_001/critic"
+    assert not (cdir / marker).exists() and not (cdir / "critic.json").exists()
+    run(cfg, backend=stub(cfg))
+    record = critic_record(cfg, 1)
+    assert record["status"] == "ok" and record["attempts"] == 1
 
 
 def test_replicates_come_from_the_incumbents_visible_fit_at_its_stored_draws(cfg, monkeypatch):
