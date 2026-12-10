@@ -49,12 +49,24 @@ def copy_fixture(dest, rename=None, edit=None):
     return dest
 
 
+def raw_messages(trial_id):
+    """A trial's messages from the raw fixture in message_num order, with their time stamps."""
+    m = raw("messages.csv")
+    m = m[m["trial_id"] == trial_id].assign(n=lambda d: d["message_num"].astype(int)).sort_values("n")
+    return [({"role": r, "text": t}, float(ts)) for r, t, ts in zip(m["role"], m["text"], m["time_stamp"])]
+
+
+def earliest_selection(trial_id):
+    sel = raw("selections.csv")
+    return sel.loc[sel["trial_id"] == trial_id, "time_stamp"].astype(float).min()
+
+
 # --- the loader -------------------------------------------------------------------------------
 
 
 def test_the_loader_reads_the_export_into_one_row_per_listener_choice():
     df = refbank_data().load_listener_trials(FIXTURE)
-    assert {"game_id", "trial_id", "trial_num", "rep_num", "player_id", "option_set", "target",
+    assert {"game_id", "trial_id", "room_num", "trial_num", "rep_num", "player_id", "option_set", "target",
             "messages", "choice_id", "choice_index", "correct"} <= set(df.columns)
     for row in df.itertuples():
         assert row.option_set[row.choice_index] == row.choice_id
@@ -63,12 +75,7 @@ def test_the_loader_reads_the_export_into_one_row_per_listener_choice():
     assert df["option_set"].map(len).nunique() > 1      # option sets vary in size
     assert df["rep_num"].min() == 1 and df["rep_num"].max() > 1
     assert df["game_id"].map(type).eq(str).all() and df["player_id"].map(type).eq(str).all()
-    # messages are each trial's messages in message_num order, with their role
     sel = raw("selections.csv").merge(raw("trials.csv"), on="trial_id")
-    first = df.iloc[0]
-    msgs = raw("messages.csv")
-    msgs = msgs[msgs["trial_id"] == first["trial_id"]].assign(n=lambda m: m["message_num"].astype(int)).sort_values("n")
-    assert first["messages"] == [{"role": r, "text": t} for r, t in zip(msgs["role"], msgs["text"])]
     assert len(sel) > len(df)  # some selections were dropped (timed out, unknown, excluded)
 
 
@@ -80,6 +87,90 @@ def test_the_loader_drops_timed_out_unknown_and_excluded_choices():
     assert sel["selected_image"].eq("timed_out").any() and sel["selected_image"].eq("unk").any()
     assert excluded.any()
     assert len(df) == int((~dropped).sum())
+
+
+def test_the_current_messages_are_those_sent_before_the_trials_first_choice():
+    df = refbank_data().load_listener_trials(FIXTURE)
+    late = 0
+    for trial_id, messages in zip(df["trial_id"], df["messages"]):
+        first_choice = earliest_selection(trial_id)
+        everything = raw_messages(trial_id)
+        assert messages == [m for m, ts in everything if ts < first_choice]
+        late += len(everything) - len(messages)
+    assert late > 0  # the fixture has chat after a choice, which could reveal the outcome
+
+
+def test_missing_message_or_choice_times_fail_closed(tmp_path):
+    loader = refbank_data()
+    df = loader.load_listener_trials(FIXTURE)
+    trial = df.loc[df["messages"].map(len) >= 2, "trial_id"].iloc[0]
+    text = df.loc[df["trial_id"] == trial, "messages"].iloc[0][0]["text"]
+
+    def blank_message(d):
+        d = d.copy()
+        d.loc[(d["trial_id"] == trial) & (d["text"] == text), "time_stamp"] = None
+        return d
+
+    data = copy_fixture(tmp_path / "msg", edit={"messages.csv": blank_message})
+    with pytest.raises(loader.RefBankDataError, match="time_stamp.*untimed_messages"):
+        loader.load_listener_trials(data)
+    omitted = loader.load_listener_trials(data, untimed_messages="omit")
+    shown = omitted.loc[omitted["trial_id"] == trial, "messages"].iloc[0]
+    assert text not in [m["text"] for m in shown] and len(shown) >= 1
+
+    def blank_choice(d):
+        d = d.copy()
+        d.loc[d["trial_id"] == trial, "time_stamp"] = None
+        return d
+
+    data = copy_fixture(tmp_path / "sel", edit={"selections.csv": blank_choice})
+    with pytest.raises(loader.RefBankDataError, match="time_stamp.*untimed_messages"):
+        loader.load_listener_trials(data)
+    omitted = loader.load_listener_trials(data, untimed_messages="omit")
+    assert omitted.loc[omitted["trial_id"] == trial, "messages"].iloc[0] == []
+    with pytest.raises(ValueError, match="untimed_messages"):
+        loader.load_listener_trials(FIXTURE, untimed_messages="keep")
+
+
+def test_a_target_outside_its_option_set_is_an_error(tmp_path):
+    loader = refbank_data()
+
+    def corrupt(d):
+        d = d.copy()
+        d.loc[d.index[0], "target_image"] = "no_such_target"
+        return d
+
+    data = copy_fixture(tmp_path / "export", edit={"trials.csv": corrupt})
+    with pytest.raises(loader.RefBankDataError, match="no_such_target"):
+        loader.load_listener_trials(data)
+    with pytest.raises(loader.RefBankDataError, match="no_such_target"):
+        loader.load_message_lengths(data)
+
+
+def test_two_trials_at_one_game_room_and_trial_number_is_an_error(tmp_path):
+    loader = refbank_data()
+
+    def clash(d):
+        d = d.copy()
+        d.loc[d.index[1], ["game_id", "room_num", "trial_num"]] = d.loc[d.index[0], ["game_id", "room_num", "trial_num"]].values
+        return d
+
+    data = copy_fixture(tmp_path / "export", edit={"trials.csv": clash})
+    with pytest.raises(loader.RefBankDataError, match="room_num"):
+        loader.load_listener_trials(data)
+
+
+@pytest.mark.parametrize("table, codebook, export", [
+    ("trials.csv", "rep_num", "round_num"), ("trials.csv", "option_set", "image_options"),
+    ("trials.csv", "target", "target_image"), ("selections.csv", "choice_id", "selected_image"),
+    ("messages.csv", "message_number", "message_num"),
+])
+def test_a_table_with_both_the_codebook_and_the_export_name_of_a_column_is_an_error(tmp_path, table, codebook,
+                                                                                       export):
+    loader = refbank_data()
+    data = copy_fixture(tmp_path / "export", edit={table: lambda d: d.assign(**{codebook: d[export]})})
+    with pytest.raises(loader.RefBankDataError, match=f"{codebook}.*{export}"):
+        loader.load_listener_trials(data)
 
 
 def test_the_codebook_name_choices_works_like_selections(tmp_path):
@@ -128,9 +219,11 @@ def test_a_missing_data_directory_points_to_the_readme(tmp_path):
 @pytest.mark.parametrize("table, column", [
     ("trials.csv", "trial_id"), ("trials.csv", "game_id"), ("trials.csv", "trial_num"),
     ("trials.csv", "round_num"), ("trials.csv", "image_options"), ("trials.csv", "target_image"),
+    ("trials.csv", "room_num"), ("trials.csv", "describer"),
     ("selections.csv", "trial_id"), ("selections.csv", "player_id"), ("selections.csv", "selected_image"),
+    ("selections.csv", "time_stamp"),
     ("messages.csv", "trial_id"), ("messages.csv", "role"), ("messages.csv", "text"),
-    ("messages.csv", "message_num"),
+    ("messages.csv", "message_num"), ("messages.csv", "time_stamp"),
 ])
 def test_a_missing_column_is_named_with_its_table_and_file(tmp_path, table, column):
     loader = refbank_data()
@@ -196,21 +289,50 @@ def test_no_game_spans_two_splits():
 def test_the_context_carries_text_and_the_game_history_but_no_responses():
     task = fixture_task()
     df = task.load_data()
-    data = model_data(task, df)
-    ctx = data.context
-    assert set(ctx) == {"game_id", "trial_num", "rep_num", "player_id", "option_set", "target", "messages",
-                        "history"}
+    ctx = model_data(task, df).context
+    assert set(ctx) == {"game_id", "room_num", "trial_num", "rep_num", "player_id", "option_set", "target",
+                        "messages", "history"}
     assert all(len(v) == len(df) for v in ctx.values())
     assert get_family(task.family).prediction_sizes(ctx, len(df)).tolist() == df["option_set"].map(len).tolist()
+    assert ctx["messages"] == df["messages"].tolist()
     assert any(m["text"] for msgs in ctx["messages"] for m in msgs)
-    for g, t, hist in zip(ctx["game_id"], ctx["trial_num"], ctx["history"]):
-        earlier = df[(df["game_id"] == g) & (df["trial_num"] < t)]
-        assert [h["trial_num"] for h in hist] == sorted(earlier["trial_num"].unique().tolist())
-        for h in hist:
-            assert set(h) == {"trial_num", "rep_num", "target", "messages", "choices"}
-            rows = earlier[earlier["trial_num"] == h["trial_num"]]
-            assert sorted(h["choices"], key=str) == sorted(
-                [{"player_id": p, "choice_id": c} for p, c in zip(rows["player_id"], rows["choice_id"])], key=str)
+
+
+def expected_history(game_id, trial_num, kept):
+    """A trial's history from the raw fixture: every trial of its game (every room, excluded and
+    dropped ones included) before ``trial_num``, with all its messages and its choices, None
+    where the choice was dropped."""
+    trials = raw("trials.csv")
+    trials = trials[(trials["game_id"] == game_id) & (trials["trial_num"].astype(int) < trial_num)]
+    trials = trials.assign(t=trials["trial_num"].astype(int), r=trials["room_num"].astype(int)).sort_values(["t", "r"])
+    sel = raw("selections.csv")
+    out = []
+    for tr in trials.itertuples():
+        choices = [{"player_id": p, "choice_id": kept.get((tr.trial_id, p))}
+                   for p in sel.loc[sel["trial_id"] == tr.trial_id, "player_id"]]
+        out.append({"trial_num": tr.t, "room_num": tr.r, "describer": tr.describer, "rep_num": int(tr.round_num),
+                    "target": tr.target_image, "messages": [m for m, _ in raw_messages(tr.trial_id)],
+                    "choices": sorted(choices, key=lambda c: c["player_id"])})
+    return out
+
+
+def test_the_history_holds_every_earlier_trial_of_the_game_in_every_room():
+    task = fixture_task()
+    df = task.load_data()
+    trials = raw("trials.csv")
+    rooms = trials.groupby(["game_id", "trial_num"])["trial_id"].nunique()
+    assert (rooms > 1).any()  # the fixture has multi-room games, where trial_num repeats across rooms
+    kept = {(t, p): c for t, p, c in zip(df["trial_id"], df["player_id"], df["choice_id"])}
+    ctx = model_data(task, df).context
+    multi = {g for g, _ in rooms[rooms > 1].index}
+    checked = vanished = 0
+    for i, (g, t) in enumerate(zip(ctx["game_id"], ctx["trial_num"])):
+        if g in multi or i % 7 == 0:
+            want = expected_history(g, int(t), kept)
+            assert ctx["history"][i] == want
+            checked += 1
+            vanished += sum(all(c["choice_id"] is None for c in h["choices"]) for h in want)
+    assert checked and vanished  # some earlier trials kept in history had every choice dropped
 
 
 def test_held_out_trials_are_revealed_causally_with_listeners_of_one_trial_together():
@@ -306,7 +428,8 @@ def test_the_message_length_loader_counts_relevant_describer_words_per_trial():
     kept = kept[kept["trial_id"].isin(counts.index)]
     assert sorted(df["trial_id"]) == sorted(kept["trial_id"])
     assert df.set_index("trial_id")["message_length"].to_dict() == counts.loc[df["trial_id"]].to_dict()
-    assert {"game_id", "trial_id", "trial_num", "rep_num", "option_set", "target", "message_length"} <= set(df.columns)
+    assert {"game_id", "trial_id", "room_num", "trial_num", "rep_num", "option_set", "target",
+            "message_length"} <= set(df.columns)
     assert raw("messages.csv")["message_irrelevant"].str.lower().eq("true").any()
 
 
@@ -329,15 +452,17 @@ def test_the_message_length_task_predicts_word_counts_from_the_game_so_far():
     assert task.description() != fixture_task().description()
     df = task.load_data()
     ctx = model_data(task, df).context
-    assert set(ctx) == {"game_id", "trial_num", "rep_num", "n_options", "target", "history"}
+    assert set(ctx) == {"game_id", "room_num", "trial_num", "rep_num", "n_options", "target", "history"}
     assert ctx["n_options"].tolist() == df["option_set"].map(len).tolist()
     for step in reveal_steps(task, df):
         for t, hist in zip(step.context["trial_num"], step.context["history"]):
             assert all(h["trial_num"] < t for h in hist)
-            assert all(set(h) == {"trial_num", "rep_num", "target", "message_length"} for h in hist)
-    first_game = df[df["game_id"] == df["game_id"].iloc[0]]
-    last = model_data(task, first_game).context["history"][-1]
-    assert [h["message_length"] for h in last] == first_game["message_length"].tolist()[:-1]
+            assert all(set(h) == {"trial_num", "room_num", "rep_num", "target", "message_length"} for h in hist)
+    ctx = model_data(task, df).context
+    for i, (g, t) in enumerate(zip(ctx["game_id"], ctx["trial_num"])):
+        earlier = df[(df["game_id"] == g) & (df["trial_num"] < t)].sort_values(["trial_num", "room_num"])
+        assert [(h["trial_num"], h["room_num"], h["message_length"]) for h in ctx["history"][i]] == list(
+            zip(earlier["trial_num"], earlier["room_num"], earlier["message_length"]))
 
 
 def test_the_message_length_seeds_pass_the_predictive_contract():
