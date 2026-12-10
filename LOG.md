@@ -465,3 +465,12 @@ design.md now states the current design only. Background that used to sit there:
 - **Read-only report commands should read records, not re-derive them by parsing prose.**
   Rejections are listed with their ledger reasons rather than bucketed by string prefixes,
   which break whenever a reason's wording changes.
+
+## 2026-12-10: step 4 integration
+
+- **Run the whole suite before committing loop concurrency.** `parallel_slots` (default on)
+  broke `test_loop_records_spend_in_jsonl_and_run_json_and_enforces_budget`, unnoticed until
+  integration: with a budget and no `max_call_usd` (allowed for the stub backend), a call in
+  flight is estimated at the costliest call so far, which is $0 before any call has finished,
+  so every slot launches and the budget overshoots. Open; real agents must set `max_call_usd`
+  with a budget, so their estimate is never zero.
