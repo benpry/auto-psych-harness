@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from dataclasses import replace
 
 import pytest
@@ -294,3 +296,46 @@ def test_a_free_call_does_not_lower_the_estimate_below_max_call_usd(tmp_path):
     _record_cost(tracker, "c3", missing=True)
     with pytest.raises(InfrastructureError, match="budget"):
         tracker.check_budget(1.0, max_call_usd=0.4)
+
+
+class ConcurrencyRecordingBackend(PricedStubBackend):
+    """A priced stub whose calls take a moment, recording how many run at once."""
+
+    def __init__(self, inner: StubAgentBackend, cost_per_call: float) -> None:
+        super().__init__(inner, cost_per_call)
+        self.lock = threading.Lock()
+        self.in_flight = 0
+        self.completed = 0
+        self.max_in_flight_before_first_completion = 0
+
+    def run(self, call):
+        with self.lock:
+            self.in_flight += 1
+            if self.completed == 0:
+                self.max_in_flight_before_first_completion = max(
+                    self.max_in_flight_before_first_completion, self.in_flight)
+        time.sleep(0.3)
+        try:
+            return super().run(call)
+        finally:
+            with self.lock:
+                self.in_flight -= 1
+                self.completed += 1
+
+
+@pytest.mark.slow
+def test_parallel_slots_with_a_budget_and_no_max_call_usd_never_overshoot(tmp_path):
+    base = load_config(TOY / "config.yaml")
+    cfg = replace(base, run_dir=tmp_path / "run", budget_usd=1.00, max_call_usd=None, parallel_slots=True)
+    assert cfg.slots == 3
+    backend = ConcurrencyRecordingBackend(StubAgentBackend(cfg.agent.options["proposals"]), cost_per_call=0.30)
+
+    with pytest.raises(InfrastructureError, match="budget"):
+        run(cfg, backend=backend)
+
+    # No cost is known until a call completes, so the first call runs alone.
+    assert backend.max_in_flight_before_first_completion == 1
+    # Once $0.30 is known, every launch reserves $0.30: reserved plus spent stays within the budget.
+    spent = read_json(cfg.run_dir / "run.json")["spend"]["total_cost_usd"]
+    assert spent <= cfg.budget_usd
+    assert len(backend.calls) == 3
