@@ -744,3 +744,174 @@ def test_run_passes_contract_options_to_get_contract(cfg, monkeypatch):
 
     opened._run_job(TOY / "seeds/predictive/bias.py", "seed__bias", "hidden")
     assert seen_jobs == [{"alpha": 0.5}]
+
+
+def test_loop_records_complexity_and_surfaces_ast_nodes_in_prompts(cfg):
+    backend = Recording(stub(cfg))
+    run(replace(cfg, rounds=1), backend=backend)
+
+    # Every zoo entry's origin.json includes active-code complexity.
+    for entry_id in ("seed__bias", "seed__logistic_x", "round_001__slot_0"):
+        origin = read_json(cfg.run_dir / "zoo" / entry_id / "origin.json")
+        cx = origin["complexity"]
+        assert cx["active_lines"] > 0
+        assert cx["ast_nodes"] > 0
+        assert cx["halstead_volume"] > 0
+        assert cx["zlib_bytes"] > 0
+        assert cx["hand_set_numbers"] == []
+
+    # Prompts show ast_nodes in zoo_table.
+    assert any("ast_nodes" in c.prompt for c in backend.calls)
+
+    # final/selection.json records selection_rule, parsimony_k, complexity, and ast_nodes in ranking.
+    selection = read_json(cfg.run_dir / "final/selection.json")
+    assert selection["selection_rule"] == "best"
+    assert selection["parsimony_k"] == 1.0
+    assert set(selection["complexity"]) == {"seed__bias", "seed__logistic_x", "round_001__slot_0"}
+    assert all("ast_nodes" in row and row["ast_nodes"] > 0 for row in selection["ranking"])
+
+
+def test_no_hand_set_numbers_gate_rejects_magic_constants_before_worker(cfg, tmp_path, monkeypatch):
+    bad_model = tmp_path / "magic.py"
+    bad_model.write_text(
+        '"""Uses a hand-set constant outside PARAMS."""\n'
+        "import numpy as np\n"
+        'PARAMS = {"beta": (-10.0, 10.0)}\n'
+        "def predict(params, context):\n"
+        '    return 1.0 / (1.0 + np.exp(-0.37 * params["beta"] * context["x"]))\n'
+    )
+    worker_calls = []
+    real_run_job = loop.run_job
+
+    def spy_run_job(job, *args, **kwargs):
+        worker_calls.append(job.model_path)
+        return real_run_job(job, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "run_job", spy_run_job)
+    proposals = {"round_001/slot_0": bad_model}
+    gated_cfg = replace(cfg, rounds=1, slots=1, no_hand_set_numbers=True)
+    run(gated_cfg, backend=StubAgentBackend(proposals))
+
+    line = ledger_by_call(gated_cfg)["round_001/slot_0"]
+    assert line["outcome"] == "rejected"
+    assert line["failure"] == "model"
+    assert "0.37" in line["reason"]
+    assert "line 5" in line["reason"]
+    # Worker must never have been invoked for the rejected candidate.
+    assert not any("round_001/slot_0" in p for p in worker_calls)
+
+
+def test_one_se_selection_rule_picks_parsimonious_model_within_k_se(cfg):
+    # On toy_binary, round_001__slot_0 (2 params) leads seed__logistic_x (1 param) by ~15 +- 11 nats.
+    # With parsimony_k=2.0, seed__logistic_x (1 param) is within 2 SE and beats the 2-param model;
+    # with rule="best", round_001__slot_0 wins.
+    one_se_cfg = replace(cfg, rounds=1, slots=1, selection_rule="one_se", parsimony_k=2.0)
+    summary = run(one_se_cfg)
+    selection = read_json(one_se_cfg.run_dir / "final/selection.json")
+    assert selection["selection_rule"] == "one_se"
+    assert selection["parsimony_k"] == 2.0
+    assert selection["ranking"][0]["entry_id"] == "round_001__slot_0"
+    assert summary["selected"] == "seed__logistic_x"
+    assert selection["selected"] == "seed__logistic_x"
+
+
+def test_fit_cache_avoids_redundant_worker_fits_and_never_bypasses_gates(cfg, tmp_path, monkeypatch):
+    worker_calls = []
+    real_run_job = loop.run_job
+
+    def spy_run_job(job, *args, **kwargs):
+        worker_calls.append((job.model_path, list(job.predict)))
+        return real_run_job(job, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "run_job", spy_run_job)
+    proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/logistic_z.py")}
+
+    # Stop mid-round 2 after slot_0 has finished fitting and caching; resume should hit fit_cache for slot_0.
+    with pytest.raises(KeyboardInterrupt):
+        run(cfg, backend=Recording(StubAgentBackend(proposals), stop_at="round_002/slot_1"))
+
+    cache_files_before = list((cfg.run_dir / "fit_cache").glob("*.json"))
+    assert len(cache_files_before) >= 4  # 2 seeds + round_001__slot_0 + round_002__slot_0
+    calls_before_resume = len(worker_calls)
+
+    # Resume: round_002/slot_0 should hit fit_cache (no new worker eval for round_002/slot_0).
+    run(cfg, backend=StubAgentBackend(proposals))
+    eval_calls_after = [p for p, splits in worker_calls[calls_before_resume:] if "hidden" in splits]
+    assert not any("round_002/slot_0" in p for p in eval_calls_after)
+
+    # Re-evaluating an already-admitted model still triggers duplicate gate even on cache hit.
+    opened = loop.Run(cfg, StubAgentBackend(proposals))
+    ev = opened.evaluate(cfg.run_dir / "zoo/round_002__slot_0/model.py", "round_002__slot_0")
+    assert not ev.admitted
+    assert ev.reason.startswith("duplicate of round_002__slot_0")
+
+    # fit_cache=False creates no fit_cache directory.
+    no_cache_cfg = replace(cfg, run_dir=tmp_path / "no_cache", rounds=1, slots=1, fit_cache=False)
+    run(no_cache_cfg)
+    assert not (no_cache_cfg.run_dir / "fit_cache").exists()
+
+
+def test_parallel_slots_execute_concurrently_and_admit_deterministically_in_slot_order(cfg, tmp_path):
+    from auto_psych_harness.agents import TokenUsage
+
+    barrier = threading.Barrier(3, timeout=15)
+
+    class ConcurrentBackend:
+        name = "concurrent_stub"
+
+        def run(self, call):
+            if call.call_id in ("round_001/slot_0", "round_001/slot_1", "round_001/slot_2"):
+                barrier.wait()
+            # Make slot_0 finish slower than slot_1, yet both propose the exact same new model!
+            if call.call_id == "round_001/slot_0":
+                time.sleep(0.15)
+                src = TOY / "proposals/true_model.py"
+            elif call.call_id == "round_001/slot_1":
+                src = TOY / "proposals/true_model.py"
+            elif call.call_id == "round_001/slot_1/repair":
+                src = here("tests/models/logistic_z.py")
+            elif call.call_id == "round_001/slot_2":
+                src = TOY / "proposals/broken.py"
+            else:
+                src = None
+            if src is not None:
+                (call.workspace / call.model_filename).write_bytes(src.read_bytes())
+            return AgentOutcome(
+                status="completed",
+                usage=TokenUsage(input_tokens=100, output_tokens=50, cost_usd=0.01),
+            )
+
+    par_cfg = replace(cfg, rounds=1, slots=3, parallel_slots=True)
+    summary = run(par_cfg, backend=ConcurrentBackend())
+
+    # Deterministic slot-order admission: slot_0 MUST win over slot_1 even though slot_1 finished first!
+    entries = [e for e in Ledger(par_cfg.run_dir / "ledger.jsonl").entries() if e["round"] == 1]
+    assert [e["call_id"] for e in entries] == [
+        "round_001/slot_0",
+        "round_001/slot_1",
+        "round_001/slot_1/repair",
+        "round_001/slot_2",
+        "round_001/slot_2/repair",
+    ]
+    by_call = {e["call_id"]: e for e in entries}
+    assert by_call["round_001/slot_0"]["outcome"] == "admitted"
+    assert by_call["round_001/slot_1"]["outcome"] == "rejected"
+    assert by_call["round_001/slot_1"]["reason"].startswith("duplicate of round_001__slot_0")
+    assert by_call["round_001/slot_1/repair"]["outcome"] == "admitted"
+    assert by_call["round_001/slot_2"]["outcome"] == "rejected"
+    assert summary["selected"] == "round_001__slot_0"
+
+    # Spend tracking must be thread-safe and exact across all 5 calls.
+    manifest = read_json(par_cfg.run_dir / "run.json")
+    assert manifest["spend"]["n_calls"] == 5
+    assert manifest["spend"]["total_cost_usd"] == pytest.approx(0.05)
+
+
+def test_parallel_slots_false_matches_parallel_slots_true(cfg, tmp_path):
+    seq_cfg = replace(cfg, run_dir=tmp_path / "seq", rounds=1, slots=3, parallel_slots=False)
+    par_cfg = replace(cfg, run_dir=tmp_path / "par", rounds=1, slots=3, parallel_slots=True)
+    seq_res = run(seq_cfg)
+    par_res = run(par_cfg)
+    assert seq_res["selected"] == par_res["selected"] == "round_001__slot_0"
+    assert [r["entry_id"] for r in seq_res["ranking"]] == [r["entry_id"] for r in par_res["ranking"]]
+
