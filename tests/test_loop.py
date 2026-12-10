@@ -613,6 +613,20 @@ def test_a_run_records_code_commit_and_refuses_to_resume_on_changed_code(cfg, mo
         run(cfg)
 
 
+def test_a_run_refuses_to_resume_on_changed_task_code(cfg, tmp_path):
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    for name in ("task.py", "data.csv", "description.md"):
+        (task_dir / name).write_bytes((TOY / name).read_bytes())
+    (task_dir / "seeds").symlink_to(TOY / "seeds")
+    moved = replace(cfg, task=task_dir / "task.py")
+    loop.Run(moved, stub(moved))
+    with (task_dir / "task.py").open("a") as f:
+        f.write("\n# an edit that leaves the data alone\n")
+    with pytest.raises(ValueError, match="task code"):
+        loop.Run(moved, stub(moved))
+
+
 def test_opening_a_run_builds_no_held_out_context_beyond_its_reveal_steps(cfg, monkeypatch):
     built = []
     original = loop.model_data
