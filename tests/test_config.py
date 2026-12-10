@@ -402,10 +402,64 @@ def test_valid_fitter_options_and_zero_duplicate_tolerance(tmp_path):
     assert cfg.agent.timeout_s == 45.0
 
 
-@pytest.mark.parametrize("key", ["duplicate_tolerance", "model_timeout_s"])
+@pytest.mark.parametrize("key", ["duplicate_tolerance", "model_timeout_s", "parsimony_k"])
 def test_null_scalar_fields_are_refused(tmp_path, key):
     raw = {**BASE, key: None}
     path = tmp_path / "cfg.yaml"
     path.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match=key):
         load_config(path)
+
+
+def test_step4b_config_defaults_and_overrides(tmp_path):
+    default_cfg = load_config(write(tmp_path))
+    assert default_cfg.selection_rule == "best"
+    assert default_cfg.parsimony_k == 1.0
+    assert default_cfg.no_hand_set_numbers is False
+    assert default_cfg.fit_cache is True
+    assert default_cfg.parallel_slots is True
+
+    custom_cfg = load_config(
+        write(
+            tmp_path,
+            selection_rule="one_se",
+            parsimony_k=1.5,
+            no_hand_set_numbers=True,
+            fit_cache=False,
+            parallel_slots=False,
+        )
+    )
+    assert custom_cfg.selection_rule == "one_se"
+    assert custom_cfg.parsimony_k == 1.5
+    assert custom_cfg.no_hand_set_numbers is True
+    assert custom_cfg.fit_cache is False
+    assert custom_cfg.parallel_slots is False
+    rec = custom_cfg.to_record()
+    assert rec["selection_rule"] == "one_se"
+    assert rec["parsimony_k"] == 1.5
+    assert rec["no_hand_set_numbers"] is True
+    assert rec["fit_cache"] is False
+    assert rec["parallel_slots"] is False
+
+
+@pytest.mark.parametrize(
+    "changes, match",
+    [
+        ({"selection_rule": "aic"}, "selection_rule"),
+        ({"selection_rule": 123}, "selection_rule"),
+        ({"selection_rule": True}, "selection_rule"),
+        ({"parsimony_k": 0}, "parsimony_k"),
+        ({"parsimony_k": -1.5}, "parsimony_k"),
+        ({"parsimony_k": True}, "parsimony_k"),
+        ({"parsimony_k": False}, "parsimony_k"),
+        ({"parsimony_k": float("nan")}, "parsimony_k"),
+        ({"parsimony_k": float("inf")}, "parsimony_k"),
+        ({"parsimony_k": "1.0"}, "parsimony_k"),
+        ({"no_hand_set_numbers": "yes"}, "no_hand_set_numbers"),
+        ({"fit_cache": 1}, "fit_cache"),
+        ({"parallel_slots": "true"}, "parallel_slots"),
+    ],
+)
+def test_step4b_invalid_config_fields_are_refused(tmp_path, changes, match):
+    with pytest.raises(ValueError, match=match):
+        load_config(write(tmp_path, **changes))
