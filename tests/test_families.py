@@ -44,11 +44,12 @@ def test_torch_distribution_family_registration_config_and_vector_responses():
     fam = get_family("torch_distribution")
     assert isinstance(fam, TorchDistributionFamily)
     assert fam.name == "torch_distribution"
-    assert fam.is_discrete is False
+    assert fam.is_discrete is None
     assert fam.nuisance_params == ()
     assert fam.nuisance_param_bounds == {}
     assert fam.event_shape is None
     assert fam.min_scale is None
+    assert TorchDistributionFamily(is_discrete=True).is_discrete is True
 
     # Configured task-local instance
     emb_fam = TorchDistributionFamily(event_shape=(4,), is_discrete=False, min_scale=0.05)

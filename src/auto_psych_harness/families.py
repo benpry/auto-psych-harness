@@ -52,7 +52,7 @@ class ResponseFamily(Protocol):
     nuisance_params: tuple[str, ...]
     nuisance_param_bounds: Mapping[str, tuple[float, float]]
     prediction_description: str
-    is_discrete: bool
+    is_discrete: bool | None
 
     def prediction_sizes(self, context: Any, n: int) -> np.ndarray: ...
 
@@ -560,12 +560,12 @@ class TorchDistributionFamily:
         self,
         *,
         event_shape: Sequence[int] | None = None,
-        is_discrete: bool = False,
+        is_discrete: bool | None = None,
         min_scale: float | None = None,
         prediction_description: str | None = None,
     ) -> None:
-        if not isinstance(is_discrete, bool):
-            raise ValueError(f"is_discrete must be a bool; got {is_discrete!r}")
+        if is_discrete is not None and not isinstance(is_discrete, bool):
+            raise ValueError(f"is_discrete must be a bool or None; got {is_discrete!r}")
         if event_shape is not None:
             if isinstance(event_shape, (str, bytes)) or not isinstance(event_shape, Sequence):
                 raise ValueError(f"event_shape must be a sequence of positive integers; got {event_shape!r}")

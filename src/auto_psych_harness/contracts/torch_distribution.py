@@ -49,6 +49,8 @@ from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import ContractViolation, ModelFailure
 
 MAX_DIST_DEPTH = 8
+MAX_TENSOR_NDIM = 8
+_MAX_WIRE_DIM = 2**31 - 1
 _MIN_SCALE_REL_TOL = 1e-12
 
 # Parameter lists for fixed-parameter leaf distributions.
@@ -82,7 +84,8 @@ _PROBS_OR_LOGITS_NAMES = frozenset({
     "Geometric",
 })
 
-_SCALE_ATTR_NAMES = frozenset({"Normal", "Laplace", "StudentT", "Cauchy", "LogNormal"})
+_SCALE_ONLY_NAMES = frozenset({"Normal", "Laplace", "StudentT", "Cauchy"})
+_STDDEV_ONLY_NAMES = frozenset({"Exponential", "Gamma", "Beta", "Dirichlet"})
 
 ALL_ALLOWLISTED_NAMES = (
     tuple(sorted(_CONTINUOUS_LEAF_PARAMS))
@@ -163,13 +166,48 @@ def _check_min_scale_recursive(dist: Any, min_scale: float, torch: Any, cls_to_n
     if name == "MixtureSameFamily":
         _check_min_scale_recursive(dist.component_distribution, min_scale, torch, cls_to_name)
         return
-    if name in _SCALE_ATTR_NAMES:
+    if name in _DISCRETE_LEAF_NAMES:
+        return
+    if name in _SCALE_ONLY_NAMES:
         scale = dist.scale
         if scale.numel() > 0:
             worst = float(scale.detach().min().cpu().item())
             if not math.isfinite(worst) or worst < tol:
                 raise ContractViolation(
                     f"{name} violates min_scale ({min_scale:g}): minimum scale {worst:.4g}"
+                )
+        return
+    if name == "LogNormal":
+        scale = dist.scale
+        if scale.numel() > 0:
+            worst_scale = float(scale.detach().min().cpu().item())
+            if not math.isfinite(worst_scale) or worst_scale < tol:
+                raise ContractViolation(
+                    f"LogNormal violates min_scale ({min_scale:g}): minimum scale {worst_scale:.4g}"
+                )
+            std = dist.stddev
+            worst_std = float(std.detach().min().cpu().item())
+            if math.isnan(worst_std) or worst_std < tol:
+                raise ContractViolation(
+                    f"LogNormal violates min_scale ({min_scale:g}): minimum stddev {worst_std:.4g}"
+                )
+        return
+    if name == "Uniform":
+        width = dist.high - dist.low
+        if width.numel() > 0:
+            worst = float(width.detach().min().cpu().item())
+            if not math.isfinite(worst) or worst < tol:
+                raise ContractViolation(
+                    f"Uniform violates min_scale ({min_scale:g}): minimum width {worst:.4g}"
+                )
+        return
+    if name in _STDDEV_ONLY_NAMES:
+        std = dist.stddev
+        if std.numel() > 0:
+            worst = float(std.detach().min().cpu().item())
+            if math.isnan(worst) or worst < tol:
+                raise ContractViolation(
+                    f"{name} violates min_scale ({min_scale:g}): minimum stddev {worst:.4g}"
                 )
         return
     if name == "MultivariateNormal":
@@ -192,6 +230,7 @@ def _check_min_scale_recursive(dist: Any, min_scale: float, torch: Any, cls_to_n
                     f"minimum cov_diag {worst_var:.4g} < {min_scale ** 2:.4g}"
                 )
         return
+    raise ContractViolation(f"cannot enforce min_scale on unsupported continuous distribution {name!r}")
 
 
 def _check_dist_tree(
@@ -246,12 +285,17 @@ def validate_distribution(
     expected_batch: int,
     expected_event_shape: tuple[int, ...] | None,
     min_scale: float | None,
+    expected_is_discrete: bool | None = None,
     max_depth: int = MAX_DIST_DEPTH,
 ) -> bool:
     """Validate an allowlisted ``torch.distributions.Distribution`` in-process; return ``is_discrete``."""
     torch = _require_torch("torch_distribution")
     cls_to_name, _ = _allowlisted_classes(torch)
     is_discrete = _check_dist_tree(dist, torch=torch, cls_to_name=cls_to_name, depth=0, max_depth=max_depth)
+    if expected_is_discrete is not None and is_discrete != expected_is_discrete:
+        want = "discrete" if expected_is_discrete else "continuous"
+        got = "discrete" if is_discrete else "continuous"
+        raise ContractViolation(f"expected a {want} distribution for this family; got {got} ({describe_distribution(dist)})")
     if tuple(dist.batch_shape) != (expected_batch,):
         raise ContractViolation(
             f"expected distribution batch_shape ({expected_batch},); got {tuple(dist.batch_shape)}"
@@ -353,6 +397,8 @@ def _serialize_one(
             tensor.detach().to(dtype=torch.float64, device="cpu").numpy(),
             dtype="<f8",
         )
+        if arr.ndim > MAX_TENSOR_NDIM:
+            raise ContractViolation(f"{name}.{field} tensor rank {arr.ndim} exceeds maximum of {MAX_TENSOR_NDIM}")
         if not bool(np.all(np.isfinite(arr))):
             raise ContractViolation(f"{name}.{field} contains non-finite values")
         length = int(arr.size)
@@ -428,13 +474,24 @@ def _count_spec_floats(spec: Any, *, depth: int, max_depth: int, cursor: list[in
         shape = ref["shape"]
         offset = ref["offset"]
         length = ref["length"]
-        if not isinstance(shape, list) or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape):
+        if not isinstance(shape, list):
             raise ContractViolation(f"{dist_type}.{field} has invalid shape {shape!r}")
-        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        if len(shape) > MAX_TENSOR_NDIM:
+            raise ContractViolation(
+                f"{dist_type}.{field} tensor rank {len(shape)} exceeds maximum of {MAX_TENSOR_NDIM}"
+            )
+        if any(isinstance(d, bool) or not isinstance(d, int) or d < 0 or d > _MAX_WIRE_DIM for d in shape):
+            raise ContractViolation(f"{dist_type}.{field} has invalid shape {shape!r}")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or offset > _MAX_WIRE_DIM:
             raise ContractViolation(f"{dist_type}.{field} has invalid offset {offset!r}")
-        if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+        if isinstance(length, bool) or not isinstance(length, int) or length < 0 or length > _MAX_WIRE_DIM:
             raise ContractViolation(f"{dist_type}.{field} has invalid length {length!r}")
-        if math.prod(shape) != length:
+        prod = 1
+        for d in shape:
+            prod *= d
+            if prod > _MAX_WIRE_DIM:
+                raise ContractViolation(f"{dist_type}.{field} shape product overflows wire limit")
+        if prod != length:
             raise ContractViolation(f"{dist_type}.{field} length {length} does not match shape {shape}")
         if offset != cursor[0]:
             raise ContractViolation(f"{dist_type}.{field} offset {offset} does not match expected {cursor[0]}")
@@ -507,12 +564,15 @@ def _reconstruct_one(
         offset = ref["offset"]
         length = ref["length"]
         shape = tuple(ref["shape"])
-        arr = np.array(buf[offset : offset + length].reshape(shape), dtype=np.float64, copy=True)
-        kwargs[field] = torch.from_numpy(arr)
+        try:
+            arr = np.array(buf[offset : offset + length].reshape(shape), dtype=np.float64, copy=True)
+            kwargs[field] = torch.from_numpy(arr)
+        except (ValueError, RuntimeError, OverflowError, TypeError) as exc:
+            raise ContractViolation(f"invalid tensor for {dist_type}.{field}: {exc}") from None
     cls = name_to_cls[dist_type]
     try:
         dist = cls(**kwargs, validate_args=True)
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, OverflowError, TypeError) as exc:
         raise ContractViolation(f"invalid {dist_type} parameters: {exc}") from None
     return dist, (dist_type in _DISCRETE_LEAF_NAMES)
 
@@ -524,12 +584,13 @@ def deserialize_distributions(
     expected_batch: int,
     expected_event_shape: tuple[int, ...] | None,
     min_scale: float | None,
+    expected_is_discrete: bool | None = None,
     max_depth: int = MAX_DIST_DEPTH,
 ) -> tuple[list[Any], bool]:
     """Validate JSON wire specs and raw ``float64`` bytes, reconstruct genuine
     allowlisted ``torch.distributions.Distribution`` objects with
-    ``validate_args=True``, enforce shapes and ``min_scale``, and return
-    ``(dists, is_discrete)``."""
+    ``validate_args=True``, enforce shapes, discreteness, and ``min_scale``,
+    and return ``(dists, is_discrete)``."""
     torch = _require_torch("torch_distribution")
     if not isinstance(specs, (list, tuple)) or len(specs) < 1:
         raise ContractViolation("expected at least one distribution spec")
@@ -544,7 +605,7 @@ def deserialize_distributions(
     cls_to_name, name_to_cls = _allowlisted_classes(torch)
     dists: list[Any] = []
     event_shape_seen: tuple[int, ...] | None = expected_event_shape
-    is_discrete_seen: bool | None = None
+    is_discrete_seen: bool | None = expected_is_discrete
     for spec in specs:
         dist, is_disc = _reconstruct_one(spec, buf, torch=torch, name_to_cls=name_to_cls)
         if tuple(dist.batch_shape) != (expected_batch,):
@@ -561,9 +622,14 @@ def deserialize_distributions(
         if is_discrete_seen is None:
             is_discrete_seen = is_disc
         elif is_disc != is_discrete_seen:
-            raise ContractViolation("inconsistent discrete vs continuous distribution across draws")
+            want = "discrete" if is_discrete_seen else "continuous"
+            got = "discrete" if is_disc else "continuous"
+            raise ContractViolation(f"expected a {want} distribution; got {got} ({describe_distribution(dist)})")
         if min_scale is not None:
-            _check_min_scale_recursive(dist, min_scale, torch, cls_to_name)
+            try:
+                _check_min_scale_recursive(dist, min_scale, torch, cls_to_name)
+            except (ValueError, RuntimeError, OverflowError, TypeError) as exc:
+                raise ContractViolation(f"min_scale check failed: {exc}") from None
         dists.append(dist)
     assert is_discrete_seen is not None
     return dists, is_discrete_seen
@@ -576,6 +642,7 @@ def deserialize_distribution(
     expected_batch: int,
     expected_event_shape: tuple[int, ...] | None,
     min_scale: float | None,
+    expected_is_discrete: bool | None = None,
     max_depth: int = MAX_DIST_DEPTH,
 ) -> tuple[Any, bool]:
     """Deserialize a single allowlisted distribution from ``(spec, raw_bytes)``."""
@@ -585,6 +652,7 @@ def deserialize_distribution(
         expected_batch=expected_batch,
         expected_event_shape=expected_event_shape,
         min_scale=min_scale,
+        expected_is_discrete=expected_is_discrete,
         max_depth=max_depth,
     )
     return dists[0], is_discrete
@@ -651,6 +719,7 @@ class TorchDistributionModel:
             expected_batch=n,
             expected_event_shape=getattr(self.family, "event_shape", None),
             min_scale=self.min_scale,
+            expected_is_discrete=getattr(self.family, "is_discrete", None),
         )
         return dist
 
@@ -741,6 +810,7 @@ class TorchDistributionContract:
         expected_event = getattr(family, "event_shape", None)
         if expected_event is None:
             expected_event = tuple(y_tensor.shape[1:])
+        expected_is_discrete = getattr(family, "is_discrete", None)
 
         rng = np.random.default_rng(0)
         draws = [{k: (lo + hi) / 2.0 for k, (lo, hi) in bounds.items()}]
@@ -757,6 +827,20 @@ class TorchDistributionContract:
                     raise ContractViolation(
                         f"expected distribution event_shape {expected_event}; got {tuple(dist.event_shape)}"
                     )
+                # Round-trip through the wire protocol with validate_args=True for exact harness parity.
+                spec, raw = serialize_distribution(dist)
+                rebuilt, _ = deserialize_distribution(
+                    spec,
+                    raw,
+                    expected_batch=len(data),
+                    expected_event_shape=expected_event,
+                    min_scale=eff_min_scale,
+                    expected_is_discrete=expected_is_discrete,
+                )
+                rebuilt_lp = log_posterior_predictive_torch([rebuilt], y_np)
+                if not bool(np.all(np.isfinite(rebuilt_lp))):
+                    n_bad = int(np.sum(~np.isfinite(rebuilt_lp)))
+                    raise ContractViolation(f"log_prob has {n_bad} non-finite values on visible data")
                 try:
                     lp = dist.log_prob(y_tensor)
                 except (ValueError, RuntimeError) as exc:
@@ -791,6 +875,22 @@ class TorchDistributionContract:
         if not fit.converged:
             raise ModelFailure(f"the fit is not trusted: {fit.note}")
         dist = model.predict(fit.params, data.context, len(data))
+        y_np = _stack_y(family, data.y)
+        expected_event = getattr(family, "event_shape", None)
+        if expected_event is None:
+            expected_event = tuple(y_np.shape[1:])
+        spec, raw = serialize_distribution(dist)
+        rebuilt, _ = deserialize_distribution(
+            spec,
+            raw,
+            expected_batch=len(data),
+            expected_event_shape=expected_event,
+            min_scale=model.min_scale,
+            expected_is_discrete=getattr(family, "is_discrete", None),
+        )
+        rebuilt_lp = log_posterior_predictive_torch([rebuilt], y_np)
+        if not bool(np.all(np.isfinite(rebuilt_lp))):
+            raise ModelFailure("the fit is not trusted: log_prob is not finite at the fitted parameters")
         lines = [
             f"check-model passed: {Path(path).name}",
             f"distribution: {describe_distribution(dist)}",

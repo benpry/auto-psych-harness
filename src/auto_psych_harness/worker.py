@@ -545,6 +545,7 @@ def _held_out_distributions(
                     expected_batch=step.n,
                     expected_event_shape=expected_event,
                     min_scale=min_scale,
+                    expected_is_discrete=expected_is_discrete,
                 )
             except ContractViolation as exc:
                 return f"phase 2, {split} step {t}: {exc}"
@@ -853,6 +854,7 @@ def run_job(
                     expected_batch=len(job.train),
                     expected_event_shape=getattr(family, "event_shape", None),
                     min_scale=eff_min_scale,
+                    expected_is_discrete=getattr(family, "is_discrete", None),
                 )
                 y_vis = (
                     family.stack_responses(job.train.y)
