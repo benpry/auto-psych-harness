@@ -14,6 +14,7 @@ from auto_psych_harness.complexity import (
     find_hand_set_numbers,
     measure_complexity,
     strip_docstrings,
+    try_measure_complexity,
 )
 from auto_psych_harness.errors import ContractViolation
 
@@ -250,3 +251,17 @@ def predict(params, context):
     assert "line 5" in msg
     assert "0.25" in msg
     assert "0.5" in msg
+
+
+def test_deep_expressions_are_checked_for_hand_set_numbers_without_recursion_error():
+    terms = " + ".join(['context["x"]'] * 3000)
+    src = f'PARAMS = {{}}\ndef predict(params, context):\n    return 0.5 * ({terms})\n'
+    with pytest.raises(ContractViolation, match="0.5"):
+        check_no_hand_set_numbers(src, "model.py")
+
+
+def test_complexity_of_code_too_deep_to_walk_is_unknown_not_an_error():
+    terms = " + ".join(['context["x"]'] * 3000)
+    src = f'PARAMS = {{}}\ndef predict(params, context):\n    return {terms}\n'
+    assert try_measure_complexity(src) is None
+    assert try_measure_complexity(SIMPLE_MODEL) == measure_complexity(SIMPLE_MODEL)

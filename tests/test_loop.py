@@ -839,6 +839,25 @@ TASK = WithMagicSeed()
         assert "hand-set numeric literals" in lines[call_id]["reason"]
 
 
+def test_a_300_term_expression_is_gated_and_ranked_not_a_harness_crash(cfg, tmp_path):
+    # The complexity walkers recurse; a long sum must not raise RecursionError in the harness.
+    terms = " + ".join(['0 * context["x"]'] * 300)
+    long_model = tmp_path / "long.py"
+    long_model.write_text(
+        '"""Both features, plus a long redundant sum."""\n'
+        "import numpy as np\n"
+        'PARAMS = {"beta": (-10.0, 10.0), "gamma": (-10.0, 10.0)}\n'
+        "def predict(params, context):\n"
+        '    return 1.0 / (1.0 + np.exp(-(params["beta"] * context["x"] + params["gamma"] * context["z"] + '
+        + terms + ")))\n"
+    )
+    for gated in (False, True):
+        run_cfg = replace(cfg, run_dir=tmp_path / f"run_{gated}", rounds=1, slots=1, no_hand_set_numbers=gated)
+        run(run_cfg, backend=StubAgentBackend({"round_001/slot_0": long_model}))
+        assert ledger_by_call(run_cfg)["round_001/slot_0"]["outcome"] == "admitted"
+        assert not list(run_cfg.run_dir.rglob("evaluating.json"))
+
+
 def test_one_se_selection_rule_picks_parsimonious_model_within_k_se(cfg):
     # On toy_binary, round_001__slot_0 (2 params) leads the 1-param seeds. With parsimony_k=2.0,
     # the 1-param seeds are within 2 SE and seed__bias wins the ast_nodes tie-break over seed__logistic_x.
