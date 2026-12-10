@@ -63,7 +63,7 @@ def test_refbank_embeddings_end_to_end_sandboxed_loop_and_check_model(tmp_path):
         "label": "exploratory",
         "run_dir": str(run_dir),
         "task": str(TASK_FILE),
-        "contract": {"name": "torch_distribution", "min_scale": 0.05},
+        "contract": {"name": "torch_distribution", "is_discrete": False, "min_scale": 0.05},
         "fitter": {"name": "torch_mle", "n_starts": 2},
         "agent": {
             "backend": "stub",
@@ -154,3 +154,22 @@ def test_refbank_embeddings_end_to_end_sandboxed_loop_and_check_model(tmp_path):
     )
     assert res_forged.returncode == 1
     assert "allowlist" in res_forged.stdout
+
+
+def test_a_run_whose_discreteness_contradicts_the_family_fails_before_writing_run_json(tmp_path):
+    """The fixture's family declares continuous embeddings; a run config that
+    says is_discrete: true must be a TaskError when the run opens, not a
+    worker error on every seed."""
+    from auto_psych_harness.errors import TaskError
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(yaml.safe_dump({
+        "schema_version": 1, "label": "exploratory", "run_dir": str(tmp_path / "run"), "task": str(TASK_FILE),
+        "contract": {"name": "torch_distribution", "is_discrete": True},
+        "fitter": {"name": "torch_mle", "n_starts": 1},
+        "agent": {"backend": "stub", "options": {"proposals": {}}}, "rounds": 1, "slots": 1,
+    }), encoding="utf-8")
+    cfg = load_config(cfg_file)
+    with pytest.raises(TaskError, match="is_discrete"):
+        loop.Run(cfg, None)
+    assert not (tmp_path / "run" / "run.json").exists()

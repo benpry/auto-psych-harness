@@ -364,6 +364,9 @@ design.md now states the current design only. Background that used to sit there:
   and split hashes and slicing exact per-stratum counts (requiring at least 3 groups per stratum)
   guarantees within-stratum balance while keeping the lockbox fixed by `lockbox_seed`, at the
   explicit tradeoff of append-stability when groups are added to a stratum.
+  *Superseded (2026-12-10):* the quotas did not keep the lockbox fixed (appending one group
+  moved existing lockbox groups to visible in 9 of 55 cases) and over-allocated tiny strata;
+  splits are per-group again (see below).
 - **Forward plug-in options across every boundary that reconstructs the plug-in.** Validating
   `contract_options` in `load_config` and passing them in `Run.__init__` is incomplete if worker
   jobs (`FitJob`) and `workspace.json`/`check-model` still call `get_contract(name)` with defaults;
@@ -402,6 +405,10 @@ design.md now states the current design only. Background that used to sit there:
   `LogNormal(-20, 0.05)` (where log-space `scale` is 0.05 while `stddev` is ~1e-10). Every
   continuous allowlisted class must have an explicit scale/width/`stddev` check, with an explicit
   `ContractViolation` fallback so a newly added class can never bypass it silently.
+  *Correction (2026-12-10):* this did not close every bypass. A width bound does not bound
+  density: `Gamma`/`Beta`/`Dirichlet` with concentration below 1 and `LogNormal` with a large
+  sigma each scored about +23 nats per trial at y = 1e-12 under `min_scale`. Those classes
+  were removed from the allowlist (see below).
 - **Enforce `family.is_discrete` when specified instead of letting a model override discreteness.**
   Letting the returned distribution alone flip `assess(..., is_discrete=...)` would let a continuous
   `Normal` bypass the `<= 0` check on a discrete task; generic `torch_distribution` uses
@@ -497,3 +504,34 @@ design.md now states the current design only. Background that used to sit there:
 - **A heuristic gate should say what it allows and state itself up front.** The hand-set-numbers
   gate exempts integers and epsilons ≤ 1e-6, is named in the proposer and repair prompts, and
   is documented as evadable (`1 / 2`, `float("0.3")`, `math.pi`).
+
+## 2026-12-10: split and torch_distribution review fixes
+
+- **A width bound is not a density bound.** `min_scale` bounds a Normal's density, but not that
+  of a class whose density diverges at a boundary (`Gamma`/`Beta`/`Dirichlet` with concentration
+  < 1) or whose mode narrows as sigma grows (`LogNormal`). Allow a continuous class only with a
+  proof that its density is bounded under the constraint; the allowlist is now `Normal`,
+  `Categorical`, `Poisson`, `NegativeBinomial`, `Independent`, `MixtureSameFamily`.
+- **Check shapes from the wire before constructing.** `validate_args=True` materializes the
+  broadcast parameters, so a 256 KB spec with `loc [N,1]`, `scale [1,N]` used ~500 MB before the
+  batch-shape check ran. Compute batch and event shapes from the spec's tensor shapes, compare
+  them, and cap the total broadcast size first; test it with peak RSS in a subprocess.
+- **Count everything the untrusted side sends.** Phase 1 checked one spec per draw, Phase 2 did
+  not, so extra specs were averaged into the held-out score as draws.
+- **Fix discreteness per run, not per model.** Inferring it from each model's distribution let
+  pmf and density scores rank in one zoo. The run config states `is_discrete`, and a continuous
+  run states its density bound (`min_scale`) or opts out explicitly, so `run.json` shows it.
+- **Stability and exact stratum quotas conflict; pick stability.** Any rule where a group's
+  split depends on other groups moves groups as data grow. Per-group hashing is append-stable,
+  meets fractions on average, and makes `stratify_by` a column check only.
+- **A listed split value that matches nothing is a bug, not a no-op.** Raise on every unmatched
+  entry; values compare as strings, so YAML `1` silently misses data `1.0`.
+- **Check run-level consistency where the run opens, not where models run.** A run/family
+  discreteness mismatch checked only in the worker wrote `run.json`, then failed every seed as a
+  worker error on every resume. Plug-in compatibility checks belong in `Run.__init__`.
+- **A defence the worker also applies needs a test that disables the worker's copy.** With the
+  child's checks monkeypatched away by the model, only the harness-side check stands; without
+  such a test, removing it passed every test. Likewise, a shape guard that PyTorch would catch
+  later needs a test with constructors disabled.
+- **Bound what the harness keeps, not just each reply.** Phase 2 keeps every step's
+  distributions until scoring, so a per-reply cap still grew with the step count; cap the total.

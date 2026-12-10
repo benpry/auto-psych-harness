@@ -65,66 +65,42 @@ def test_assign_splits_hash_matches_split_groups_identically():
     assert assign_splits(df, "stimulus", cfg) == expected
 
 
-def test_assign_splits_hash_stratified_exact_balance_and_shared_lockbox():
-    rows = []
-    for stratum in ("easy", "hard"):
-        for i in range(10):
-            g = f"{stratum}_g{i:02d}"
-            rows.append({"group": g, "stratum": stratum, "trial": 0})
-            rows.append({"group": g, "stratum": stratum, "trial": 1})
-    df = pd.DataFrame(rows)
-
-    lockbox_sets = []
-    hidden_sets = []
+def test_assign_splits_hash_stratified_shares_one_lockbox_across_run_seeds():
+    df = _strata_frame({"easy": 10, "hard": 10})
+    lockbox_sets, hidden_sets = [], []
     for seed in range(10):
-        cfg = SplitConfig(
-            strategy="hash",
-            visible=0.6,
-            hidden=0.2,
-            lockbox=0.2,
-            seed=seed,
-            lockbox_seed=0,
-            stratify_by="stratum",
-        )
+        cfg = SplitConfig(strategy="hash", seed=seed, lockbox_seed=0, stratify_by="stratum")
         assignment = assign_splits(df, "group", cfg)
         assert set(assignment) == set(df["group"])
-        # Deterministic given seed.
         assert assign_splits(df, "group", cfg) == assignment
-        # Exact 6/2/2 balance within every small stratum for every seed.
-        for stratum in ("easy", "hard"):
-            sub = [assignment[f"{stratum}_g{i:02d}"] for i in range(10)]
-            assert sub.count("visible") == 6
-            assert sub.count("hidden") == 2
-            assert sub.count("lockbox") == 2
         lockbox_sets.append({g for g, s in assignment.items() if s == "lockbox"})
         hidden_sets.append(frozenset(g for g, s in assignment.items() if s == "hidden"))
-
-    # Lockbox is identical across all run seeds; hidden varies.
     assert all(lb == lockbox_sets[0] for lb in lockbox_sets)
     assert len(set(hidden_sets)) > 1
 
 
-def test_assign_splits_hash_stratified_allows_minimum_three_groups_per_stratum():
-    df = pd.DataFrame([
-        {"group": f"a{i}", "stratum": "small_a"} for i in range(3)
-    ] + [
-        {"group": f"b{i}", "stratum": "small_b"} for i in range(3)
-    ])
-    cfg = SplitConfig(strategy="hash", stratify_by="stratum", seed=1, lockbox_seed=0)
-    assignment = assign_splits(df, "group", cfg)
-    for prefix in ("a", "b"):
-        sub = [assignment[f"{prefix}{i}"] for i in range(3)]
-        assert set(sub) == {"visible", "hidden", "lockbox"}
+def _strata_frame(sizes: dict[str, int]) -> pd.DataFrame:
+    return pd.DataFrame([{"group": f"{stratum}_g{i:03d}", "stratum": stratum}
+                         for stratum, n in sizes.items() for i in range(n)])
 
 
-@pytest.mark.parametrize("n_tiny", [1, 2])
-def test_assign_splits_hash_stratified_refuses_stratum_with_fewer_than_three_groups(n_tiny):
-    rows = [{"group": f"m{i}", "stratum": "main"} for i in range(20)]
-    rows += [{"group": f"t{i}", "stratum": "tiny_stratum"} for i in range(n_tiny)]
-    df = pd.DataFrame(rows)
-    cfg = SplitConfig(strategy="hash", stratify_by="stratum", seed=1, lockbox_seed=0)
-    with pytest.raises(ValueError, match="tiny_stratum"):
-        assign_splits(df, "group", cfg)
+def test_assign_splits_hash_stratified_never_moves_a_group_when_groups_are_appended():
+    """RefBank data grow: appending a group to a stratum must leave every
+    existing group, lockbox groups above all, where it was."""
+    cfg = SplitConfig(strategy="hash", stratify_by="stratum")
+    previous = assign_splits(_strata_frame({"a": 5, "b": 20}), "group", cfg)
+    for n in range(6, 61):
+        current = assign_splits(_strata_frame({"a": n, "b": 20}), "group", cfg)
+        moved = {g: (s, current[g]) for g, s in previous.items() if current[g] != s}
+        assert not moved, f"appending group {n} of stratum a moved {moved}"
+        previous = current
+
+
+def test_assign_splits_hash_stratified_meets_the_fractions_on_average_over_many_small_strata():
+    df = _strata_frame({f"s{k:03d}": 4 for k in range(250)})
+    assignment = assign_splits(df, "group", SplitConfig(visible=0.8, hidden=0.1, lockbox=0.1, stratify_by="stratum"))
+    for split, target in zip(("visible", "hidden", "lockbox"), (0.8, 0.1, 0.1)):
+        assert abs(shares(assignment)[split] - target) < 0.03
 
 
 def test_assign_splits_hash_stratified_checks_column_and_group_integrity():
@@ -209,9 +185,9 @@ def test_assign_splits_values_errors():
     with pytest.raises(ValueError, match="unassigned"):
         assign_splits(df, "group", cfg_drop)
 
-    # Empty split when a configured value is absent from the data.
+    # A configured value absent from the data.
     cfg_empty = SplitConfig(strategy="values", by="exp", hidden_values=("z",), lockbox_values=("c",))
-    with pytest.raises(ValueError, match="empty"):
+    with pytest.raises(ValueError, match="match no"):
         assign_splits(df, "group", cfg_empty)
 
     # Varies within group.
@@ -237,3 +213,26 @@ def test_assign_splits_common_errors():
         assign_splits(pd.DataFrame({"group": []}), "group", SplitConfig())
     with pytest.raises(ValueError, match="strategy"):
         assign_splits(pd.DataFrame({"group": ["g0"]}), "group", SplitConfig(strategy="bogus"))
+
+
+@pytest.mark.parametrize("key, values, unmatched", [
+    ("lockbox_values", ("kilograms", "tangrams"), "kilograms"),  # a typo
+    ("hidden_values", ("1",), "1"),  # YAML 1 against data 1.0
+    ("visible_values", ("kilogram", "nonesuch"), "nonesuch"),
+])
+def test_assign_splits_values_rejects_listed_values_that_match_no_data(key, values, unmatched):
+    """A listed value that matches nothing would silently send the groups it
+    was meant to hold out to visible."""
+    df = pd.DataFrame({
+        "group": [f"g{i}" for i in range(9)],
+        "corpus": ["tangrams"] * 3 + ["chairs"] * 3 + ["kilogram"] * 3,
+        "wave": [1.0] * 3 + [2.0] * 3 + [3.0] * 3,
+    })
+    by = "wave" if unmatched == "1" else "corpus"
+    lists = {"lockbox_values": ("tangrams",), "hidden_values": ("chairs",), "visible_values": None}
+    if by == "wave":
+        lists = {"lockbox_values": ("3.0",), "hidden_values": ("2.0",), "visible_values": None}
+    lists[key] = values
+    cfg = SplitConfig(strategy="values", by=by, **lists)
+    with pytest.raises(ValueError, match=f"match no.*{unmatched}"):
+        assign_splits(df, "group", cfg)

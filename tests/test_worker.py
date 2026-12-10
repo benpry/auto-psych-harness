@@ -734,7 +734,7 @@ def predict(params, context):
     fit_job = FitJob(
         model_path=str(write_model(good_src, "td_good.py")),
         contract="torch_distribution",
-        contract_options={"min_scale": 0.05},
+        contract_options={"is_discrete": False, "min_scale": 0.05},
         family="torch_distribution",
         fitter="torch_mle",
         fitter_options={"n_starts": 2},
@@ -761,7 +761,7 @@ def predict(params, context):
         FitJob(
             model_path=fit_job.model_path,
             contract="torch_distribution",
-            contract_options={"min_scale": 0.05},
+            contract_options={"is_discrete": False, "min_scale": 0.05},
             family="torch_distribution",
             fitter="torch_mle",
             fitter_options={"n_starts": 2},
@@ -791,7 +791,7 @@ def predict(params, context):
         FitJob(
             model_path=str(write_model(sneaky_src, "td_sneaky.py")),
             contract="torch_distribution",
-            contract_options={"min_scale": 0.05},
+            contract_options={"is_discrete": False, "min_scale": 0.05},
             family="torch_distribution",
             fitter="torch_mle",
             fitter_options={"n_starts": 1},
@@ -852,6 +852,7 @@ def predict(params, context):
         FitJob(
             model_path=str(write_model(forged_rank_src, "forged_rank.py")),
             contract="torch_distribution",
+            contract_options={"is_discrete": False, "min_scale": 0.05},
             family="torch_distribution",
             fitter="torch_mle",
             fitter_options={"n_starts": 1},
@@ -886,6 +887,7 @@ def predict(params, context):
             FitJob(
                 model_path=str(write_model(cont_src, "cont_on_disc.py")),
                 contract="torch_distribution",
+                contract_options={"is_discrete": True},
                 family="disc_td_fam:DISC",
                 fitter="torch_mle",
                 fitter_options={"n_starts": 1},
@@ -928,6 +930,7 @@ def predict(params, context):
         FitJob(
             model_path=str(write_model(exploit_src, "ev_broadcast.py")),
             contract="torch_distribution",
+            contract_options={"is_discrete": False, "min_scale": 0.05},
             family="torch_distribution",
             fitter="torch_mle",
             fitter_options={"n_starts": 1},
@@ -938,3 +941,143 @@ def predict(params, context):
         sandbox=True,
     )
     assert res["status"] == "model_failure" and res["reason"] == HELD_OUT_FAILURE
+
+
+@pytest.mark.slow
+def test_worker_rejects_phase2_reply_with_more_specs_than_draws(write_model):
+    """Phase 2 must carry exactly one distribution spec per draw: extra specs
+    would be averaged into the held-out score as if they were draws."""
+    n_vis, n_hid = 20, 6
+    vis_data = ModelData(
+        {"x": np.zeros(n_vis)},
+        np.zeros(n_vis, dtype=np.float64),
+        np.array([f"g{i % 4}" for i in range(n_vis)], dtype=object),
+    )
+    hid_steps = [Step({"x": np.zeros(n_hid)}, n_hid, np.arange(n_hid))]
+    extra_src = '''"""Sends two specs per draw for held-out steps."""
+import torch
+import torch.distributions as D
+import auto_psych_harness.contracts.torch_distribution as td
+
+PARAMS = {"mu": (-1.0, 1.0)}
+_real = td.serialize_distributions
+
+def _extra(dists, **kwargs):
+    dists = list(dists)
+    if tuple(dists[0].batch_shape) == (6,):
+        dists = dists * 2
+    return _real(dists, **kwargs)
+
+td.serialize_distributions = _extra
+
+def predict(params, context):
+    n = len(context["x"])
+    return D.Normal(params["mu"].expand(n), torch.ones(n, dtype=torch.float64))
+'''
+    res = run_job(
+        FitJob(
+            model_path=str(write_model(extra_src, "extra_specs.py")),
+            contract="torch_distribution",
+            contract_options={"is_discrete": False, "min_scale": 0.05},
+            family="torch_distribution",
+            fitter="torch_mle",
+            fitter_options={"n_starts": 1},
+            seed=0,
+            train=vis_data,
+            predict={"hidden": hid_steps},
+        ),
+        sandbox=True,
+    )
+    assert res["status"] == "model_failure" and res["reason"] == HELD_OUT_FAILURE, res
+    assert "spec" in res["detail"]
+
+
+_SKIP_CHILD_DISCRETENESS_CHECKS = '''
+import auto_psych_harness.contracts.torch_distribution as td
+
+_real_deserialize = td.deserialize_distribution
+td.validate_distribution = lambda dist, **kwargs: False
+td.deserialize_distribution = lambda spec, raw, **kwargs: _real_deserialize(
+    spec, raw, **{**kwargs, "expected_is_discrete": None})
+'''
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("held_out_only", [False, True])
+def test_harness_enforces_the_runs_discreteness_when_the_worker_skips_validate(write_model, held_out_only):
+    """A model that disables the child's checks must still be rejected by the
+    harness: on the visible reply (a Normal throughout) or on a held-out step
+    (Poisson on visible trials, Normal on held-out ones)."""
+    n_vis, n_hid = 20, 6
+    vis_data = ModelData({"x": np.zeros(n_vis)}, np.zeros(n_vis), np.array([f"g{i % 4}" for i in range(n_vis)], dtype=object))
+    hid_steps = [Step({"x": np.zeros(n_hid)}, n_hid, np.arange(n_hid))]
+    src = f'''"""Continuous predictions in a discrete run."""
+import torch
+import torch.distributions as D
+{_SKIP_CHILD_DISCRETENESS_CHECKS}
+PARAMS = {{"mu": (-1.0, 1.0)}}
+
+def predict(params, context):
+    n = len(context["x"])
+    if {held_out_only} and n == {n_vis}:
+        return D.Poisson(torch.exp(params["mu"]).expand(n))
+    return D.Normal(params["mu"].expand(n), torch.ones(n, dtype=torch.float64))
+'''
+    res = run_job(
+        FitJob(
+            model_path=str(write_model(src, "skips_checks.py")),
+            contract="torch_distribution",
+            contract_options={"is_discrete": True},
+            family="torch_distribution",
+            fitter="torch_mle",
+            fitter_options={"n_starts": 1},
+            seed=0,
+            train=vis_data,
+            predict={"hidden": hid_steps},
+        ),
+        sandbox=True,
+    )
+    assert res["status"] == "model_failure", res
+    expected = HELD_OUT_FAILURE if held_out_only else "its predictions for the visible trials are invalid"
+    assert res["reason"].startswith(expected), res
+    assert "discrete" in res["detail"]
+
+
+@pytest.mark.slow
+def test_phase2_bounds_the_total_size_of_the_distributions_it_keeps(write_model):
+    """Each held-out step is under the per-reply element cap, but the harness
+    keeps every step's distributions until scoring, so their total is capped too."""
+    n_vis, n_hid, n_steps = 20, 6, 3
+    k = (2**22 // 2) // n_hid  # each step ~half of MAX_DIST_ELEMENTS (2**22)
+    vis_data = ModelData({"x": np.zeros(n_vis)}, np.zeros(n_vis), np.array([f"g{i % 4}" for i in range(n_vis)], dtype=object))
+    hid_steps = [Step({"x": np.zeros(n_hid)}, n_hid, np.arange(t * n_hid, (t + 1) * n_hid)) for t in range(n_steps)]
+    src = f'''"""A wide mixture on held-out steps."""
+import torch
+import torch.distributions as D
+
+PARAMS = {{"mu": (-1.0, 1.0)}}
+
+def predict(params, context):
+    n = len(context["x"])
+    if n == {n_vis}:
+        return D.Normal(params["mu"].expand(n), torch.ones(n, dtype=torch.float64))
+    k = {k}
+    comp = D.Normal(params["mu"].expand(n, 1), torch.ones(1, k, dtype=torch.float64))
+    return D.MixtureSameFamily(D.Categorical(logits=torch.zeros(k, dtype=torch.float64)), comp)
+'''
+    res = run_job(
+        FitJob(
+            model_path=str(write_model(src, "wide_steps.py")),
+            contract="torch_distribution",
+            contract_options={"is_discrete": False, "min_scale": 0.05},
+            family="torch_distribution",
+            fitter="torch_mle",
+            fitter_options={"n_starts": 1},
+            seed=0,
+            train=vis_data,
+            predict={"hidden": hid_steps},
+        ),
+        sandbox=True,
+    )
+    assert res["status"] == "model_failure" and res["reason"] == HELD_OUT_FAILURE, res
+    assert "elements" in res["detail"]
