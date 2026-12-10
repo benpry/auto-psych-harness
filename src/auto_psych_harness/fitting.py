@@ -311,7 +311,10 @@ class TorchMLEFitter:
             if not math.isfinite(val_f):
                 return NON_FINITE_PENALTY, np.zeros(len(names), dtype=np.float64)
             if nll.requires_grad:
-                (grad,) = torch.autograd.grad(nll, (t_vec,), allow_unused=True)
+                try:
+                    (grad,) = torch.autograd.grad(nll, (t_vec,), allow_unused=True)
+                except (ValueError, RuntimeError):
+                    return NON_FINITE_PENALTY, np.zeros(len(names), dtype=np.float64)
                 grad_arr = (
                     np.zeros(len(names), dtype=np.float64)
                     if grad is None

@@ -893,7 +893,10 @@ class TorchDistributionContract:
                             "log_prob must be differentiable with respect to PARAMS "
                             "(keep calculations in PyTorch tensors; do not detach or call .item())"
                         )
-                    grads = torch.autograd.grad(total, list(t_params.values()), allow_unused=True)
+                    try:
+                        grads = torch.autograd.grad(total, list(t_params.values()), allow_unused=True)
+                    except (ValueError, RuntimeError) as exc:
+                        raise ContractViolation(f"autograd gradient computation failed: {exc}") from None
                     for name_k, g in zip(t_params, grads):
                         if g is not None and not bool(torch.all(torch.isfinite(g.detach()))):
                             raise ContractViolation(f"autograd gradient for parameter {name_k!r} is not finite")
