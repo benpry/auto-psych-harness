@@ -558,3 +558,90 @@ print((resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit - base) / 2**20
     out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True).stdout.split()
     assert out[0] == "rejected"
     assert float(out[1]) < 50.0
+
+
+# -- The run fixes discreteness and the density bound -----------------------
+
+
+def test_contract_requires_is_discrete_and_a_density_bound_for_continuous_runs():
+    with pytest.raises(ValueError, match="is_discrete"):
+        get_contract("torch_distribution")
+    with pytest.raises(ValueError, match="is_discrete"):
+        get_contract("torch_distribution", is_discrete="yes")
+    with pytest.raises(ValueError, match="min_scale"):
+        get_contract("torch_distribution", is_discrete=False)
+    with pytest.raises(ValueError, match="allow_unbounded_density"):
+        get_contract("torch_distribution", is_discrete=False, allow_unbounded_density="yes")
+    with pytest.raises(ValueError, match="allow_unbounded_density"):
+        get_contract("torch_distribution", is_discrete=False, min_scale=0.05, allow_unbounded_density=True)
+
+    assert get_contract("torch_distribution", is_discrete=True).is_discrete is True
+    cont = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
+    assert (cont.is_discrete, cont.min_scale) == (False, 0.05)
+    opted_out = get_contract("torch_distribution", is_discrete=False, allow_unbounded_density=True)
+    assert opted_out.min_scale is None and opted_out.allow_unbounded_density is True
+
+
+def test_run_config_records_the_discreteness_and_density_opt_out(tmp_path):
+    import yaml
+
+    from auto_psych_harness.config import load_config
+
+    base = {
+        "schema_version": 1, "label": "exploratory", "run_dir": "runs/r", "task": "task.py",
+        "fitter": {"name": "torch_mle"}, "agent": {"backend": "stub"}, "rounds": 1, "slots": 1,
+    }
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump({**base, "contract": "torch_distribution"}))
+    with pytest.raises(ValueError, match="is_discrete"):
+        load_config(path)
+    path.write_text(yaml.safe_dump({**base, "contract": {
+        "name": "torch_distribution", "is_discrete": False, "allow_unbounded_density": True}}))
+    record = load_config(path).to_record()
+    assert record["contract_options"] == {"is_discrete": False, "allow_unbounded_density": True}
+
+
+_NORMAL_SRC = '''"""Normal around mu."""
+import torch
+import torch.distributions as D
+
+PARAMS = {"mu": (-1.0, 1.0)}
+
+def predict(params, context):
+    n = len(context["x"])
+    return D.Normal(params["mu"].expand(n), torch.full((n,), 0.5, dtype=torch.float64))
+'''
+
+_POISSON_SRC = '''"""Poisson with rate exp(mu)."""
+import torch
+import torch.distributions as D
+
+PARAMS = {"mu": (-1.0, 1.0)}
+
+def predict(params, context):
+    n = len(context["x"])
+    return D.Poisson(torch.exp(params["mu"]).expand(n))
+'''
+
+
+def test_the_runs_discreteness_is_enforced_on_the_generic_family(write_model):
+    data = ModelData({"x": np.zeros(4)}, np.array([0, 1, 0, 2], dtype=float), np.array(["g"] * 4, dtype=object))
+    generic = get_family("torch_distribution")
+    discrete = get_contract("torch_distribution", is_discrete=True)
+    continuous = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
+    discrete.validate(write_model(_POISSON_SRC, "pois.py"), data, generic)
+    continuous.validate(write_model(_NORMAL_SRC, "norm.py"), data, generic)
+    with pytest.raises(ContractViolation, match="discrete"):
+        discrete.validate(write_model(_NORMAL_SRC, "norm2.py"), data, generic)
+    with pytest.raises(ContractViolation, match="continuous"):
+        continuous.validate(write_model(_POISSON_SRC, "pois2.py"), data, generic)
+
+
+def test_a_family_that_contradicts_the_runs_discreteness_is_a_task_error(write_model):
+    from auto_psych_harness.errors import TaskError
+
+    data = ModelData({"x": np.zeros(4)}, np.array([0, 1, 0, 2], dtype=float), np.array(["g"] * 4, dtype=object))
+    with pytest.raises(TaskError, match="is_discrete"):
+        get_contract("torch_distribution", is_discrete=True).validate(
+            write_model(_POISSON_SRC, "pois.py"), data, TorchDistributionFamily(is_discrete=False)
+        )
