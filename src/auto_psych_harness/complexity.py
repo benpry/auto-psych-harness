@@ -210,70 +210,47 @@ def _declared_params_count(tree: ast.Module) -> int:
     return 0
 
 
-class _HandSetFinder(ast.NodeVisitor):
-    """Collect non-benign numeric literals outside top-level ``PARAMS``."""
-
-    def __init__(self) -> None:
-        self.found: list[tuple[int, float | int]] = []
-
-    def _record_if_flagged(self, lineno: int, value: int | float) -> None:
-        if (type(value), value) not in BENIGN_TYPED_LITERALS:
-            self.found.append((lineno, value))
-
-    def _visit_index_expr(self, node: ast.AST) -> None:
-        """Visit a subscript slice or ``range(...)`` arg allowing direct int literals."""
-        if _direct_int_literal(node) is not None:
-            return
-        if isinstance(node, ast.Slice):
-            for part in (node.lower, node.upper, node.step):
-                if part is not None:
-                    self._visit_index_expr(part)
-            return
-        if isinstance(node, ast.Tuple):
-            for elt in node.elts:
-                self._visit_index_expr(elt)
-            return
-        self.visit(node)
-
-    def visit_Subscript(self, node: ast.Subscript) -> None:
-        self.visit(node.value)
-        self._visit_index_expr(node.slice)
-
-    def visit_Call(self, node: ast.Call) -> None:
-        self.visit(node.func)
-        is_range = isinstance(node.func, ast.Name) and node.func.id == "range"
-        for arg in node.args:
-            if is_range and _direct_int_literal(arg) is not None:
-                continue
-            self.visit(arg)
-        for kw in node.keywords:
-            self.visit(kw)
-
-    def visit_UnaryOp(self, node: ast.UnaryOp) -> None:
-        if (
-            isinstance(node.op, (ast.USub, ast.UAdd))
-            and isinstance(node.operand, ast.Constant)
-            and _is_numeric_literal(node.operand.value)
-        ):
-            val = -node.operand.value if isinstance(node.op, ast.USub) else +node.operand.value
-            self._record_if_flagged(node.lineno, val)
-            return
-        self.generic_visit(node)
-
-    def visit_Constant(self, node: ast.Constant) -> None:
-        if _is_numeric_literal(node.value):
-            self._record_if_flagged(node.lineno, node.value)
-
-
 def find_hand_set_numbers(tree: ast.Module) -> list[tuple[int, float | int]]:
     """Return ``(lineno, value)`` for every non-benign numeric literal outside
-    top-level ``PARAMS``. See the module docstring for the exact allowlist."""
-    finder = _HandSetFinder()
-    for stmt in tree.body:
-        if _is_top_level_params_assign(stmt):
+    top-level ``PARAMS``, in source order. See the module docstring for the exact
+    allowlist. The walk is iterative, so no expression is too long for it."""
+    found: list[tuple[int, float | int]] = []
+
+    def record(lineno: int, value: int | float) -> None:
+        if (type(value), value) not in BENIGN_TYPED_LITERALS:
+            found.append((lineno, value))
+
+    # (node, index): ``index`` marks a subscript slice or a range() argument, where a
+    # direct integer literal is structural and allowed.
+    stack: list[tuple[ast.AST, bool]] = [
+        (stmt, False) for stmt in reversed(tree.body) if not _is_top_level_params_assign(stmt)]
+    while stack:
+        node, index = stack.pop()
+        children: list[tuple[ast.AST, bool]]
+        if index and _direct_int_literal(node) is not None:
             continue
-        finder.visit(stmt)
-    return finder.found
+        if index and isinstance(node, ast.Slice):
+            children = [(part, True) for part in (node.lower, node.upper, node.step) if part is not None]
+        elif index and isinstance(node, ast.Tuple):
+            children = [(elt, True) for elt in node.elts]
+        elif isinstance(node, ast.Subscript):
+            children = [(node.value, False), (node.slice, True)]
+        elif isinstance(node, ast.Call):
+            is_range = isinstance(node.func, ast.Name) and node.func.id == "range"
+            children = [(node.func, False), *((arg, is_range) for arg in node.args),
+                        *((kw, False) for kw in node.keywords)]
+        elif (isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd))
+              and isinstance(node.operand, ast.Constant) and _is_numeric_literal(node.operand.value)):
+            record(node.lineno, -node.operand.value if isinstance(node.op, ast.USub) else +node.operand.value)
+            continue
+        elif isinstance(node, ast.Constant):
+            if _is_numeric_literal(node.value):
+                record(node.lineno, node.value)
+            continue
+        else:
+            children = [(child, False) for child in ast.iter_child_nodes(node)]
+        stack.extend(reversed(children))
+    return found
 
 
 def measure_complexity(source: bytes | str, *, n_params: int | None = None) -> CodeComplexity:
@@ -296,6 +273,16 @@ def measure_complexity(source: bytes | str, *, n_params: int | None = None) -> C
         n_params=params_count,
         hand_set_numbers=hand_set,
     )
+
+
+def try_measure_complexity(source: bytes | str, *, n_params: int | None = None) -> CodeComplexity | None:
+    """``measure_complexity``, or ``None`` (complexity unknown) for code nested too deeply for
+    its recursive steps (``copy.deepcopy``, ``ast.unparse``), such as a sum of a few hundred
+    terms. Such code is still a valid model; only its complexity goes unrecorded."""
+    try:
+        return measure_complexity(source, n_params=n_params)
+    except (RecursionError, MemoryError):
+        return None
 
 
 def check_no_hand_set_numbers(source: bytes | str, filename: str = "model.py") -> None:

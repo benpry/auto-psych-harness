@@ -65,7 +65,7 @@ import numpy as np
 
 from auto_psych_harness.agents import AgentBackend, AgentCall, AgentOutcome, get_backend
 from auto_psych_harness.cache import FitCache, fit_cache_key
-from auto_psych_harness.complexity import CodeComplexity, check_no_hand_set_numbers, measure_complexity
+from auto_psych_harness.complexity import CodeComplexity, check_no_hand_set_numbers, try_measure_complexity
 from auto_psych_harness.config import RunConfig
 from auto_psych_harness.contracts import get_contract
 from auto_psych_harness.data import ModelData
@@ -340,7 +340,7 @@ class Run:
         except UnicodeDecodeError:
             text = None
         if text is not None and model_file.param_names is not None:
-            complexity = measure_complexity(text, n_params=len(model_file.param_names))
+            complexity = try_measure_complexity(text, n_params=len(model_file.param_names))
         if text is not None and self.cfg.no_hand_set_numbers and not entry_id.startswith(SEED_PREFIX):
             try:
                 check_no_hand_set_numbers(text, model_file.name)

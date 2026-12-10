@@ -182,7 +182,7 @@ def status(run_dir: Path | None = None, config: Path | None = None) -> int:
 
 def report(run_dir: Path | None = None, config: Path | None = None) -> int:
     """Print a Markdown report of a run: provenance, the ranked zoo with its
-    complexity (``n_params``, ``ast_nodes``, hand-set numbers), the leader,
+    complexity (``n_params``, ``ast_nodes``, hand-set numbers; ``-`` where unknown), the leader,
     lockbox scores (once scored), every rejection with its reason, and spend.
     Reads the run directory only; writes nothing.
 
@@ -209,8 +209,9 @@ def report(run_dir: Path | None = None, config: Path | None = None) -> int:
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for row in s["ranking"]:
+        cx = s["complexities"].get(row.entry_id)  # None: too deeply nested to measure
         lines.append(f"| `{row.entry_id}` | {row.score:.2f} | {row.gap:.2f} | {row.gap_se:.2f} | {row.n_params} "
-                     f"| {row.ast_nodes} | {len(s['complexities'][row.entry_id].hand_set_numbers)} |")
+                     f"| {'-' if cx is None else cx.ast_nodes} | {'-' if cx is None else len(cx.hand_set_numbers)} |")
     lines += ["", "## Lockbox", ""]
     if s["lockbox"] is None:
         lines.append("Not scored yet.")
