@@ -1,5 +1,6 @@
 """The critic stage in the loop: the toy run with the critic on, held-out integrity, and resume."""
 
+import shutil
 from dataclasses import replace
 
 import numpy as np
@@ -226,6 +227,31 @@ def test_a_critic_that_writes_too_many_statistics_fails_for_the_round(cfg, tmp_p
     run(cfg, backend=stub(cfg, **{"round_001/critic": stats}))
     record = critic_record(cfg, 1)
     assert record["status"] == "failed" and "13" in record["reason"]
+    assert MISFITS not in prompt(cfg, "round_001/slot_0")
+
+
+class RemovesItsWorkspace:
+    """A critic agent that writes its statistics and then deletes its own workspace."""
+
+    name = "removes-workspace"
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def run(self, call):
+        outcome = self.inner.run(call)
+        if call.call_id == "round_001/critic":
+            shutil.rmtree(call.workspace)
+        return outcome
+
+
+def test_a_critic_that_removes_its_workspace_fails_for_the_round_at_once(cfg):
+    summary = run(cfg, backend=RemovesItsWorkspace(stub(cfg)))   # no crash, no resume needed
+    assert summary["selected"] == "round_001__slot_0"
+    record = critic_record(cfg, 1)
+    assert record["status"] == "failed" and record["attempts"] == 1
+    assert "not a directory" in record["reason"]
+    assert not (cfg.run_dir / "rounds/round_001/critic/evaluating.json").exists()
     assert MISFITS not in prompt(cfg, "round_001/slot_0")
 
 

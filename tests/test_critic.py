@@ -288,6 +288,15 @@ class TestHashesAndFreshness:
         with pytest.raises(ValueError, match="missing values"):
             evaluate_statistics(tmp_path, bad_df, rep_dfs, group_column="group_id", n_bootstrap=20)
 
+    def test_a_stat_dir_that_is_not_a_directory_is_the_critics_contract_violation(self, tmp_path: Path):
+        # The critic agent writes the stat dir, so its absence is the agent's doing, not the harness's.
+        human_df, rep_dfs = _sample_data(n_groups=6, n_replicates=45, seed=2)
+        a_file = tmp_path / "a_file"
+        a_file.write_text("not a directory\n", encoding="utf-8")
+        for stat_dir in (tmp_path / "removed", a_file):
+            with pytest.raises(ContractViolation, match="not a directory"):
+                evaluate_statistics(stat_dir, human_df, rep_dfs, group_column="group_id", n_bootstrap=20)
+
     def test_hash_statistics_and_verify_freshness(self, tmp_path: Path):
         (tmp_path / "stat_a.py").write_text("DESCRIPTION = 'a'\n", encoding="utf-8")
         (tmp_path / "stat_b.py").write_text("DESCRIPTION = 'b'\n", encoding="utf-8")
