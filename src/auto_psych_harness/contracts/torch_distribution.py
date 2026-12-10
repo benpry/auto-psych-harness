@@ -839,13 +839,21 @@ class TorchDistributionContract:
         return declared_params(tree, filename)
 
     def prompt_fragment(self, family: Any) -> str:
+        """The contract for the agent prompt, stating the run's discreteness and ``min_scale``."""
         text = files("auto_psych_harness.contracts").joinpath("torch_distribution.md").read_text(encoding="utf-8")
         eff_min_scale = resolve_min_scale(self.min_scale, getattr(family, "min_scale", None))
-        min_scale_clause = (
-            f"Every `Normal` scale must be at least `{eff_min_scale:g}`."
-            if eff_min_scale is not None
-            else "Keep continuous scales well-conditioned and strictly positive."
-        )
+        if self.is_discrete:
+            run_clause = (
+                "This run is discrete: every model must return a discrete distribution "
+                "(`Categorical`, `Poisson` or `NegativeBinomial`, alone or composed)."
+            )
+        else:
+            run_clause = (
+                "This run is continuous: every model must return a continuous distribution "
+                "(`Normal`, alone or composed), and "
+                + (f"every `Normal` scale must be at least `{eff_min_scale:g}`." if eff_min_scale is not None
+                   else "there is no minimum scale.")
+            )
         event_shape = getattr(family, "event_shape", None)
         event_shape_clause = (
             f"The distribution's `event_shape` must be `{event_shape}`."
@@ -854,7 +862,7 @@ class TorchDistributionContract:
         )
         return Template(text).substitute(
             prediction=family.prediction_description,
-            min_scale_clause=min_scale_clause,
+            run_clause=run_clause,
             event_shape_clause=event_shape_clause,
         )
 
