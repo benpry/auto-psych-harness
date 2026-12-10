@@ -53,9 +53,10 @@ from auto_psych_harness.errors import ContractViolation, ModelFailure, TaskError
 MAX_DIST_DEPTH = 8
 MAX_TENSOR_NDIM = 8
 # Most elements the broadcast parameters of one call's distributions may span
-# (2**25 float64 values, 256 MiB), checked from the wire shapes before any
-# distribution is built; a small payload must not inflate in the harness.
-MAX_DIST_ELEMENTS = 2**25
+# (2**22 float64 values, 32 MiB; log_prob's temporaries are a few times that),
+# checked from the wire shapes before any distribution is built, so a small
+# payload cannot inflate in the harness. Phase 2 caps all its steps together.
+MAX_DIST_ELEMENTS = 2**22
 _MAX_WIRE_DIM = 2**31 - 1
 _MIN_SCALE_REL_TOL = 1e-12
 
@@ -525,6 +526,11 @@ def _spec_shapes(spec: Mapping[str, Any]) -> tuple[tuple[int, ...], tuple[int, .
     return batch, (), math.prod(batch)
 
 
+def spec_elements(specs: Sequence[Mapping[str, Any]]) -> int:
+    """The broadcast size of specs that ``deserialize_distributions`` accepted."""
+    return sum(_spec_shapes(spec)[2] for spec in specs)
+
+
 def _reconstruct_one(
     spec: Mapping[str, Any],
     buf: np.ndarray,
@@ -576,6 +582,7 @@ def deserialize_distributions(
     min_scale: float | None,
     expected_is_discrete: bool | None = None,
     max_depth: int = MAX_DIST_DEPTH,
+    max_elements: int = MAX_DIST_ELEMENTS,
 ) -> tuple[list[Any], bool]:
     """Validate JSON wire specs and raw ``float64`` bytes, reconstruct genuine
     allowlisted ``torch.distributions.Distribution`` objects with
@@ -584,7 +591,7 @@ def deserialize_distributions(
 
     Every spec's batch and event shapes are computed from its tensor shapes
     and checked, and the broadcast size of all specs together is capped at
-    ``MAX_DIST_ELEMENTS``, before any distribution is constructed."""
+    ``max_elements``, before any distribution is constructed."""
     torch = _require_torch("torch_distribution")
     if not isinstance(specs, (list, tuple)) or len(specs) < 1:
         raise ContractViolation("expected at least one distribution spec")
@@ -607,10 +614,8 @@ def deserialize_distributions(
         elif event != tuple(event_shape_seen):
             raise ContractViolation(f"expected distribution event_shape {tuple(event_shape_seen)}; got {event}")
         elements += spec_elements
-        if elements > MAX_DIST_ELEMENTS:
-            raise ContractViolation(
-                f"the distributions broadcast to more than {MAX_DIST_ELEMENTS} elements"
-            )
+        if elements > max_elements:
+            raise ContractViolation(f"the distributions broadcast to more than {max_elements} elements")
     cls_to_name, name_to_cls = _allowlisted_classes(torch)
     dists: list[Any] = []
     is_discrete_seen: bool | None = expected_is_discrete

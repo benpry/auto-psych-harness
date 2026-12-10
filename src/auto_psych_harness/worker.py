@@ -507,10 +507,17 @@ def _held_out_distributions(
     """Phase 2 for ``torch_distribution``: reveal steps one at a time,
     deserialize and validate each step's allowlisted distributions (exactly
     one spec per draw, shapes, ``min_scale``, discrete/continuous
-    consistency) in the harness before revealing the next step."""
-    from auto_psych_harness.contracts.torch_distribution import deserialize_distributions
+    consistency) in the harness before revealing the next step. The
+    distributions of all steps together may span at most
+    ``MAX_DIST_ELEMENTS`` broadcast elements."""
+    from auto_psych_harness.contracts.torch_distribution import (
+        MAX_DIST_ELEMENTS,
+        deserialize_distributions,
+        spec_elements,
+    )
 
     distributions: dict[str, list[tuple[np.ndarray, list[Any]]]] = {}
+    kept_elements = 0  # every step's distributions are kept until scoring: cap them together
     spec_cap = DIST_SPEC_CAP_PER_DRAW * n_draws
     expected_event = expected_event_shape
     for split, steps in job.predict.items():
@@ -549,9 +556,11 @@ def _held_out_distributions(
                     expected_event_shape=expected_event,
                     min_scale=min_scale,
                     expected_is_discrete=expected_is_discrete,
+                    max_elements=MAX_DIST_ELEMENTS - kept_elements,
                 )
             except ContractViolation as exc:
                 return f"phase 2, {split} step {t}: {exc}"
+            kept_elements += spec_elements(spec_obj["specs"])
             if step_is_discrete != expected_is_discrete:
                 return f"phase 2, {split} step {t}: distribution discreteness changed between visible and held-out"
             split_dists.append((step.index, dists))
