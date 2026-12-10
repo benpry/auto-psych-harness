@@ -487,3 +487,74 @@ def test_classes_outside_the_trimmed_allowlist_are_rejected(name):
     wrapped = {"type": "Independent", "base_distribution": spec, "reinterpreted_batch_ndims": 0}
     with pytest.raises(ContractViolation, match="allowlist"):
         deserialize_distribution(wrapped, b"\x00" * 24, expected_batch=3, expected_event_shape=(), min_scale=None)
+
+
+# -- Shapes are checked before anything is constructed ----------------------
+
+
+def _outer_normal_spec(rows: int, cols: int) -> tuple[dict, bytes]:
+    """A ``Normal`` whose ``loc`` is ``[rows, 1]`` and ``scale`` ``[1, cols]``:
+    ``rows + cols`` floats on the wire that broadcast to ``rows * cols``."""
+    spec = {"type": "Normal", "tensors": {
+        "loc": {"shape": [rows, 1], "offset": 0, "length": rows},
+        "scale": {"shape": [1, cols], "offset": rows, "length": cols},
+    }}
+    return spec, np.ones(rows + cols).astype("<f8").tobytes()
+
+
+def test_broadcast_shape_mismatch_is_rejected_before_any_distribution_is_constructed(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("a distribution was constructed before its shapes were checked")
+
+    monkeypatch.setattr(D, "Normal", boom)
+    spec, raw = _outer_normal_spec(50, 50)
+    with pytest.raises(ContractViolation, match="batch_shape"):
+        deserialize_distribution(spec, raw, expected_batch=50, expected_event_shape=(), min_scale=0.05)
+    wrapped = {"type": "Independent", "base_distribution": spec, "reinterpreted_batch_ndims": 1}
+    with pytest.raises(ContractViolation, match="event_shape"):
+        deserialize_distribution(wrapped, raw, expected_batch=50, expected_event_shape=(), min_scale=0.05)
+
+
+def test_mixture_that_broadcasts_past_the_element_cap_is_rejected():
+    from auto_psych_harness.contracts.torch_distribution import MAX_DIST_ELEMENTS
+
+    n, k = 1000, MAX_DIST_ELEMENTS // 1000 + 1
+    comp, comp_raw = _outer_normal_spec(n, k)
+    mix = {"type": "Categorical", "tensors": {"logits": {"shape": [1, k], "offset": 0, "length": k}}}
+    comp["tensors"]["loc"]["offset"] += k
+    comp["tensors"]["scale"]["offset"] += k
+    spec = {"type": "MixtureSameFamily", "mixture_distribution": mix, "component_distribution": comp}
+    raw = np.zeros(k).astype("<f8").tobytes() + comp_raw
+    with pytest.raises(ContractViolation, match="elements"):
+        deserialize_distribution(spec, raw, expected_batch=n, expected_event_shape=(), min_scale=0.05)
+
+
+@pytest.mark.slow
+def test_hostile_broadcast_payload_is_rejected_with_bounded_memory():
+    """A 256 KB payload that broadcasts to 16000 x 16000 used ~500 MB in the
+    harness before shapes were checked up front."""
+    import subprocess
+
+    script = r'''
+import resource, sys
+import numpy as np
+import torch
+from auto_psych_harness.contracts.torch_distribution import deserialize_distributions
+from auto_psych_harness.errors import ContractViolation
+N = 16000
+specs = [{"type": "Normal", "tensors": {
+    "loc": {"shape": [N, 1], "offset": 0, "length": N},
+    "scale": {"shape": [1, N], "offset": N, "length": N}}}]
+raw = np.ones(2 * N).astype("<f8").tobytes()
+unit = 1 if sys.platform == "darwin" else 1024
+base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+try:
+    deserialize_distributions(specs, raw, expected_batch=N, expected_event_shape=(), min_scale=0.05)
+    print("accepted")
+except ContractViolation:
+    print("rejected")
+print((resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit - base) / 2**20)
+'''
+    out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True).stdout.split()
+    assert out[0] == "rejected"
+    assert float(out[1]) < 50.0
