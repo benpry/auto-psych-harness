@@ -338,7 +338,7 @@ prices:                     # USD per 1M tokens for models not in MODEL_PRICES (
 selection_rule: best        # or one_se: within parsimony_k SEs of the best, fewest n_params, then ast_nodes
 parsimony_k: 1.0            # (> 0) the one_se rule's width, in clustered SEs of the gap
 no_hand_set_numbers: false  # reject agents' models with hand-set float literals outside PARAMS (complexity.py)
-fit_cache: true             # reuse a trusted fit of the same bytes, data, split and options (fit_cache/)
+fit_cache: true             # reuse a trusted fit of the same bytes, data, split, options, seed and task code (fit_cache/)
 parallel_slots: true        # a round's slots run concurrently on a start-of-round snapshot; admission stays in slot order
 ```
 
@@ -372,7 +372,7 @@ entries after the best in rotation by round.
   final/selection.json      the model chosen on the hidden split, written before the lockbox
   final/lockbox/            one record per entry as it is scored; a marker while its job runs
   final/lockbox.json        every entry's lockbox score; written once
-  fit_cache/<sha256>.json   trusted fits and lockbox scores, keyed by content (with fit_cache: true)
+  fit_cache/<sha256>.json   trusted hidden-split fits, keyed by content (with fit_cache: true)
 ```
 
 - Every JSON record carries `schema_version: 1`; readers refuse other versions. Writes are

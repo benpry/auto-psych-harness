@@ -193,6 +193,8 @@ class Run:
         self.task_code = copy_task_code(cfg.task, Path(tempfile.mkdtemp(prefix="aph-task-code-")),
                                         family=self.task.family)
         weakref.finalize(self, shutil.rmtree, self.task_code.dir, True)
+        self.task_code_hashes = {f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+                                 for f in sorted(self.task_code.dir.iterdir())}
         self.contract = get_contract(cfg.contract, **cfg.contract_options)
         self.family = get_family(self.task.family)
         self.predictive_draws = get_fitter(cfg.fitter.name, **cfg.fitter.options).predictive_draws
@@ -267,8 +269,7 @@ class Run:
                 "harness_version": version("auto-psych-harness"),
                 "spend": self.spend.summary(),
                 "agent_network": self.agent_network,
-                "task_code": {f.name: hashlib.sha256(f.read_bytes()).hexdigest()
-                              for f in sorted(self.task_code.dir.iterdir())},
+                "task_code": self.task_code_hashes,
             })
 
     def _check_responses(self, rows: dict) -> None:
@@ -368,7 +369,7 @@ class Run:
                 fitter=self.cfg.fitter.name,
                 fitter_options=self.cfg.fitter.options,
                 seed=seed,
-                split_mode="eval",
+                task_code=self.task_code_hashes,
             )
             cached = self.cache.get(cache_key)
 
@@ -926,26 +927,7 @@ class Run:
         return scores
 
     def _lockbox_score(self, entry) -> dict:
-        draws = entry.fit().draws
-        cache_key: str | None = None
-        if self.cache is not None:
-            cache_key = fit_cache_key(
-                model_source=entry.model_path.read_bytes(),
-                data_hash=self.data_hash,
-                split_json_hash=self.split_json_hash,
-                contract=self.contract.name,
-                contract_options=self.cfg.contract_options,
-                family=self.task.family,
-                fitter=self.cfg.fitter.name,
-                fitter_options=self.cfg.fitter.options,
-                seed=derived_seed(self.cfg.split.seed, entry.entry_id),
-                split_mode="lockbox",
-                draws=draws,
-            )
-            cached_score = self.cache.get_lockbox(cache_key)
-            if cached_score is not None:
-                return {"score": cached_score, "error": None}
-        result = self._run_job(entry.model_path.resolve(), entry.entry_id, "lockbox", draws=draws)
+        result = self._run_job(entry.model_path.resolve(), entry.entry_id, "lockbox", draws=entry.fit().draws)
         if result["status"] == "model_failure":
             return {"score": None, "error": result["reason"]}
         try:
@@ -954,8 +936,6 @@ class Run:
             return {"score": None, "error": "its predictions for lockbox trials are invalid"}
         if not math.isfinite(score):
             return {"score": None, "error": "the lockbox log-likelihood is not finite"}
-        if self.cache is not None and cache_key is not None:
-            self.cache.put_lockbox(cache_key, score)
         return {"score": score, "error": None}
 
 def run(cfg: RunConfig, backend: AgentBackend | None = None) -> dict[str, Any]:

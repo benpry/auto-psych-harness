@@ -3,8 +3,9 @@
 Entries live in ``<run_dir>/fit_cache/<sha256>.json`` (written atomically via
 :func:`auto_psych_harness.records.write_json` with ``schema_version: 1``). Each
 key is the SHA-256 of the model source bytes, data hash, split assignment hash,
-contract and options, family, fitter and options, fit seed, and split mode
-(``"eval"`` or ``"lockbox"``).
+contract and options, family, fitter and options, fit seed, and the hashes of the
+copied task code (whose contexts the model sees). Lockbox scores are not cached:
+``final/lockbox/`` already records each entry's score once.
 
 Only successful, converged, trusted, finite fits are ever cached. Failures and
 untrusted fits are never cached, and the loop runs admission gates
@@ -20,14 +21,13 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 import numpy as np
 
 from auto_psych_harness.fitting import FitResult
 from auto_psych_harness.records import read_json, write_json
 
-SPLIT_MODES = ("eval", "lockbox")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -50,12 +50,10 @@ def fit_cache_key(
     fitter: str,
     fitter_options: Mapping[str, Any],
     seed: int,
-    split_mode: str = "eval",
-    draws: Mapping[str, Sequence[float]] | None = None,
+    task_code: Mapping[str, str],
 ) -> str:
-    """Compute the SHA-256 content key for one model evaluation or lockbox job."""
-    if split_mode not in SPLIT_MODES:
-        raise ValueError(f"split_mode must be one of {SPLIT_MODES}; got {split_mode!r}")
+    """Compute the SHA-256 content key for one model evaluation. ``task_code`` maps each
+    copied task-code file's name to its SHA-256."""
     payload: dict[str, Any] = {
         "model_source_sha256": hashlib.sha256(model_source).hexdigest(),
         "data_hash": data_hash,
@@ -66,10 +64,8 @@ def fit_cache_key(
         "fitter": fitter,
         "fitter_options": dict(fitter_options),
         "seed": int(seed),
-        "split_mode": split_mode,
+        "task_code": dict(task_code),
     }
-    if draws is not None:
-        payload["draws"] = {k: [float(x) for x in v] for k, v in sorted(draws.items())}
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -118,33 +114,6 @@ class FitCache:
         path = self._entry_path(key)
         write_json(
             path,
-            {
-                "split_mode": "eval",
-                "fit": fit.to_record(),
-                "draws": fit.draws,
-                "is_discrete": bool(is_discrete),
-            },
+            {"fit": fit.to_record(), "is_discrete": bool(is_discrete)},
         )
-        return True
-
-    def get_lockbox(self, key: str) -> float | None:
-        """Return a cached finite lockbox score for ``key``, or ``None`` on miss or corruption."""
-        path = self._entry_path(key)
-        if not path.exists():
-            return None
-        try:
-            record = read_json(path)
-            if record.get("split_mode") != "lockbox":
-                return None
-            score = float(record["score"])
-            return score if math.isfinite(score) else None
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
-
-    def put_lockbox(self, key: str, score: float) -> bool:
-        """Store a finite lockbox score atomically. Returns ``False`` if non-finite."""
-        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
-            return False
-        path = self._entry_path(key)
-        write_json(path, {"split_mode": "lockbox", "score": float(score)})
         return True
