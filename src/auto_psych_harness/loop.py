@@ -257,9 +257,23 @@ class Run:
             sandbox=self.cfg.sandbox, blocked_paths=(self.cfg.task.parent, self.dir), task_code=self.task_code)
 
     def _held_out_loglik(self, result: dict, split: str) -> np.ndarray:
-        """Score the worker's predictions for ``split`` here, where the
-        responses are: each trial's log posterior predictive over the job's
-        draws, the same way for hidden and lockbox trials."""
+        """Score the worker's predictions (or reconstructed distributions) for
+        ``split`` here, where the responses are: each trial's log posterior
+        predictive over the job's draws, the same way for hidden and lockbox
+        trials."""
+        if "distributions" in result:
+            from auto_psych_harness.contracts.torch_distribution import log_posterior_predictive_torch
+
+            y_raw = self.data[split].y
+            y_arr = (
+                self.family.stack_responses(y_raw)
+                if hasattr(self.family, "stack_responses")
+                else np.asarray(y_raw, dtype=np.float64)
+            )
+            pointwise = np.empty(len(y_arr), dtype=np.float64)
+            for step_index, dists in result["distributions"][split]:
+                pointwise[step_index] = log_posterior_predictive_torch(dists, y_arr[step_index])
+            return pointwise
         return log_posterior_predictive(self.family, self.data[split].y, result["predictions"][split],
                                         result["sizes"][split], result["draws"])
 
@@ -287,7 +301,10 @@ class Run:
             pointwise = self._held_out_loglik(result, "hidden")
         except ContractViolation as exc:
             return Evaluation(False, "its predictions for held-out trials are invalid", hypothesis, detail=str(exc))
-        trusted, why, detail = assess(result["train_loglik"], result["converged"], result["note"], pointwise)
+        is_discrete = bool(result.get("is_discrete", getattr(self.family, "is_discrete", True)))
+        trusted, why, detail = assess(
+            result["train_loglik"], result["converged"], result["note"], pointwise, is_discrete=is_discrete
+        )
         hidden = self.data["hidden"]
         fit = FitResult(
             params={k: float(v) for k, v in result["params"].items()},

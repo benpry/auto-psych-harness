@@ -15,22 +15,28 @@ handshake must finish within ``START_TIMEOUT_S``, or the harness raises
   responses. It validates the model, fits it (or takes given draws) and
   predicts the visible rows once for each of the fitter's
   ``predictive_draws`` S draws of the parameters (one for MLE). It replies
-  in JSON: parameters, their S draws, convergence, the fitter's note and the
-  visible predictions (S rows, flattened), or the model's error. This is the
-  only phase whose text may reach agents. The harness computes the in-sample
-  log-likelihood from the visible predictions and responses, so the model
-  cannot forge it.
+  with two frames: first a compact JSON metadata frame (parameters, their S
+  draws, convergence, the fitter's note, plus ``visible_specs`` for
+  ``torch_distribution``), or the model's error; immediately followed (on
+  ``status == "ok"``) by a raw little-endian ``float64`` binary tensor frame
+  (S rows of visible predictions for ``predictive``, or the contiguous
+  distribution parameter buffer for ``torch_distribution``). This is the only
+  phase whose text may reach agents. The harness scores visible predictions
+  itself, so the model cannot forge ``train_loglik``.
 - **Phase 2 (held out), step by step.** Only after phase 1's reply does the
   harness reveal held-out trials, in the causal order of
   ``task.reveal_steps``: at step t it sends the context of every held-out
   group's t-th trial, which the task built from the responses of steps
-  before t, and nothing else. The child replies with numbers only: one byte
-  ``1`` and then exactly S times the little-endian float64 values the
-  family's ``prediction_sizes`` asks for, draw after draw (the harness
-  computes the sizes from the context; one per trial for ``bernoulli``). Only then does the harness send
+  before t, and nothing else. For ``predictive``, the child replies with
+  ``b"\x01"`` and exactly S times the little-endian float64 values the
+  family's ``prediction_sizes`` asks for; for ``torch_distribution``, it
+  replies with ``b"\x01"``, a 4-byte uint32 JSON spec length, the UTF-8 JSON
+  spec tree, and the contiguous little-endian float64 parameter buffer (or
+  ``b"\x00"`` on failure). Only after validating step t does the harness send
   step t + 1, whose contexts may hold step t's responses. Anything else (an
-  error, a wrong size, death, the time limit) rejects the candidate with the
-  fixed reason ``HELD_OUT_FAILURE``.
+  error, a wrong size, an allowlist or ``min_scale`` violation, death, the
+  time limit) rejects the candidate with the fixed reason
+  ``HELD_OUT_FAILURE``.
 
 **Attribution follows a handshake.** Before any model code is imported, the
 child starts its own process group, starts a thread that kills it if the
@@ -81,14 +87,22 @@ HELD_OUT_FAILURE = "the model failed while predicting held-out trials"
 INVALID_RESULT = "the model's worker returned an invalid result"
 START_TIMEOUT_S = 120.0   # starting the worker and its handshake, together
 TEXT_LIMIT = 2**15            # characters of a reason, detail or note the child sends
-FIT_REPLY_BASE_BYTES = 2**18  # room in a phase-1 reply for everything but the numbers
+FIT_REPLY_BASE_BYTES = 2**18  # room in a phase-1 JSON metadata frame for everything but the numbers
 BYTES_PER_NUMBER = 40         # a JSON float and its separator, with room to spare
+DIST_SPEC_CAP_PER_DRAW = 64 * 2**10   # 64 KiB JSON distribution spec tree per draw
+DIST_BINARY_MIN_CAP = 64 * 2**20      # 64 MiB minimum binary distribution buffer cap
+DIST_BINARY_MAX_CAP = 512 * 2**20     # 512 MiB hard ceiling on binary distribution buffers
 
 
 def fit_reply_cap(n_numbers: int) -> int:
-    """The most bytes a phase-1 reply may announce, for ``n_numbers`` numbers
-    (the visible predictions and the parameters, at every draw)."""
+    """The most bytes a phase-1 JSON metadata frame may announce, for
+    ``n_numbers`` numbers (parameters at every draw)."""
     return FIT_REPLY_BASE_BYTES + BYTES_PER_NUMBER * n_numbers
+
+
+def dist_binary_cap(n_draws: int, n_trials: int) -> int:
+    """Generous byte cap for a serialized ``torch_distribution`` float64 buffer."""
+    return min(DIST_BINARY_MAX_CAP, max(DIST_BINARY_MIN_CAP, 8 * n_draws * max(n_trials, 1) * 4096))
 
 
 def _clip(text: str) -> str:
@@ -126,11 +140,14 @@ def _plugins(job: FitJob) -> tuple:
     )
 
 
-def fit_visible(job: FitJob, contract: Any, family: Any, fitter: Any) -> tuple[dict, Any, dict | None]:
+def fit_visible(
+    job: FitJob, contract: Any, family: Any, fitter: Any
+) -> tuple[dict, bytes | None, Any, list[dict] | None]:
     """Phase 1, in the child after the handshake: validate, fit (or take
     ``job.draws``) and predict the visible rows at each draw. Returns the
-    reply and, if it succeeded, the model and the parameters of each draw
-    for phase 2."""
+    JSON metadata reply, the raw float64 binary frame (``None`` on failure),
+    and—if it succeeded—the model and the parameters of each draw for
+    phase 2."""
     path = Path(job.model_path)
     try:
         model = contract.validate(path, job.train, family)
@@ -142,15 +159,35 @@ def fit_visible(job: FitJob, contract: Any, family: Any, fitter: Any) -> tuple[d
             draws, converged, note = job.draws, True, ""
             params = {k: float(np.mean(v)) for k, v in draws.items()}
         at = [{k: float(v[s]) for k, v in draws.items()} for s in range(fitter.predictive_draws)]
-        visible = predict_draws(model, at, fitter, job.train.context, len(job.train))
+        if contract.name == "torch_distribution":
+            from auto_psych_harness.contracts.torch_distribution import serialize_distributions
+
+            dists = [fitter.predict(model, p, job.train.context, len(job.train)) for p in at]
+            specs, visible_bytes = serialize_distributions(dists)
+            reply: dict[str, Any] = {
+                "status": "ok",
+                "params": params,
+                "draws": {k: [float(x) for x in v] for k, v in draws.items()},
+                "converged": converged,
+                "note": _clip(note),
+                "visible_specs": specs,
+            }
+        else:
+            visible = predict_draws(model, at, fitter, job.train.context, len(job.train))
+            visible_bytes = np.ascontiguousarray(visible, dtype="<f8").tobytes()
+            reply = {
+                "status": "ok",
+                "params": params,
+                "draws": {k: [float(x) for x in v] for k, v in draws.items()},
+                "converged": converged,
+                "note": _clip(note),
+            }
     except BaseException as exc:  # noqa: BLE001  (model code may raise anything)
         reason = model_failure_reason(exc, path)
         if reason is None:
-            return {"status": "error", "detail": _clip(traceback.format_exc())}, None, None
-        return _failure(_clip(reason), _clip(reason), type(exc).__name__), None, None
-    reply = {"status": "ok", "params": params, "draws": {k: [float(x) for x in v] for k, v in draws.items()},
-             "converged": converged, "note": _clip(note), "visible": visible.ravel()}
-    return reply, model, at
+            return {"status": "error", "detail": _clip(traceback.format_exc())}, None, None, None
+        return _failure(_clip(reason), _clip(reason), type(exc).__name__), None, None, None
+    return reply, visible_bytes, model, at
 
 
 def predict_draws(model: Any, at: list[dict], fitter: Any, context: Any, n: int) -> np.ndarray:
@@ -167,6 +204,21 @@ def predict_step(model: Any, at: list[dict], fitter: Any, context: Any, n: int) 
     try:
         prediction = predict_draws(model, at, fitter, context, n)
         return b"\x01" + prediction.tobytes() if prediction.ndim == 2 else b"\x00"
+    except BaseException:  # noqa: BLE001
+        return b"\x00"
+
+
+def predict_distribution_step(model: Any, at: list[dict], fitter: Any, context: Any, n: int) -> bytes:
+    """One phase-2 step for ``torch_distribution``: ``b"\\x01"`` + 4-byte
+    uint32 JSON spec length + UTF-8 JSON spec + raw little-endian float64
+    buffer, or ``b"\\x00"`` if anything fails."""
+    try:
+        from auto_psych_harness.contracts.torch_distribution import serialize_distributions
+
+        dists = [fitter.predict(model, params, context, n) for params in at]
+        specs, raw_bytes = serialize_distributions(dists)
+        spec_bytes = json.dumps({"specs": specs}).encode("utf-8")
+        return b"\x01" + struct.pack("!I", len(spec_bytes)) + spec_bytes + raw_bytes
     except BaseException:  # noqa: BLE001
         return b"\x00"
 
@@ -204,16 +256,23 @@ def _child_main(job: FitJob, conn: Connection, alive: Connection, held_out: Conn
     conn.send_bytes(json.dumps({"handshake": "ready"}).encode())
     # Model code runs from here on.
     model = None
+    visible_bytes: bytes | None = None
     try:
-        reply, model, at = fit_visible(job, *plugins)
+        reply, visible_bytes, model, at = fit_visible(job, *plugins)
         payload = json.dumps(reply, default=_plain)
     except BaseException:  # noqa: BLE001
-        model, payload = None, json.dumps({"status": "error", "detail": _clip(traceback.format_exc())})
+        model, visible_bytes = None, None
+        payload = json.dumps({"status": "error", "detail": _clip(traceback.format_exc())})
     conn.send_bytes(payload.encode("utf-8"))
-    if model is None:
+    if model is None or visible_bytes is None or at is None:
         return
+    conn.send_bytes(visible_bytes)
+    is_dist = plugins[0].name == "torch_distribution"
     while (step := load_pickle(held_out.recv_bytes(), code)) is not None:
-        conn.send_bytes(predict_step(model, at, plugins[2], *step))
+        if is_dist:
+            conn.send_bytes(predict_distribution_step(model, at, plugins[2], *step))
+        else:
+            conn.send_bytes(predict_step(model, at, plugins[2], *step))
     conn.close()
 
 
@@ -255,13 +314,19 @@ def _real(value: Any, finite: bool = True) -> bool:
     return math.isfinite(value) or not finite
 
 
-def _well_formed(result: Any, n_numbers: int, param_names: tuple[str, ...] | None, n_draws: int) -> bool:
-    """The exact shape of a phase-1 reply. A success has exactly ``status``,
-    ``params`` (the model's declared parameter names plus the family's
-    nuisance parameters, with no collisions, each a finite float), ``draws``
-    (the same names, each a list of ``n_draws`` finite floats),
-    ``converged``, ``note`` and ``visible`` (``n_numbers`` floats: the
-    visible predictions at each draw, flat)."""
+def _well_formed(
+    result: Any,
+    param_names: tuple[str, ...] | None,
+    n_draws: int,
+    *,
+    is_distribution: bool = False,
+) -> bool:
+    """The exact shape of a phase-1 JSON metadata frame. A success has
+    exactly ``status``, ``params`` (the model's declared parameter names plus
+    the family's nuisance parameters, with no collisions, each a finite float),
+    ``draws`` (the same names, each a list of ``n_draws`` finite floats),
+    ``converged``, ``note``, and (for ``torch_distribution``)
+    ``visible_specs``. Visible float64 numbers follow in Frame 2."""
     if not isinstance(result, dict):
         return False
     status = result.get("status")
@@ -270,9 +335,12 @@ def _well_formed(result: Any, n_numbers: int, param_names: tuple[str, ...] | Non
     if status == "model_failure":
         return (isinstance(result.get("reason"), str) and isinstance(result.get("detail"), str)
                 and isinstance(result.get("error_type"), (str, type(None))))
-    params, draws, visible = result.get("params"), result.get("draws"), result.get("visible")
+    expected_keys = {"status", "params", "draws", "converged", "note"}
+    if is_distribution:
+        expected_keys.add("visible_specs")
+    params, draws = result.get("params"), result.get("draws")
     return (
-        set(result) == {"status", "params", "draws", "converged", "note", "visible"}
+        set(result) == expected_keys
         and status == "ok"
         and isinstance(params, dict)
         and param_names is not None
@@ -283,8 +351,6 @@ def _well_formed(result: Any, n_numbers: int, param_names: tuple[str, ...] | Non
         and all(isinstance(v, list) and len(v) == n_draws and all(_real(x) for x in v) for v in draws.values())
         and isinstance(result["converged"], bool)
         and isinstance(result["note"], str)
-        and isinstance(visible, list) and len(visible) == n_numbers
-        and all(_real(v, finite=False) for v in visible)
     )
 
 
@@ -339,20 +405,32 @@ def _recv(conn: Connection, deadline: float | None, cap: int) -> bytes:
     return _read_exact(conn.fileno(), size, deadline)
 
 
-def _decode(payload: bytes, n_numbers: int, param_names: tuple[str, ...] | None, n_draws: int) -> dict:
-    """A phase-1 reply; anything malformed is the model's failure."""
+def _decode(
+    payload: bytes,
+    param_names: tuple[str, ...] | None,
+    n_draws: int,
+    *,
+    is_distribution: bool = False,
+) -> dict:
+    """A phase-1 JSON metadata frame; anything malformed is the model's failure."""
     try:
         result = json.loads(payload)
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         return _failure(INVALID_RESULT, f"the result could not be parsed: {type(exc).__name__}", "InvalidResult")
-    if not _well_formed(result, n_numbers, param_names, n_draws):
+    if not _well_formed(result, param_names, n_draws, is_distribution=is_distribution):
         return _failure(INVALID_RESULT, f"unexpected result shape: {str(result)[:200]}", "InvalidResult")
     if result["status"] == "error":
         return _failure("the model's worker reported an error", result["detail"], "WorkerError")
     if result["status"] == "ok":
         result["params"] = {k: float(v) for k, v in result["params"].items()}
         result["draws"] = {k: [float(x) for x in v] for k, v in result["draws"].items()}
-        result["visible"] = np.asarray(result["visible"], dtype=float).reshape(n_draws, -1)
+        if is_distribution:
+            from auto_psych_harness.contracts.torch_distribution import validate_specs_and_float_count
+
+            try:
+                result["_visible_floats"] = validate_specs_and_float_count(result["visible_specs"], n_draws=n_draws)
+            except ContractViolation as exc:
+                return _failure(INVALID_RESULT, f"invalid visible distribution spec: {exc}", "InvalidResult")
     return result
 
 
@@ -412,6 +490,70 @@ def _held_out_predictions(receiver: Connection, held_out: Connection, job: FitJo
         sizes[split] = trial_sizes
     _send_quietly(held_out, pickle.dumps(None))
     return predictions, sizes
+
+
+def _held_out_distributions(
+    receiver: Connection,
+    held_out: Connection,
+    job: FitJob,
+    family: Any,
+    deadline: float | None,
+    n_draws: int,
+    *,
+    expected_is_discrete: bool,
+    min_scale: float | None,
+) -> dict[str, list[tuple[np.ndarray, list[Any]]]] | str:
+    """Phase 2 for ``torch_distribution``: reveal steps one at a time,
+    deserialize and validate each step's allowlisted distributions (shapes,
+    ``min_scale``, discrete/continuous consistency) in the harness before
+    revealing the next step."""
+    from auto_psych_harness.contracts.torch_distribution import deserialize_distributions
+
+    distributions: dict[str, list[tuple[np.ndarray, list[Any]]]] = {}
+    spec_cap = DIST_SPEC_CAP_PER_DRAW * n_draws
+    expected_event = getattr(family, "event_shape", None)
+    for split, steps in job.predict.items():
+        split_dists: list[tuple[np.ndarray, list[Any]]] = []
+        for t, step in enumerate(steps):
+            message = _pickled((step.context, step.n), f"step {t} of the {split} split")
+            threading.Thread(target=_send_quietly, args=(held_out, message), daemon=True).start()
+            step_cap = 5 + spec_cap + dist_binary_cap(n_draws, step.n)
+            try:
+                payload = _recv(receiver, deadline, cap=step_cap)
+            except _Stalled:
+                return f"phase 2, {split} step {t}: the time limit passed"
+            except _TooLarge:
+                return f"phase 2, {split} step {t}: the reply exceeded the size cap"
+            except EOFError:
+                return f"phase 2, {split} step {t}: the worker died"
+            if len(payload) < 5 or payload[:1] != b"\x01":
+                return f"phase 2, {split} step {t}: worker failed to produce distributions"
+            (spec_len,) = struct.unpack("!I", payload[1:5])
+            if spec_len > spec_cap or 5 + spec_len > len(payload):
+                return f"phase 2, {split} step {t}: invalid distribution spec length {spec_len}"
+            try:
+                spec_obj = json.loads(payload[5 : 5 + spec_len])
+            except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+                return f"phase 2, {split} step {t}: invalid distribution spec JSON ({type(exc).__name__})"
+            if not isinstance(spec_obj, dict) or set(spec_obj) != {"specs"}:
+                return f"phase 2, {split} step {t}: unexpected distribution spec envelope"
+            raw_bytes = payload[5 + spec_len :]
+            try:
+                dists, step_is_discrete = deserialize_distributions(
+                    spec_obj["specs"],
+                    raw_bytes,
+                    expected_batch=step.n,
+                    expected_event_shape=expected_event,
+                    min_scale=min_scale,
+                )
+            except ContractViolation as exc:
+                return f"phase 2, {split} step {t}: {exc}"
+            if step_is_discrete != expected_is_discrete:
+                return f"phase 2, {split} step {t}: distribution discreteness changed between visible and held-out"
+            split_dists.append((step.index, dists))
+        distributions[split] = split_dists
+    _send_quietly(held_out, pickle.dumps(None))
+    return distributions
 
 
 def _plugin_import_paths(job: FitJob, blocked: Sequence[Path]) -> list[Path]:
@@ -625,6 +767,10 @@ def run_job(
 
         start = time.monotonic()
         deadline = None if timeout_s is None else start + timeout_s
+        from auto_psych_harness.contracts import get_contract
+
+        contract_obj = get_contract(job.contract, **job.contract_options)
+        is_dist = contract_obj.name == "torch_distribution"
         family = get_family(job.family)
         n_draws = get_fitter(job.fitter, **job.fitter_options).predictive_draws
         visible_sizes = np.asarray(family.prediction_sizes(job.train.context, len(job.train)), dtype=int)
@@ -635,8 +781,9 @@ def run_job(
             else (*model_file.param_names, *getattr(family, "nuisance_params", ()))
         )
         n_param_numbers = n_draws * (1 + len(expected_params or ()))
+        meta_cap = fit_reply_cap(n_param_numbers) + (DIST_SPEC_CAP_PER_DRAW * n_draws if is_dist else 0)
         try:
-            payload = _recv(receiver, deadline, cap=fit_reply_cap(n_visible + n_param_numbers))
+            payload = _recv(receiver, deadline, cap=meta_cap)
         except _Stalled as exc:
             return _failure(f"the model exceeded its time limit of {timeout_s:g} s",
                             f"no complete result after {timeout_s:g} s: {exc}", "Timeout")
@@ -648,16 +795,102 @@ def run_job(
             except subprocess.TimeoutExpired:
                 pass
             return _failure("the model's worker process died", f"exit code {process.returncode}", "WorkerDied")
-        result = _decode(payload, n_visible, expected_params, n_draws)
+        result = _decode(payload, expected_params, n_draws, is_distribution=is_dist)
         if result["status"] != "ok":
             return result
+
+        if is_dist:
+            expected_visible_bytes = 8 * result["_visible_floats"]
+            if expected_visible_bytes > dist_binary_cap(n_draws, len(job.train)):
+                return _failure(
+                    INVALID_RESULT,
+                    f"visible distribution buffer of {expected_visible_bytes} bytes exceeds cap",
+                    "InvalidResult",
+                )
+        else:
+            expected_visible_bytes = 8 * n_visible
+
+        try:
+            raw_visible = _recv(receiver, deadline, cap=expected_visible_bytes)
+        except _Stalled as exc:
+            return _failure(f"the model exceeded its time limit of {timeout_s:g} s",
+                            f"no complete binary result after {timeout_s:g} s: {exc}", "Timeout")
+        except _TooLarge as exc:
+            return _failure(INVALID_RESULT, str(exc), "InvalidResult")
+        except EOFError:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            return _failure("the model's worker process died", f"exit code {process.returncode}", "WorkerDied")
+        if len(raw_visible) != expected_visible_bytes:
+            return _failure(
+                INVALID_RESULT,
+                f"visible binary frame had {len(raw_visible)} bytes; expected {expected_visible_bytes}",
+                "InvalidResult",
+            )
+
         if job.draws is None:
             params, draws = result["params"], result["draws"]
         else:
             draws = {k: [float(x) for x in v] for k, v in job.draws.items()}
             params = {k: float(np.mean(v)) for k, v in draws.items()}
+
+        if is_dist:
+            from auto_psych_harness.contracts.torch_distribution import (
+                deserialize_distributions,
+                log_posterior_predictive_torch,
+                resolve_min_scale,
+            )
+
+            eff_min_scale = resolve_min_scale(
+                getattr(contract_obj, "min_scale", None), getattr(family, "min_scale", None)
+            )
+            try:
+                visible_dists, is_discrete = deserialize_distributions(
+                    result["visible_specs"],
+                    raw_visible,
+                    expected_batch=len(job.train),
+                    expected_event_shape=getattr(family, "event_shape", None),
+                    min_scale=eff_min_scale,
+                )
+                y_vis = (
+                    family.stack_responses(job.train.y)
+                    if hasattr(family, "stack_responses")
+                    else np.asarray(job.train.y, dtype=np.float64)
+                )
+                train_loglik = float(np.sum(log_posterior_predictive_torch(visible_dists, y_vis)))
+            except ContractViolation as exc:
+                return _failure(f"its predictions for the visible trials are invalid: {exc}", str(exc),
+                                "ContractViolation")
+            held_out_dists = _held_out_distributions(
+                receiver,
+                held_out_sender,
+                job,
+                family,
+                deadline,
+                n_draws,
+                expected_is_discrete=is_discrete,
+                min_scale=eff_min_scale,
+            )
+            if isinstance(held_out_dists, str):
+                return _failure(HELD_OUT_FAILURE, held_out_dists, "HeldOutFailure")
+            return {
+                "status": "ok",
+                "params": params,
+                "draws": draws,
+                "train_loglik": train_loglik,
+                "converged": result["converged"],
+                "note": result["note"],
+                "distributions": held_out_dists,
+                "is_discrete": is_discrete,
+                "wall_time_s": time.monotonic() - start,
+            }
+
+        visible_arr = np.frombuffer(raw_visible, dtype="<f8").astype(float).reshape(n_draws, -1)
+        is_discrete = bool(getattr(family, "is_discrete", True))
         try:
-            train_loglik = float(np.sum(log_posterior_predictive(family, job.train.y, result["visible"],
+            train_loglik = float(np.sum(log_posterior_predictive(family, job.train.y, visible_arr,
                                                                  visible_sizes, draws)))
         except ContractViolation as exc:
             return _failure(f"its predictions for the visible trials are invalid: {exc}", str(exc),
@@ -675,6 +908,7 @@ def run_job(
             "note": result["note"],
             "predictions": predictions,
             "sizes": sizes,
+            "is_discrete": is_discrete,
             "wall_time_s": time.monotonic() - start,
         }
     finally:
