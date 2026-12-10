@@ -655,3 +655,64 @@ class TestSandboxedEvaluator:
                 alpha=0.05,
                 sandbox=False,
             )
+
+
+# ---------------------------------------------------------------------------
+# Posterior predictive replicates of the visible data (critic/ppc.py)
+# ---------------------------------------------------------------------------
+
+
+class _RecordingFamily:
+    """A family whose sample returns the draw's nuisance value, to show which draw was used."""
+
+    name = "recording"
+    nuisance_params = ("dispersion",)
+
+    def sample(self, prediction, sizes, rng, nuisance=None):
+        return np.full(len(sizes), nuisance["dispersion"])
+
+
+class TestVisibleReplicates:
+    def test_replicate_j_samples_every_trial_from_draw_j_mod_s(self):
+        from auto_psych_harness.critic.ppc import replicate_responses
+        from auto_psych_harness.families import get_family
+
+        predictions = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])  # two draws, three trials
+        sizes = np.ones(3, dtype=int)
+        reps = replicate_responses(get_family("bernoulli"), predictions, sizes, {"b": [0.1, 0.2]},
+                                   n_replicates=5, seed=3)
+        assert reps.shape == (5, 3)
+        assert reps.tolist() == [[0, 0, 0], [1, 1, 1], [0, 0, 0], [1, 1, 1], [0, 0, 0]]
+
+    def test_each_replicate_uses_its_own_draws_nuisance_values(self):
+        from auto_psych_harness.critic.ppc import replicate_responses
+
+        reps = replicate_responses(_RecordingFamily(), np.zeros((3, 2)), np.ones(2, dtype=int),
+                                   {"rate": [1.0, 1.0, 1.0], "dispersion": [5.0, 6.0, 7.0]},
+                                   n_replicates=4, seed=0)
+        assert reps[:, 0].tolist() == [5.0, 6.0, 7.0, 5.0]
+
+    def test_replicates_are_deterministic_in_the_seed(self):
+        from auto_psych_harness.critic.ppc import replicate_responses
+        from auto_psych_harness.families import get_family
+
+        args = (get_family("bernoulli"), np.full((1, 50), 0.5), np.ones(50, dtype=int), {"rate": [0.5]})
+        a = replicate_responses(*args, n_replicates=3, seed=1)
+        assert np.array_equal(a, replicate_responses(*args, n_replicates=3, seed=1))
+        assert not np.array_equal(a, replicate_responses(*args, n_replicates=3, seed=2))
+        assert not np.array_equal(a[0], a[1])
+
+    def test_frames_replace_the_response_and_drop_columns_derived_from_it(self):
+        from types import SimpleNamespace
+
+        from auto_psych_harness.critic.ppc import critic_frames
+
+        task = SimpleNamespace(response_column="choice", response_derived_columns=("correct",))
+        rows = pd.DataFrame({"g": ["a", "a", "b"], "x": [1.0, 2.0, 3.0], "choice": [1, 0, 1],
+                             "correct": [True, False, True]})
+        human, reps = critic_frames(task, rows, np.array([[0, 0, 0], [1, 1, 0]]))
+        assert list(human.columns) == ["g", "x", "choice"]
+        assert human["choice"].tolist() == [1, 0, 1]
+        assert [r["choice"].tolist() for r in reps] == [[0, 0, 0], [1, 1, 0]]
+        assert all(list(r.columns) == ["g", "x", "choice"] and r["x"].tolist() == [1.0, 2.0, 3.0] for r in reps)
+        assert "correct" in rows.columns and rows["choice"].tolist() == [1, 0, 1]  # the input is untouched
