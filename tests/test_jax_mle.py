@@ -249,3 +249,27 @@ def test_jax_mle_handles_non_finite_objective_cleanly(write_model):
     model = _load(write_model, src, data, get_family("bernoulli"), "always_one.py")
     fit = get_fitter("jax_mle", n_starts=2).fit(model, data, seed=0)
     assert fit.train_loglik == float("-inf")
+
+
+JAX_NEAR_ONE = '''
+"""P(yes) a hair below 1, computed with jax.numpy: float32 would round it to exactly 1."""
+import jax.numpy as jnp
+
+PARAMS = {"a": (0.0, 1.0)}
+
+
+def predict(params, context):
+    return 1.0 - jnp.exp(-20.0 - params["a"] * jnp.asarray(context["x"]))
+'''
+
+
+@pytest.mark.parametrize("fitter_name", ["jax_mle", "numpyro_nuts"])
+def test_jax_fitters_predict_in_float64(write_model, fitter_name):
+    """The worker predicts through ``fitter.predict``, outside any fit, so a JAX model's
+    predictions must be float64 there too: in float32 this P(yes) is exactly 1, and a "no"
+    would score -inf."""
+    x = np.ones(3)
+    data = ModelData({"x": x}, np.zeros(3, dtype=int), np.array(["a", "b", "c"], dtype=object))
+    model = get_contract("predictive").validate(write_model(JAX_NEAR_ONE), data, get_family("bernoulli"))
+    p = get_fitter(fitter_name).predict(model, {"a": 0.5}, data.context, 3)
+    np.testing.assert_allclose(1.0 - np.asarray(p), np.exp(-20.5) * x, rtol=1e-9)
