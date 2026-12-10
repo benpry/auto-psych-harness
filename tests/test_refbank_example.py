@@ -1,0 +1,269 @@
+"""The RefBank example (``examples/refbank``): its loader of a local Redivis
+export, the listener-choice task and its seeds, on the synthetic fixture."""
+
+import importlib
+import shutil
+import sys
+
+import numpy as np
+import pandas as pd
+import pytest
+from pyprojroot import here
+
+from auto_psych_harness.config import SplitConfig
+from auto_psych_harness.contracts import get_contract
+from auto_psych_harness.families import get_family
+from auto_psych_harness.split import assign_splits
+from auto_psych_harness.task import load_task, model_data, reveal_steps
+
+REFBANK = here("examples/refbank")
+TASK_DIR = REFBANK / "task"
+FIXTURE = TASK_DIR / "fixture"
+TABLE_FILES = ("trials.csv", "selections.csv", "messages.csv")
+
+
+def fixture_task():
+    return load_task(TASK_DIR / "task_fixture.py")
+
+
+def refbank_data():
+    """The loader module, importable once a task file put its directory on ``sys.path``."""
+    if str(TASK_DIR) not in sys.path:
+        sys.path.append(str(TASK_DIR))
+    return importlib.import_module("refbank_data")
+
+
+def raw(name):
+    return pd.read_csv(FIXTURE / name, dtype=str, keep_default_na=False, na_values=[""])
+
+
+def copy_fixture(dest, rename=None, edit=None):
+    """Copy the fixture's tables to ``dest``; ``rename`` maps a file name to a
+    new one, ``edit`` maps a file name to a function applied to its table."""
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in TABLE_FILES:
+        df = raw(name)
+        if edit and name in edit:
+            df = edit[name](df)
+        df.to_csv(dest / ((rename or {}).get(name, name)), index=False)
+    return dest
+
+
+# --- the loader -------------------------------------------------------------------------------
+
+
+def test_the_loader_reads_the_export_into_one_row_per_listener_choice():
+    df = refbank_data().load_listener_trials(FIXTURE)
+    assert {"game_id", "trial_id", "trial_num", "rep_num", "player_id", "option_set", "target",
+            "messages", "choice_id", "choice_index", "correct"} <= set(df.columns)
+    for row in df.itertuples():
+        assert row.option_set[row.choice_index] == row.choice_id
+        assert row.correct == (row.choice_id == row.target)
+        assert row.target in row.option_set
+    assert df["option_set"].map(len).nunique() > 1      # option sets vary in size
+    assert df["rep_num"].min() == 1 and df["rep_num"].max() > 1
+    assert df["game_id"].map(type).eq(str).all() and df["player_id"].map(type).eq(str).all()
+    # messages are each trial's messages in message_num order, with their role
+    sel = raw("selections.csv").merge(raw("trials.csv"), on="trial_id")
+    first = df.iloc[0]
+    msgs = raw("messages.csv")
+    msgs = msgs[msgs["trial_id"] == first["trial_id"]].assign(n=lambda m: m["message_num"].astype(int)).sort_values("n")
+    assert first["messages"] == [{"role": r, "text": t} for r, t in zip(msgs["role"], msgs["text"])]
+    assert len(sel) > len(df)  # some selections were dropped (timed out, unknown, excluded)
+
+
+def test_the_loader_drops_timed_out_unknown_and_excluded_choices():
+    df = refbank_data().load_listener_trials(FIXTURE)
+    sel = raw("selections.csv").merge(raw("trials.csv")[["trial_id", "exclude"]], on="trial_id")
+    excluded = sel["exclude"].str.lower().eq("true")
+    dropped = sel["selected_image"].isin(["timed_out", "unk"]) | excluded
+    assert sel["selected_image"].eq("timed_out").any() and sel["selected_image"].eq("unk").any()
+    assert excluded.any()
+    assert len(df) == int((~dropped).sum())
+
+
+def test_the_codebook_name_choices_works_like_selections(tmp_path):
+    loader = refbank_data()
+    data = copy_fixture(tmp_path / "export", rename={"selections.csv": "choices.csv"})
+    pd.testing.assert_frame_equal(loader.load_listener_trials(data), loader.load_listener_trials(FIXTURE))
+
+
+def test_the_codebook_column_names_work_like_the_export_names(tmp_path):
+    loader = refbank_data()
+    data = copy_fixture(tmp_path / "export", edit={
+        "trials.csv": lambda d: d.rename(columns={"round_num": "rep_num", "image_options": "option_set",
+                                                  "target_image": "target"}),
+        "selections.csv": lambda d: d.rename(columns={"selected_image": "choice_id"}),
+        "messages.csv": lambda d: d.rename(columns={"message_num": "message_number"}),
+    })
+    pd.testing.assert_frame_equal(loader.load_listener_trials(data), loader.load_listener_trials(FIXTURE))
+
+
+def test_both_choices_and_selections_tables_is_an_error(tmp_path):
+    loader = refbank_data()
+    data = copy_fixture(tmp_path / "export")
+    shutil.copyfile(data / "selections.csv", data / "choices.csv")
+    with pytest.raises(loader.RefBankDataError, match="choices.*selections|selections.*choices"):
+        loader.load_listener_trials(data)
+
+
+def test_a_missing_table_names_every_file_it_looked_for(tmp_path):
+    loader = refbank_data()
+    data = copy_fixture(tmp_path / "export")
+    (data / "selections.csv").unlink()
+    with pytest.raises(loader.RefBankDataError) as err:
+        loader.load_listener_trials(data)
+    message = str(err.value)
+    for name in ("selections.csv", "selections.parquet", "choices.csv", "choices.parquet"):
+        assert name in message
+    assert "Redivis" in message
+
+
+def test_a_missing_data_directory_points_to_the_readme(tmp_path):
+    loader = refbank_data()
+    with pytest.raises(loader.RefBankDataError, match="README"):
+        loader.load_listener_trials(tmp_path / "nowhere")
+
+
+@pytest.mark.parametrize("table, column", [
+    ("trials.csv", "trial_id"), ("trials.csv", "game_id"), ("trials.csv", "trial_num"),
+    ("trials.csv", "round_num"), ("trials.csv", "image_options"), ("trials.csv", "target_image"),
+    ("selections.csv", "trial_id"), ("selections.csv", "player_id"), ("selections.csv", "selected_image"),
+    ("messages.csv", "trial_id"), ("messages.csv", "role"), ("messages.csv", "text"),
+    ("messages.csv", "message_num"),
+])
+def test_a_missing_column_is_named_with_its_table_and_file(tmp_path, table, column):
+    loader = refbank_data()
+    data = copy_fixture(tmp_path / "export", edit={table: lambda d: d.drop(columns=column)})
+    with pytest.raises(loader.RefBankDataError) as err:
+        loader.load_listener_trials(data)
+    message = str(err.value)
+    assert column in message and str(data / table) in message
+
+
+def test_a_choice_outside_its_option_set_is_an_error(tmp_path):
+    loader = refbank_data()
+
+    def corrupt(d):
+        d = d.copy()
+        d.loc[d["selected_image"].ne("timed_out") & d["selected_image"].ne("unk"), "selected_image"] = "no_such_image"
+        return d
+
+    data = copy_fixture(tmp_path / "export", edit={"selections.csv": corrupt})
+    with pytest.raises(loader.RefBankDataError, match="no_such_image"):
+        loader.load_listener_trials(data)
+
+
+def test_a_duplicated_trial_id_is_an_error(tmp_path):
+    loader = refbank_data()
+    data = copy_fixture(tmp_path / "export", edit={"trials.csv": lambda d: pd.concat([d, d.iloc[:1]])})
+    with pytest.raises(loader.RefBankDataError, match="trial_id"):
+        loader.load_listener_trials(data)
+
+
+def test_a_parquet_export_reads_like_the_csv_export(tmp_path):
+    loader = refbank_data()
+    data = tmp_path / "export"
+    data.mkdir()
+    for name in TABLE_FILES:
+        raw(name).to_parquet(data / name.replace(".csv", ".parquet"))
+    pd.testing.assert_frame_equal(loader.load_listener_trials(data), loader.load_listener_trials(FIXTURE))
+
+
+# --- the listener task -------------------------------------------------------------------------
+
+
+def test_the_listener_task_predicts_the_choice_index_grouped_and_ordered_by_game():
+    task = fixture_task()
+    assert task.family == "categorical_varying"
+    assert task.group_column == "game_id" and task.order_column == "trial_num"
+    assert task.response_column == "choice_index"
+    assert set(task.response_derived_columns) == {"choice_id", "correct"}
+    assert task.description().strip()
+    assert len(task.lenses) >= 2 and all(lens.strip() for lens in task.lenses)
+
+
+def test_no_game_spans_two_splits():
+    task = fixture_task()
+    df = task.load_data()
+    assign = assign_splits(df, task.group_column, SplitConfig())
+    which = df[task.group_column].astype(str).map(assign)
+    assert set(which) == {"visible", "hidden", "lockbox"}
+    assert (df.assign(split=which).groupby("game_id")["split"].nunique() == 1).all()
+    assert (df.groupby("trial_id")["game_id"].nunique() == 1).all()
+
+
+def test_the_context_carries_text_and_the_game_history_but_no_responses():
+    task = fixture_task()
+    df = task.load_data()
+    data = model_data(task, df)
+    ctx = data.context
+    assert set(ctx) == {"game_id", "trial_num", "rep_num", "player_id", "option_set", "target", "messages",
+                        "history"}
+    assert all(len(v) == len(df) for v in ctx.values())
+    assert get_family(task.family).prediction_sizes(ctx, len(df)).tolist() == df["option_set"].map(len).tolist()
+    assert any(m["text"] for msgs in ctx["messages"] for m in msgs)
+    for g, t, hist in zip(ctx["game_id"], ctx["trial_num"], ctx["history"]):
+        earlier = df[(df["game_id"] == g) & (df["trial_num"] < t)]
+        assert [h["trial_num"] for h in hist] == sorted(earlier["trial_num"].unique().tolist())
+        for h in hist:
+            assert set(h) == {"trial_num", "rep_num", "target", "messages", "choices"}
+            rows = earlier[earlier["trial_num"] == h["trial_num"]]
+            assert sorted(h["choices"], key=str) == sorted(
+                [{"player_id": p, "choice_id": c} for p, c in zip(rows["player_id"], rows["choice_id"])], key=str)
+
+
+def test_held_out_trials_are_revealed_causally_with_listeners_of_one_trial_together():
+    task = fixture_task()
+    df = task.load_data()
+    shared = df.groupby(["game_id", "trial_num"]).size()
+    assert (shared > 1).any()  # some games have several listeners
+    for step in reveal_steps(task, df):
+        for t, hist in zip(step.context["trial_num"], step.context["history"]):
+            assert all(h["trial_num"] < t for h in hist)
+        keys = set(zip(step.context["game_id"], step.context["trial_num"]))
+        assert sum(int(shared[k]) for k in keys) == step.n
+
+
+def test_the_seeds_pass_the_predictive_contract():
+    task = fixture_task()
+    df = task.load_data()
+    data = model_data(task, df)
+    seeds = task.seed_models("predictive")
+    assert set(seeds) == {"chance", "accuracy_by_rep", "lexical_entrainment"}
+    for path in seeds.values():
+        get_contract("predictive").validate(path, data, get_family(task.family))
+    assert task.seed_models("torch_distribution") == {}
+
+
+def test_the_task_for_real_data_reads_task_data_and_explains_when_it_is_missing():
+    task = load_task(TASK_DIR / "task.py")
+    assert task.data_dir == TASK_DIR / "data"
+    if not task.data_dir.exists():
+        with pytest.raises(refbank_data().RefBankDataError, match="README"):
+            task.load_data()
+
+
+def test_the_fixture_generator_reproduces_the_committed_fixture(tmp_path):
+    sys.path.insert(0, str(REFBANK / "data_gen"))
+    try:
+        make_fixture = importlib.import_module("make_fixture")
+    finally:
+        sys.path.remove(str(REFBANK / "data_gen"))
+    make_fixture.main(make_fixture.Args(out=tmp_path))
+    for name in TABLE_FILES:
+        assert (tmp_path / name).read_bytes() == (FIXTURE / name).read_bytes(), name
+
+
+def test_the_fixture_follows_the_refbank_export_schema():
+    """Column sets as written by refbank-import's validate.R and merge_and_export.Rmd."""
+    assert set(raw("trials.csv").columns) == {
+        "trial_id", "condition_id", "game_id", "room_num", "image_options", "target_image", "stage_num",
+        "trial_num", "round_num", "exclude", "exclusion_reason", "describer", "matchers", "order_match",
+        "dataset_id", "option_set_size"}
+    assert set(raw("selections.csv").columns) == {"selection_id", "trial_id", "selected_image", "player_id",
+                                                  "time_stamp", "dataset_id"}
+    assert set(raw("messages.csv").columns) == {"message_id", "trial_id", "player_id", "role", "text",
+                                                "message_num", "message_irrelevant", "time_stamp", "dataset_id"}
+    np.testing.assert_array_equal(raw("trials.csv")["option_set_size"].astype(int),
+                                  raw("trials.csv")["image_options"].str.split(";").map(len))
