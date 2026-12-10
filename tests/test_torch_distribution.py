@@ -667,3 +667,47 @@ def test_one_reply_may_broadcast_to_at_most_2_to_the_22_elements():
     raw = np.zeros(k).astype("<f8").tobytes() + comp_raw
     with pytest.raises(ContractViolation, match="elements"):
         deserialize_distribution(spec, raw, expected_batch=n, expected_event_shape=(), min_scale=0.05)
+
+
+def _normal_spec(shape: list[int], offset: int = 0) -> tuple[dict, int]:
+    size = int(np.prod(shape))
+    return {"type": "Normal", "tensors": {
+        "loc": {"shape": shape, "offset": offset, "length": size},
+        "scale": {"shape": shape, "offset": offset + size, "length": size},
+    }}, 2 * size
+
+
+def _mixture_spec(logits_shape: list[int], comp_shape: list[int]) -> tuple[dict, bytes]:
+    n_logits = int(np.prod(logits_shape))
+    comp, n_comp = _normal_spec(comp_shape, offset=n_logits)
+    mix = {"type": "Categorical", "tensors": {"logits": {"shape": logits_shape, "offset": 0, "length": n_logits}}}
+    spec = {"type": "MixtureSameFamily", "mixture_distribution": mix, "component_distribution": comp}
+    return spec, np.ones(n_logits + n_comp).astype("<f8").tobytes()
+
+
+@pytest.mark.parametrize("case, match", [
+    ("independent_rank", "reinterpreted_batch_ndims 2 exceeds"),
+    ("mixture_k", "3 mixture components but component batch_shape"),
+    ("mixture_scalar_component", "mixture components but component batch_shape"),
+    ("mixture_batch", "mixture batch_shape .* does not match component batch_shape"),
+])
+def test_composition_shape_guards_reject_before_construction(monkeypatch, case, match):
+    """Each guard in the wire shape check must fire itself: constructors are
+    disabled, so PyTorch cannot catch the problem later."""
+    def boom(*args, **kwargs):
+        raise AssertionError("a distribution was constructed before its shapes were checked")
+
+    for name in ("Normal", "Categorical", "Independent", "MixtureSameFamily"):
+        monkeypatch.setattr(D, name, boom)
+    if case == "independent_rank":
+        base, n_floats = _normal_spec([3])
+        spec = {"type": "Independent", "base_distribution": base, "reinterpreted_batch_ndims": 2}
+        raw, n, event = np.ones(n_floats).astype("<f8").tobytes(), 3, ()
+    elif case == "mixture_k":
+        (spec, raw), n, event = _mixture_spec([3, 3], [3, 4]), 3, ()
+    elif case == "mixture_scalar_component":
+        (spec, raw), n, event = _mixture_spec([3], []), 3, ()
+    else:
+        (spec, raw), n, event = _mixture_spec([2, 5, 3], [5, 3]), 5, ()
+    with pytest.raises(ContractViolation, match=match):
+        deserialize_distribution(spec, raw, expected_batch=n, expected_event_shape=event, min_scale=None)
