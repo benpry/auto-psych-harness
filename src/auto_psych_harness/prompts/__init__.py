@@ -1,7 +1,9 @@
 """Assemble the full prompt for one agent call from markdown templates.
 
 ``proposer.md`` is the frame; ``roles.md`` holds one section per role
-(``explore``, ``refine_best``, ``refine_other``, ``repair``). Both use
+(``explore``, ``refine_best``, ``refine_other``, ``repair``); ``critic.md`` is
+the critic's prompt (``critic_prompt``), and ``misfit_summary`` turns its
+scored report into the section proposers see. All use
 ``string.Template`` ($name) placeholders, so code in the contract fragment
 needs no escaping. The engine saves every assembled prompt to disk before the
 call.
@@ -9,11 +11,13 @@ call.
 
 from __future__ import annotations
 
+import math
 import re
 from importlib.resources import files
 from string import Template
 from typing import Sequence
 
+from auto_psych_harness.critic.evaluator import CriticReport
 from auto_psych_harness.ranking import RankRow
 
 
@@ -60,11 +64,56 @@ other than `0.0`, `1.0`, `-1.0` and epsilons of at most `1e-6` in size. Integers
 every other constant a parameter in `PARAMS`, so the data decide its value."""
 
 
+def _number(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.4g}"
+
+
+def misfit_summary(report: CriticReport, *, incumbent: str, top: int) -> str:
+    """The proposers' section on the incumbent's misfits: the ``top`` computed
+    statistics by ``|gap_human_sds|``, each with its name, description,
+    direction and numbers (human value, model mean and SD, gap, q). Every
+    number was computed on visible data only. ``""`` if nothing computed."""
+    computed = sorted((r for r in report.results if not r.error),
+                      key=lambda r: (-abs(r.gap_human_sds or 0.0), r.name))[:top]
+    if not computed:
+        return ""
+    lines = [
+        "## Where the best model misfits the visible data",
+        "",
+        f"A critic wrote test statistics. Each was computed on the visible human data and on "
+        f"{report.n_replicates} datasets simulated from `{incumbent}` fitted to the visible data. The "
+        f"gap is the human value minus the model's mean, in SDs of the human value over "
+        f"{report.n_bootstrap} bootstrap resamples of whole groups. The largest gaps:",
+        "",
+    ]
+    for r in computed:
+        gap = r.gap_human_sds
+        gap_text = "n/a" if gap is None else (f"{gap:+.2f}" if math.isfinite(gap) else ("+inf" if gap > 0 else "-inf"))
+        direction = f" ({r.direction})" if r.direction else ""
+        lines.append(
+            f"- `{r.name}`: {first_line(r.description)}{direction}. Human {_number(r.human_value)}; model "
+            f"{_number(r.model_mean)} ± {_number(r.model_sd)}; gap {gap_text} human SDs; q = {_number(r.q_value)}"
+            f"{' (significant)' if r.significant else ''}.")
+    return "\n".join(lines)
+
+
+def critic_prompt(*, task_description: str, incumbent_summary: str, group_column: str, max_stats: int,
+                  per_stat_timeout_s: float) -> str:
+    """The critic agent's full prompt (``critic.md``)."""
+    return Template(_template("critic.md")).substitute(
+        task_description=task_description.strip(), incumbent_summary=incumbent_summary.strip(),
+        group_column=group_column, max_stats=max_stats, per_stat_timeout_s=f"{per_stat_timeout_s:g}",
+    ).rstrip() + "\n"
+
+
 def proposer_prompt(*, assignment: str, task_description: str, group_column: str, zoo: str, ledger: str,
-                    contract: str, no_hand_set_numbers: bool = False) -> str:
-    """The full prompt; with ``no_hand_set_numbers`` it ends by stating that gate."""
+                    contract: str, no_hand_set_numbers: bool = False, critique: str = "") -> str:
+    """The full prompt; ``critique`` (a ``misfit_summary``) follows the
+    hypotheses tried, and with ``no_hand_set_numbers`` it ends by stating
+    that gate."""
     return Template(_template("proposer.md")).substitute(
         assignment=assignment, task_description=task_description.strip(), group_column=group_column,
         zoo_table=zoo, ledger=ledger, contract=contract.strip(),
+        critique=f"\n\n{critique.strip()}" if critique.strip() else "",
         rules=NO_HAND_SET_NUMBERS if no_hand_set_numbers else "",
     ).rstrip() + "\n"
