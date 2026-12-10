@@ -608,3 +608,45 @@ def test_core_imports_work_without_torch_and_torch_ops_raise_actionable_error(mo
     # Actually deserializing raises actionable ImportError naming torch
     with pytest.raises(ImportError, match="torch"):
         deserialize_distribution({}, b"", expected_batch=1, expected_event_shape=None, min_scale=None)
+
+
+# -- Trimmed allowlist -------------------------------------------------------
+
+_REMOVED_CLASSES = {
+    "MultivariateNormal": lambda: D.MultivariateNormal(torch.zeros(3, 2, dtype=torch.float64), scale_tril=torch.eye(2, dtype=torch.float64).expand(3, 2, 2)),
+    "LowRankMultivariateNormal": lambda: D.LowRankMultivariateNormal(torch.zeros(3, 2, dtype=torch.float64), torch.zeros(3, 2, 1, dtype=torch.float64), torch.ones(3, 2, dtype=torch.float64)),
+    "StudentT": lambda: D.StudentT(torch.full((3,), 4.0, dtype=torch.float64)),
+    "Laplace": lambda: D.Laplace(torch.zeros(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)),
+    "Cauchy": lambda: D.Cauchy(torch.zeros(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)),
+    "LogNormal": lambda: D.LogNormal(torch.zeros(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)),
+    "Exponential": lambda: D.Exponential(torch.ones(3, dtype=torch.float64)),
+    "Gamma": lambda: D.Gamma(torch.ones(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)),
+    "Beta": lambda: D.Beta(torch.ones(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)),
+    "Dirichlet": lambda: D.Dirichlet(torch.ones(3, 2, dtype=torch.float64)),
+    "Uniform": lambda: D.Uniform(torch.zeros(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)),
+    "Bernoulli": lambda: D.Bernoulli(probs=torch.full((3,), 0.5, dtype=torch.float64)),
+    "Geometric": lambda: D.Geometric(probs=torch.full((3,), 0.5, dtype=torch.float64)),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_REMOVED_CLASSES))
+def test_classes_outside_the_trimmed_allowlist_are_rejected(name):
+    """Only Normal, Categorical, Poisson, NegativeBinomial, Independent and
+    MixtureSameFamily are allowed; every other class is rejected on both sides
+    of the wire, alone or inside a composition."""
+    from auto_psych_harness.contracts.torch_distribution import ALL_ALLOWLISTED_NAMES, validate_distribution
+
+    assert set(ALL_ALLOWLISTED_NAMES) == {
+        "Normal", "Categorical", "Poisson", "NegativeBinomial", "Independent", "MixtureSameFamily"
+    }
+    dist = _REMOVED_CLASSES[name]()
+    with pytest.raises(ContractViolation, match="allowlist"):
+        serialize_distribution(dist)
+    with pytest.raises(ContractViolation, match="allowlist"):
+        validate_distribution(dist, expected_batch=3, expected_event_shape=tuple(dist.event_shape), min_scale=None)
+    spec = {"type": name, "tensors": {"x": {"shape": [3], "offset": 0, "length": 3}}}
+    with pytest.raises(ContractViolation, match="allowlist"):
+        deserialize_distribution(spec, b"\x00" * 24, expected_batch=3, expected_event_shape=(), min_scale=None)
+    wrapped = {"type": "Independent", "base_distribution": spec, "reinterpreted_batch_ndims": 0}
+    with pytest.raises(ContractViolation, match="allowlist"):
+        deserialize_distribution(wrapped, b"\x00" * 24, expected_batch=3, expected_event_shape=(), min_scale=None)
