@@ -52,6 +52,10 @@ from auto_psych_harness.errors import ContractViolation, ModelFailure
 
 MAX_DIST_DEPTH = 8
 MAX_TENSOR_NDIM = 8
+# Most elements the broadcast parameters of one call's distributions may span
+# (2**25 float64 values, 256 MiB), checked from the wire shapes before any
+# distribution is built; a small payload must not inflate in the harness.
+MAX_DIST_ELEMENTS = 2**25
 _MAX_WIRE_DIM = 2**31 - 1
 _MIN_SCALE_REL_TOL = 1e-12
 
@@ -475,6 +479,52 @@ def validate_specs_and_float_count(specs: Any, *, n_draws: int, max_depth: int =
     return cursor[0]
 
 
+def _broadcast(dist_type: str, *shapes: tuple[int, ...]) -> tuple[int, ...]:
+    try:
+        return tuple(np.broadcast_shapes(*shapes))
+    except ValueError:
+        raise ContractViolation(f"{dist_type} parameter shapes {list(shapes)} do not broadcast") from None
+
+
+def _spec_shapes(spec: Mapping[str, Any]) -> tuple[tuple[int, ...], tuple[int, ...], int]:
+    """``(batch_shape, event_shape, elements)`` of a structurally valid spec,
+    computed from its tensor shapes alone, as PyTorch would broadcast them.
+    ``elements`` bounds the size of the broadcast tensors that constructing
+    the distribution and evaluating ``log_prob`` materialize."""
+    dist_type = spec["type"]
+    if dist_type == "Independent":
+        batch, event, elements = _spec_shapes(spec["base_distribution"])
+        k = spec["reinterpreted_batch_ndims"]
+        if k > len(batch):
+            raise ContractViolation(
+                f"Independent.reinterpreted_batch_ndims {k} exceeds the base batch rank {len(batch)}"
+            )
+        return batch[: len(batch) - k], batch[len(batch) - k :] + event, elements
+    if dist_type == "MixtureSameFamily":
+        mix_batch, _, mix_elements = _spec_shapes(spec["mixture_distribution"])
+        comp_batch, event, comp_elements = _spec_shapes(spec["component_distribution"])
+        (mix_ref,) = spec["mixture_distribution"]["tensors"].values()
+        k = mix_ref["shape"][-1]
+        if not comp_batch or comp_batch[-1] != k:
+            raise ContractViolation(
+                f"MixtureSameFamily has {k} mixture components but component batch_shape {comp_batch}"
+            )
+        batch = comp_batch[:-1]
+        if _broadcast(dist_type, mix_batch, batch) != batch:
+            raise ContractViolation(
+                f"MixtureSameFamily mixture batch_shape {mix_batch} does not match component batch_shape {batch}"
+            )
+        return batch, event, mix_elements + comp_elements
+    shapes = {field: tuple(ref["shape"]) for field, ref in spec["tensors"].items()}
+    if dist_type == "Categorical":
+        (shape,) = shapes.values()
+        if not shape:
+            raise ContractViolation("Categorical probs/logits need at least one dimension")
+        return shape[:-1], (), math.prod(shape)
+    batch = _broadcast(dist_type, *shapes.values())
+    return batch, (), math.prod(batch)
+
+
 def _reconstruct_one(
     spec: Mapping[str, Any],
     buf: np.ndarray,
@@ -530,7 +580,11 @@ def deserialize_distributions(
     """Validate JSON wire specs and raw ``float64`` bytes, reconstruct genuine
     allowlisted ``torch.distributions.Distribution`` objects with
     ``validate_args=True``, enforce shapes, discreteness, and ``min_scale``,
-    and return ``(dists, is_discrete)``."""
+    and return ``(dists, is_discrete)``.
+
+    Every spec's batch and event shapes are computed from its tensor shapes
+    and checked, and the broadcast size of all specs together is capped at
+    ``MAX_DIST_ELEMENTS``, before any distribution is constructed."""
     torch = _require_torch("torch_distribution")
     if not isinstance(specs, (list, tuple)) or len(specs) < 1:
         raise ContractViolation("expected at least one distribution spec")
@@ -542,9 +596,23 @@ def deserialize_distributions(
     buf = np.frombuffer(raw_bytes, dtype="<f8") if total_floats else np.zeros(0, dtype="<f8")
     if total_floats and not bool(np.all(np.isfinite(buf))):
         raise ContractViolation("distribution buffer contains non-finite values")
+    elements = 0
+    event_shape_seen: tuple[int, ...] | None = expected_event_shape
+    for spec in specs:
+        batch, event, spec_elements = _spec_shapes(spec)
+        if batch != (expected_batch,):
+            raise ContractViolation(f"expected distribution batch_shape ({expected_batch},); got {batch}")
+        if event_shape_seen is None:
+            event_shape_seen = event
+        elif event != tuple(event_shape_seen):
+            raise ContractViolation(f"expected distribution event_shape {tuple(event_shape_seen)}; got {event}")
+        elements += spec_elements
+        if elements > MAX_DIST_ELEMENTS:
+            raise ContractViolation(
+                f"the distributions broadcast to more than {MAX_DIST_ELEMENTS} elements"
+            )
     cls_to_name, name_to_cls = _allowlisted_classes(torch)
     dists: list[Any] = []
-    event_shape_seen: tuple[int, ...] | None = expected_event_shape
     is_discrete_seen: bool | None = expected_is_discrete
     for spec in specs:
         dist, is_disc = _reconstruct_one(spec, buf, torch=torch, name_to_cls=name_to_cls)
