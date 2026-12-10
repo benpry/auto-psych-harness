@@ -42,7 +42,7 @@ def _base_key_args(**overrides):
         "fitter": "mle",
         "fitter_options": {"n_starts": 4},
         "seed": 42,
-        "split_mode": "eval",
+        "task_code": {"task.py": "aaa111"},
     }
     args.update(overrides)
     return args
@@ -63,18 +63,14 @@ def test_fit_cache_key_is_deterministic_and_sensitive_to_every_field():
         {"fitter": "jax_mle"},
         {"fitter_options": {"n_starts": 8}},
         {"seed": 43},
-        {"split_mode": "lockbox"},
+        {"task_code": {"task.py": "bbb222"}},
+        {"task_code": {"task.py": "aaa111", "helpers.py": "ccc333"}},
     ]
     for change in mutations:
         assert fit_cache_key(**_base_key_args(**change)) != base, change
 
 
-def test_fit_cache_key_rejects_unknown_split_mode():
-    with pytest.raises(ValueError, match="split_mode"):
-        fit_cache_key(**_base_key_args(split_mode="train"))
-
-
-def test_fit_cache_round_trips_trusted_fit_with_schema_version_and_draws(tmp_path):
+def test_fit_cache_round_trips_trusted_fit_with_schema_version(tmp_path):
     cache = FitCache(tmp_path / "fit_cache")
     key = fit_cache_key(**_base_key_args())
     assert cache.get(key) is None
@@ -85,7 +81,7 @@ def test_fit_cache_round_trips_trusted_fit_with_schema_version_and_draws(tmp_pat
     path = tmp_path / "fit_cache" / f"{key}.json"
     raw = read_json(path)
     assert raw["schema_version"] == SCHEMA_VERSION
-    assert raw["draws"] == original.draws
+    assert set(raw) == {"schema_version", "fit", "is_discrete"}  # draws live in fit, once
     assert raw["is_discrete"] is False
     assert not any(p.name.startswith(".") for p in (tmp_path / "fit_cache").iterdir())
 
@@ -137,12 +133,3 @@ def test_fit_cache_treats_corrupt_or_wrong_schema_entries_as_miss(tmp_path):
     path.write_text(json.dumps(untrusted_rec), encoding="utf-8")
     assert cache.get(key) is None
 
-
-def test_fit_cache_lockbox_round_trip_and_nonfinite_rejection(tmp_path):
-    cache = FitCache(tmp_path / "fit_cache")
-    key = fit_cache_key(**_base_key_args(split_mode="lockbox"))
-    assert cache.get_lockbox(key) is None
-    assert cache.put_lockbox(key, float("-inf")) is False
-    assert cache.put_lockbox(key, float("nan")) is False
-    assert cache.put_lockbox(key, -42.5) is True
-    assert cache.get_lockbox(key) == pytest.approx(-42.5)
