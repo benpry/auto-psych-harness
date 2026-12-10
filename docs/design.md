@@ -443,8 +443,8 @@ in slot order. A rejection's `reason` reaches agents and never describes held-ou
 
 Seeds pass the same gates as candidates (model file, contract, trusted fit, duplicate) except
 the hand-set-numbers gate, which applies only to agents' candidates and repairs: seeds are
-human-written reference models. Seeds have no time limit. Seeds are trusted: if every seed fails alike, the task is blamed. That rule is also the
-backstop for a harness bug after the handshake, which would reject every model alike.
+human-written reference models. Seeds are trusted: if every seed fails alike, the task is
+blamed. That rule is also the backstop for a harness bug after the handshake, which would reject every model alike.
 
 **Limits.** Candidates get `model_timeout_s` after the handshake, both phases; seeds are not
 limited. On timeout, and whenever the harness finishes with a worker, it kills the worker's

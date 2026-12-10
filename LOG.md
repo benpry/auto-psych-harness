@@ -472,5 +472,12 @@ design.md now states the current design only. Background that used to sit there:
   broke `test_loop_records_spend_in_jsonl_and_run_json_and_enforces_budget`, unnoticed until
   integration: with a budget and no `max_call_usd` (allowed for the stub backend), a call in
   flight is estimated at the costliest call so far, which is $0 before any call has finished,
-  so every slot launches and the budget overshoots. Open; real agents must set `max_call_usd`
-  with a budget, so their estimate is never zero.
+  so every slot launches and the budget overshoots. Fixed the same day (below).
+- **Under concurrency, a fail-closed budget reserves before launch and serializes the unknown.**
+  Each call in flight reserves `max(max_call_usd or 0, costliest call so far)`; a launch needs
+  spent + reserved + its own estimate within the budget. While that estimate is 0 (no cost
+  known), a call waits on a `Condition` until nothing is in flight, so one unpriced call runs
+  at a time.
+- **Gates that police agent behaviour should not apply to human reference models.** The
+  no-hand-set-numbers gate now skips seeds (by the `seed__` prefix); proposals and repairs stay
+  gated.
