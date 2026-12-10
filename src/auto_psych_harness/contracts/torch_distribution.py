@@ -147,16 +147,16 @@ def _leaf_tensors_from_dist(name: str, dist: Any) -> dict[str, Any]:
     raise ContractViolation(f"unsupported distribution class {name!r}")
 
 
-def _check_min_scale_recursive(dist: Any, min_scale: float, torch: Any, cls_to_name: Mapping[type, str]) -> None:
+def _check_min_scale_recursive(dist: Any, min_scale: float, cls_to_name: Mapping[type, str]) -> None:
     name = cls_to_name.get(type(dist))
     if name is None:
         raise ContractViolation(f"distribution type {type(dist).__name__!r} is not on the exact-class allowlist")
     tol = min_scale * (1.0 - _MIN_SCALE_REL_TOL)
     if name == "Independent":
-        _check_min_scale_recursive(dist.base_dist, min_scale, torch, cls_to_name)
+        _check_min_scale_recursive(dist.base_dist, min_scale, cls_to_name)
         return
     if name == "MixtureSameFamily":
-        _check_min_scale_recursive(dist.component_distribution, min_scale, torch, cls_to_name)
+        _check_min_scale_recursive(dist.component_distribution, min_scale, cls_to_name)
         return
     if name in _DISCRETE_LEAF_NAMES:
         return
@@ -245,7 +245,7 @@ def validate_distribution(
         )
     if min_scale is not None:
         try:
-            _check_min_scale_recursive(dist, min_scale, torch, cls_to_name)
+            _check_min_scale_recursive(dist, min_scale, cls_to_name)
         except ContractViolation:
             raise
         except (ValueError, RuntimeError, OverflowError, TypeError) as exc:
@@ -635,7 +635,7 @@ def deserialize_distributions(
             raise ContractViolation(f"expected a {want} distribution; got {got} ({describe_distribution(dist)})")
         if min_scale is not None:
             try:
-                _check_min_scale_recursive(dist, min_scale, torch, cls_to_name)
+                _check_min_scale_recursive(dist, min_scale, cls_to_name)
             except (ValueError, RuntimeError, OverflowError, TypeError) as exc:
                 raise ContractViolation(f"min_scale check failed: {exc}") from None
         dists.append(dist)

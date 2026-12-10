@@ -712,7 +712,7 @@ def test_bad_data_split_raises_task_error_before_writing_run_json(cfg, tmp_path)
         run_dir=unassigned_dir,
         split=SplitConfig(strategy="values", by="exp", visible_values=("only_some",), hidden_values=("exp2",), lockbox_values=("exp3",)),
     )
-    with pytest.raises(TaskError, match="unassigned"):
+    with pytest.raises(TaskError, match="match no 'exp' value.*only_some"):  # a listed value absent from the data
         loop.Run(unassigned_cfg, stub(unassigned_cfg))
     assert not (unassigned_dir / "run.json").exists()
     assert not (unassigned_dir / "split.json").exists()
