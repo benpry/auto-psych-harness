@@ -160,13 +160,17 @@ def _read_stat_sources(stat_dir: Path) -> list[tuple[str, bytes, str]]:
 
 
 def hash_statistics(stat_dir: Path) -> dict[str, str]:
-    """SHA-256 hex digest of every ``stat_*.py`` file in ``stat_dir``."""
+    """SHA-256 hex digest of every ``stat_*.py`` file in ``stat_dir``.
+
+    Raises ``ContractViolation`` if ``stat_dir`` is not a directory or a
+    statistic file is unreadable."""
     return {name: digest for name, _, digest in _read_stat_sources(stat_dir)}
 
 
 def verify_report_freshness(report: CriticReport, stat_dir: Path) -> None:
     """Raise ``ValueError`` if ``stat_dir``'s current ``stat_*.py`` hashes do
-    not exactly match ``report.source_hashes``."""
+    not exactly match ``report.source_hashes``, and ``ContractViolation`` if
+    ``stat_dir`` is not a directory or a statistic file is unreadable."""
     current = hash_statistics(stat_dir)
     if current == report.source_hashes:
         return
