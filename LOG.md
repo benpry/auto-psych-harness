@@ -469,3 +469,12 @@ design.md now states the current design only. Background that used to sit there:
   meets fractions on average, and makes `stratify_by` a column check only.
 - **A listed split value that matches nothing is a bug, not a no-op.** Raise on every unmatched
   entry; values compare as strings, so YAML `1` silently misses data `1.0`.
+- **Check run-level consistency where the run opens, not where models run.** A run/family
+  discreteness mismatch checked only in the worker wrote `run.json`, then failed every seed as a
+  worker error on every resume. Plug-in compatibility checks belong in `Run.__init__`.
+- **A defence the worker also applies needs a test that disables the worker's copy.** With the
+  child's checks monkeypatched away by the model, only the harness-side check stands; without
+  such a test, removing it passed every test. Likewise, a shape guard that PyTorch would catch
+  later needs a test with constructors disabled.
+- **Bound what the harness keeps, not just each reply.** Phase 2 keeps every step's
+  distributions until scoring, so a per-reply cap still grew with the step count; cap the total.

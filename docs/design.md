@@ -232,7 +232,8 @@ maps each name in `PARAMS` to a scalar `float64` PyTorch tensor. Its options, al
 `run.json`: `is_discrete` (required) fixes the run's discreteness, so every model returns a pmf
 or every model a density and the two never rank in one zoo; a continuous run also needs
 `min_scale: float > 0` or an explicit `allow_unbounded_density: true`. A task family that
-declares the opposite `is_discrete` is a `TaskError`.
+declares the opposite `is_discrete` is a `TaskError` when the run opens, before `run.json` is
+written. The agent prompt states the run's discreteness and its `min_scale`.
 
 Only exact allowlisted classes (`type(dist) is cls`, never `isinstance`, so custom subclasses
 cannot forge `.log_prob()`) are accepted: `Normal`, `Categorical`, `Poisson`, `NegativeBinomial`,
@@ -248,7 +249,8 @@ Distributions cross the worker boundary as a compact JSON schema tree (nesting d
 rank ≤ 8) plus one contiguous little-endian `float64` buffer (zero pickle). Before constructing
 anything, the harness computes every spec's batch and event shapes from its tensor shapes as
 PyTorch would broadcast them, rejects any mismatch with the expected shapes, and caps the
-broadcast size of one reply's distributions at `MAX_DIST_ELEMENTS` (2^25), so a small payload
+broadcast size of one reply's distributions at `MAX_DIST_ELEMENTS` (2^22; phase 2 caps all its
+steps together, since it keeps them until scoring), so a small payload
 cannot exhaust harness memory. It then reconstructs genuine PyTorch distributions with
 `validate_args=True`, enforces `min_scale` on every `Normal` scale (the larger of the contract's
 and the family's), enforces the run's `is_discrete`, and evaluates `dist.log_prob(y)` itself.
