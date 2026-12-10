@@ -52,10 +52,11 @@ from auto_psych_harness.errors import ContractViolation, ModelFailure, TaskError
 
 MAX_DIST_DEPTH = 8
 MAX_TENSOR_NDIM = 8
-# Most elements the broadcast parameters of one call's distributions may span
-# (2**22 float64 values, 32 MiB; log_prob's temporaries are a few times that),
-# checked from the wire shapes before any distribution is built, so a small
-# payload cannot inflate in the harness. Phase 2 caps all its steps together.
+# Default for the contract's ``max_dist_elements`` option: the most elements the
+# broadcast parameters of one call's distributions may span (2**22 float64
+# values, 32 MiB; log_prob's temporaries are a few times that), checked from the
+# wire shapes before any distribution is built, so a small payload cannot
+# inflate in the harness. Phase 2 caps all its steps together.
 MAX_DIST_ELEMENTS = 2**22
 _MAX_WIRE_DIM = 2**31 - 1
 _MIN_SCALE_REL_TOL = 1e-12
@@ -116,6 +117,12 @@ def _validate_min_scale_arg(value: Any) -> float | None:
     ):
         raise ValueError(f"min_scale must be a positive finite float; got {value!r}")
     return float(value)
+
+
+def _validate_max_dist_elements_arg(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"max_dist_elements must be a positive integer; got {value!r}")
+    return value
 
 
 def resolve_min_scale(contract_min_scale: float | None, family_min_scale: float | None) -> float | None:
@@ -657,8 +664,10 @@ def deserialize_distribution(
     min_scale: float | None,
     expected_is_discrete: bool | None = None,
     max_depth: int = MAX_DIST_DEPTH,
+    max_elements: int = MAX_DIST_ELEMENTS,
 ) -> tuple[Any, bool]:
-    """Deserialize a single allowlisted distribution from ``(spec, raw_bytes)``."""
+    """Deserialize a single allowlisted distribution from ``(spec, raw_bytes)``,
+    capped at ``max_elements`` broadcast elements."""
     dists, is_discrete = deserialize_distributions(
         [spec],
         raw_bytes,
@@ -667,6 +676,7 @@ def deserialize_distribution(
         min_scale=min_scale,
         expected_is_discrete=expected_is_discrete,
         max_depth=max_depth,
+        max_elements=max_elements,
     )
     return dists[0], is_discrete
 
@@ -796,7 +806,11 @@ class TorchDistributionContract:
     every model must return a discrete distribution, or every model a
     continuous one, so pmf and density scores never rank in one zoo. A
     continuous run also needs ``min_scale`` or an explicit
-    ``allow_unbounded_density: true``; both are contract options, so
+    ``allow_unbounded_density: true``. ``max_dist_elements`` (default
+    ``MAX_DIST_ELEMENTS``, 2**22) caps the broadcast elements one reply's
+    distributions may span (phase 2: all its steps together), in ``validate``,
+    ``check_model`` and both worker phases; ``check_dist_elements`` refuses a
+    run whose data no reply could fit. All are contract options, so
     ``run.json`` records them.
     """
 
@@ -810,6 +824,7 @@ class TorchDistributionContract:
         is_discrete: bool | None = None,
         min_scale: float | None = None,
         allow_unbounded_density: bool = False,
+        max_dist_elements: int = MAX_DIST_ELEMENTS,
     ) -> None:
         if not isinstance(is_discrete, bool):
             raise ValueError(f"the torch_distribution contract needs is_discrete: true or false; got {is_discrete!r}")
@@ -818,6 +833,7 @@ class TorchDistributionContract:
         self.is_discrete = is_discrete
         self.min_scale = _validate_min_scale_arg(min_scale)
         self.allow_unbounded_density = allow_unbounded_density
+        self.max_dist_elements = _validate_max_dist_elements_arg(max_dist_elements)
         if allow_unbounded_density and self.min_scale is not None:
             raise ValueError("set min_scale or allow_unbounded_density, not both")
         if not is_discrete and self.min_scale is None and not allow_unbounded_density:
@@ -833,6 +849,34 @@ class TorchDistributionContract:
                 f"the run's is_discrete ({self.is_discrete}) contradicts the {family.name!r} family's ({declared})"
             )
         return self.is_discrete
+
+    def check_dist_elements(self, family: Any, data: Mapping[str, ModelData], n_draws: int) -> None:
+        """``TaskError`` unless the smallest reply each worker job could send
+        fits ``max_dist_elements``, so a dataset too big for the cap fails when
+        the run opens instead of rejecting every model.
+
+        ``data`` maps ``"visible"`` (phase 1, the fit) and each held-out split
+        (one phase-2 job each, its steps capped together) to its trials. A
+        reply holds one distribution per draw, each with batch shape ``(n,)``
+        and the run's event shape (the family's, or the responses'), and no
+        allowlisted distribution spans fewer than ``n * prod(event_shape)``
+        broadcast elements, so the smallest reply spans
+        ``n_draws * n * prod(event_shape)``."""
+        event_shape = getattr(family, "event_shape", None)
+        if event_shape is None:
+            event_shape = _stack_y(family, data["visible"].y).shape[1:]
+        per_trial = n_draws * math.prod(event_shape)
+        split, n = max(((s, len(d)) for s, d in data.items()), key=lambda item: item[1])
+        need = per_trial * n
+        if need > self.max_dist_elements:
+            raise TaskError(
+                f"the torch_distribution contract's max_dist_elements ({self.max_dist_elements}) is too small "
+                f"for this run: one reply for the {split} split spans at least {need} broadcast elements "
+                f"({n_draws} draw(s) x {n} trials x {math.prod(event_shape)} values per response); set "
+                f"contract: {{name: torch_distribution, max_dist_elements: {need}}} or more (about "
+                f"{8 * need / 2**20:.0f} MiB of float64 per parameter tensor, and log_prob's temporaries "
+                f"a few times that)"
+            )
 
     @staticmethod
     def declared_params(tree: ast.Module, filename: str) -> tuple[str, ...]:
@@ -924,6 +968,7 @@ class TorchDistributionContract:
                     expected_event_shape=expected_event,
                     min_scale=eff_min_scale,
                     expected_is_discrete=expected_is_discrete,
+                    max_elements=self.max_dist_elements,
                 )
                 rebuilt_lp = log_posterior_predictive_torch([rebuilt], y_np)
                 if not bool(np.all(np.isfinite(rebuilt_lp))):
@@ -978,6 +1023,7 @@ class TorchDistributionContract:
             expected_event_shape=expected_event,
             min_scale=model.min_scale,
             expected_is_discrete=model.is_discrete,
+            max_elements=self.max_dist_elements,
         )
         rebuilt_lp = log_posterior_predictive_torch([rebuilt], y_np)
         if not bool(np.all(np.isfinite(rebuilt_lp))):

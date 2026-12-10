@@ -1142,7 +1142,8 @@ def test_max_dist_elements_sets_the_phase2_cap_on_all_steps_together(write_model
         assert res["status"] == "ok", res
     else:
         assert res["status"] == "model_failure" and res["reason"] == HELD_OUT_FAILURE, res
-        assert "more than 17 elements" in res["detail"]
+        # The third step is refused: the first two kept 12 of the 17 elements.
+        assert "hidden step 2: the distributions broadcast to more than 5 elements" in res["detail"]
 
 
 def test_a_max_dist_elements_above_the_default_admits_a_reply_past_2_to_the_22(write_model):

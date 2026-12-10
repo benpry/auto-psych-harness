@@ -570,3 +570,16 @@ design.md now states the current design only. Background that used to sit there:
 - **A test that passes at once proves nothing until a mutation makes it fail.** For tests that
   pin existing behaviour, break the line each one guards (reorder a record write and a check,
   drop a marker cleanup, catch the wrong type) and watch it fail before trusting it.
+
+## 2026-12-10: torch_distribution element cap as a contract option
+
+- **A cap sized against hostile payloads also bounds honest ones: make it an option and check it
+  against the data when the run opens.** The fixed 2^22-element cap rejected every model, seeds
+  included, once trials × event size passed it, each with the cause buried in its rejection.
+  Compute the smallest footprint any valid reply could have and fail at open with the value to set.
+- **A run-open size check must use a lower bound every valid model shares.** Use draws × trials ×
+  prod(event_shape), never a typical size, so the check can never refuse a run some model could serve.
+- **When a limit is forwarded through several layers, test raising it past the default end to end.**
+  Lowering it shows one layer enforces it; raising it shows no layer still applies the old constant.
+- **Limits on one path stack.** The worker's byte cap on a reply buffer still binds after the element
+  cap is raised; document every ceiling on the path together.
