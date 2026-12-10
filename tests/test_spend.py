@@ -326,8 +326,8 @@ class ConcurrencyRecordingBackend(PricedStubBackend):
 @pytest.mark.slow
 def test_parallel_slots_with_a_budget_and_no_max_call_usd_never_overshoot(tmp_path):
     base = load_config(TOY / "config.yaml")
-    cfg = replace(base, run_dir=tmp_path / "run", budget_usd=1.00, max_call_usd=None, parallel_slots=True)
-    assert cfg.slots == 3
+    # Four slots: after the first call, three would launch at once without the reservations.
+    cfg = replace(base, run_dir=tmp_path / "run", budget_usd=1.00, max_call_usd=None, parallel_slots=True, slots=4)
     backend = ConcurrencyRecordingBackend(StubAgentBackend(cfg.agent.options["proposals"]), cost_per_call=0.30)
 
     with pytest.raises(InfrastructureError, match="budget"):
