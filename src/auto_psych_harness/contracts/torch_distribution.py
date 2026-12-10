@@ -305,7 +305,12 @@ def validate_distribution(
             f"expected distribution event_shape {tuple(expected_event_shape)}; got {tuple(dist.event_shape)}"
         )
     if min_scale is not None:
-        _check_min_scale_recursive(dist, min_scale, torch, cls_to_name)
+        try:
+            _check_min_scale_recursive(dist, min_scale, torch, cls_to_name)
+        except ContractViolation:
+            raise
+        except (ValueError, RuntimeError, OverflowError, TypeError) as exc:
+            raise ContractViolation(f"could not verify min_scale on {describe_distribution(dist)}: {exc}") from None
     return is_discrete
 
 
@@ -665,16 +670,26 @@ def log_posterior_predictive_torch(dists: Sequence[Any], y: np.ndarray) -> np.nd
     if not dists:
         raise ContractViolation("expected at least one distribution draw")
     y_tensor = torch.as_tensor(np.ascontiguousarray(y, dtype=np.float64), dtype=torch.float64)
+    expected_batch = (len(y_tensor),)
+    expected_event = tuple(y_tensor.shape[1:])
     terms: list[np.ndarray] = []
     with torch.no_grad():
         for dist in dists:
+            if tuple(dist.batch_shape) != expected_batch:
+                raise ContractViolation(
+                    f"expected distribution batch_shape {expected_batch}; got {tuple(dist.batch_shape)}"
+                )
+            if tuple(dist.event_shape) != expected_event:
+                raise ContractViolation(
+                    f"expected distribution event_shape {expected_event}; got {tuple(dist.event_shape)}"
+                )
             try:
                 lp = dist.log_prob(y_tensor)
             except (ValueError, RuntimeError) as exc:
                 raise ContractViolation(f"log_prob failed on responses: {exc}") from None
             lp_np = np.asarray(lp.detach().cpu().numpy(), dtype=np.float64)
-            if lp_np.shape != (len(y),):
-                raise ContractViolation(f"expected pointwise log_prob of shape ({len(y)},); got {lp_np.shape}")
+            if lp_np.shape != expected_batch:
+                raise ContractViolation(f"expected pointwise log_prob of shape {expected_batch}; got {lp_np.shape}")
             terms.append(lp_np)
     if len(terms) == 1:
         return terms[0]
@@ -713,7 +728,12 @@ class TorchDistributionModel:
 
     def predict_dist(self, params: Mapping[str, Any], context: Any, n: int) -> Any:
         """Call ``module.predict`` and validate allowlist, shapes, and ``min_scale``."""
-        dist = self.module.predict(self.model_params_torch(params), context)
+        try:
+            dist = self.module.predict(self.model_params_torch(params), context)
+        except ContractViolation:
+            raise
+        except (ValueError, RuntimeError) as exc:
+            raise ContractViolation(f"predict failed: {exc}") from None
         validate_distribution(
             dist,
             expected_batch=n,
@@ -734,7 +754,23 @@ class TorchDistributionModel:
         torch = _require_torch("torch_distribution")
         dist = self.predict_dist(params, data.context, len(data))
         y_tensor = torch.as_tensor(_stack_y(self.family, data.y), dtype=torch.float64)
-        return dist.log_prob(y_tensor)
+        expected_batch = (len(y_tensor),)
+        expected_event = tuple(y_tensor.shape[1:])
+        if tuple(dist.batch_shape) != expected_batch:
+            raise ContractViolation(
+                f"expected distribution batch_shape {expected_batch}; got {tuple(dist.batch_shape)}"
+            )
+        if tuple(dist.event_shape) != expected_event:
+            raise ContractViolation(
+                f"expected distribution event_shape {expected_event}; got {tuple(dist.event_shape)}"
+            )
+        try:
+            lp = dist.log_prob(y_tensor)
+        except (ValueError, RuntimeError) as exc:
+            raise ContractViolation(f"log_prob failed on responses: {exc}") from None
+        if tuple(lp.shape) != expected_batch:
+            raise ContractViolation(f"expected pointwise log_prob of shape {expected_batch}; got {tuple(lp.shape)}")
+        return lp
 
     def pointwise_loglik(self, params: Mapping[str, float], data: ModelData) -> np.ndarray:
         """Pointwise log-likelihood as a ``float64`` NumPy array."""

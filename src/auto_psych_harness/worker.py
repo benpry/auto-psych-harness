@@ -500,6 +500,7 @@ def _held_out_distributions(
     deadline: float | None,
     n_draws: int,
     *,
+    expected_event_shape: tuple[int, ...],
     expected_is_discrete: bool,
     min_scale: float | None,
 ) -> dict[str, list[tuple[np.ndarray, list[Any]]]] | str:
@@ -511,7 +512,7 @@ def _held_out_distributions(
 
     distributions: dict[str, list[tuple[np.ndarray, list[Any]]]] = {}
     spec_cap = DIST_SPEC_CAP_PER_DRAW * n_draws
-    expected_event = getattr(family, "event_shape", None)
+    expected_event = expected_event_shape
     for split, steps in job.predict.items():
         split_dists: list[tuple[np.ndarray, list[Any]]] = []
         for t, step in enumerate(steps):
@@ -847,19 +848,21 @@ def run_job(
             eff_min_scale = resolve_min_scale(
                 getattr(contract_obj, "min_scale", None), getattr(family, "min_scale", None)
             )
+            y_vis = (
+                family.stack_responses(job.train.y)
+                if hasattr(family, "stack_responses")
+                else np.asarray(job.train.y, dtype=np.float64)
+            )
+            fam_event = getattr(family, "event_shape", None)
+            expected_event_shape = tuple(fam_event) if fam_event is not None else tuple(y_vis.shape[1:])
             try:
                 visible_dists, is_discrete = deserialize_distributions(
                     result["visible_specs"],
                     raw_visible,
                     expected_batch=len(job.train),
-                    expected_event_shape=getattr(family, "event_shape", None),
+                    expected_event_shape=expected_event_shape,
                     min_scale=eff_min_scale,
                     expected_is_discrete=getattr(family, "is_discrete", None),
-                )
-                y_vis = (
-                    family.stack_responses(job.train.y)
-                    if hasattr(family, "stack_responses")
-                    else np.asarray(job.train.y, dtype=np.float64)
                 )
                 train_loglik = float(np.sum(log_posterior_predictive_torch(visible_dists, y_vis)))
             except ContractViolation as exc:
@@ -872,6 +875,7 @@ def run_job(
                 family,
                 deadline,
                 n_draws,
+                expected_event_shape=expected_event_shape,
                 expected_is_discrete=is_discrete,
                 min_scale=eff_min_scale,
             )
