@@ -402,6 +402,9 @@ entries after the best in rotation by round.
   `max_call_usd` and the costliest call so far; a call of unknown cost (no usage
   reported, as after a timeout) is charged `max_call_usd`. A call already running is not
   stopped, so that one call can still overshoot if it costs more than its estimate.
+  With parallel slots, each call in flight reserves that estimate, and a call launches only if
+  spent plus reserved plus its own estimate fits; while no cost is known (the estimate is 0),
+  at most one call is in flight.
 
 ## Command line
 

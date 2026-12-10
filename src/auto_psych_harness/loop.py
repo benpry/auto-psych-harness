@@ -208,7 +208,7 @@ class Run:
         self.ledger = Ledger(self.dir / "ledger.jsonl")
         self.spend = SpendTracker(self.dir, prices=prices)
         self.cache = FitCache(self.dir / "fit_cache") if cfg.fit_cache else None
-        self._spend_lock = threading.Lock()
+        self._spend_lock = threading.Condition()  # guards spend records and in-flight reservations
         self._inflight_calls = 0
         self._tls = threading.local()
         self._open()
@@ -702,26 +702,29 @@ class Run:
         self._settle(ev, entry_id, {**where, "call_id": repair_id, "attempt": "repair"})
 
     def _acquire_budget_slot(self) -> None:
+        """Reserve the next agent call's cost before it launches; the budget fails closed.
+
+        Each call in flight is reserved at the estimate ``max(max_call_usd or 0, costliest
+        call so far)``, and a call launches only if spent plus reserved plus its own estimate
+        stays within ``budget_usd`` (``check_budget`` on what the reservations leave), else
+        ``InfrastructureError``. While nothing is known (the estimate is 0), a call waits until
+        no other is in flight, so at most one unpriced call runs at a time."""
         with self._spend_lock:
             if self.cfg.budget_usd is not None:
-                if self._inflight_calls == 0:
-                    self.spend.check_budget(self.cfg.budget_usd, self.cfg.max_call_usd)
-                else:
-                    costs = [r.get("cost_usd") for r in self.spend.records()]
-                    known = [float(c) for c in costs if c is not None]
+                while True:
+                    known = [float(r["cost_usd"]) for r in self.spend.records() if r.get("cost_usd") is not None]
                     estimate = max([self.cfg.max_call_usd or 0.0, *known])
-                    remaining = self.cfg.budget_usd - estimate * self._inflight_calls
-                    if remaining <= 0:
-                        raise InfrastructureError(
-                            f"run budget exceeded with {self._inflight_calls} calls already in flight "
-                            f"(budget_usd=${self.cfg.budget_usd:.4f})"
-                        )
-                    self.spend.check_budget(remaining, self.cfg.max_call_usd)
+                    if estimate > 0 or self._inflight_calls == 0:
+                        break
+                    self._spend_lock.wait()
+                self.spend.check_budget(self.cfg.budget_usd - estimate * self._inflight_calls,
+                                        self.cfg.max_call_usd)
             self._inflight_calls += 1
 
     def _release_budget_slot(self) -> None:
         with self._spend_lock:
             self._inflight_calls -= 1
+            self._spend_lock.notify_all()
 
     def _attempt(
         self,
