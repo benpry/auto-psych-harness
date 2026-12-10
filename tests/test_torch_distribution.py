@@ -803,3 +803,17 @@ def test_a_run_whose_smallest_reply_exceeds_max_dist_elements_is_a_task_error(fa
         contract.check_dist_elements(family, data, n_draws)
     get_contract("torch_distribution", is_discrete=False, min_scale=0.05,
                  max_dist_elements=need).check_dist_elements(family, data, n_draws)
+
+
+def test_the_max_dist_elements_hint_adds_to_the_runs_options_rather_than_replacing_them():
+    """A hint spelled as a whole ``contract:`` mapping drops ``is_discrete`` and
+    ``min_scale``, which a torch run must state, so pasting it fails validation."""
+    from auto_psych_harness.errors import TaskError
+
+    contract = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
+    data = _splits(5462, 10, 10)
+    with pytest.raises(TaskError) as info:
+        contract.check_dist_elements(TorchDistributionFamily(event_shape=(768,)), data, 1)
+    message = str(info.value)
+    assert "{name: torch_distribution" not in message
+    assert f"add max_dist_elements: {5462 * 768} (or more) to the run's contract options" in message
