@@ -8,7 +8,9 @@ A hand-set number (:func:`find_hand_set_numbers`) is a ``float`` literal outside
 top-level ``PARAMS`` assignment, signed if written with unary ``-``, other than
 ``0.0``, ``1.0``, ``-1.0`` and epsilons of at most ``1e-6`` in size. Integer
 literals are exempt: shapes, axes, indices and counts are legitimate. The gate is a
-heuristic, not a proof: ``1 / 2``, ``float("0.3")`` or ``math.pi`` evade it.
+heuristic, not a proof: ``1 / 2``, ``float("0.3")`` or ``math.pi`` evade it, and so do
+an exempt epsilon used as a scale (``x * 1e-7``, ``1 / 1e-7``) and complex literals
+(``0.3j``), which are not floats.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from auto_psych_harness.errors import ContractViolation
 
 BENIGN_FLOATS = (0.0, 1.0, -1.0)
 EPSILON_MAX = 1e-6  # a float literal this small (in absolute value) is a numerical epsilon
+# ...and exempt even where it scales a value (``x * 1e-7``, ``1 / 1e-7``), which evades the gate.
 
 
 @dataclass(frozen=True)
@@ -234,8 +237,9 @@ def try_measure_complexity(source: bytes | str, *, n_params: int | None = None) 
 
 
 def check_no_hand_set_numbers(source: bytes | str, filename: str = "model.py") -> None:
-    """Raise :class:`ContractViolation` if ``source`` contains hand-set numeric
-    literals outside top-level ``PARAMS`` and the benign structural allowlist."""
+    """Raise :class:`ContractViolation` if ``source`` contains hand-set numbers
+    (:func:`find_hand_set_numbers`): float literals outside top-level ``PARAMS``
+    other than ``0.0``, ``±1.0`` and epsilons of at most ``EPSILON_MAX``."""
     try:
         text = source.decode("utf-8") if isinstance(source, bytes) else source
         tree = ast.parse(text)
