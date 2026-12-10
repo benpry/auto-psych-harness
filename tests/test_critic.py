@@ -1,0 +1,612 @@
+"""Tests for the standalone sandboxed critic package (scoring, evaluator, workspace, prompt)."""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+import time
+from importlib.resources import files
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from auto_psych_harness.critic import (
+    MAX_STATS,
+    CriticReport,
+    StatisticResult,
+    benjamini_hochberg,
+    evaluate_statistics,
+    group_bootstrap_indices,
+    hash_statistics,
+    prepare_critic_workspace,
+    render_critiques_md,
+    score_statistic,
+    validate_critic_params,
+    verify_report_freshness,
+)
+from auto_psych_harness.errors import ContractViolation
+from auto_psych_harness.records import SCHEMA_VERSION, read_json, read_table
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _sample_data(n_groups: int = 12, n_replicates: int = 45, seed: int = 7):
+    """Build synthetic human trials (varying group sizes) and model replicates."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for g in range(n_groups):
+        n_trials = 2 + (g % 4)  # variable trials per group (2..5)
+        for t in range(n_trials):
+            rows.append(
+                {
+                    "group_id": f"g{g:02d}",
+                    "trial": t,
+                    "x": float(rng.normal(0.0, 1.0)),
+                    "y": float(rng.normal(2.0, 0.5)),
+                }
+            )
+    human_df = pd.DataFrame(rows)
+    replicate_dfs = []
+    for _ in range(n_replicates):
+        rep = human_df.copy()
+        rep["y"] = rng.normal(0.0, 0.5, size=len(rep))
+        replicate_dfs.append(rep)
+    return human_df, replicate_dfs
+
+
+# ---------------------------------------------------------------------------
+# Fast unit tests: scoring
+# ---------------------------------------------------------------------------
+
+
+class TestValidateCriticParams:
+    def test_refuses_replicate_count_at_or_above_alpha_floor(self):
+        # At alpha=0.05, n_replicates=39 gives min p = 2/40 = 0.05 >= 0.05 -> refuse.
+        with pytest.raises(ValueError, match="p-value"):
+            validate_critic_params(n_replicates=39, alpha=0.05, n_bootstrap=50)
+        with pytest.raises(ValueError, match="p-value"):
+            validate_critic_params(n_replicates=10, alpha=0.05, n_bootstrap=50)
+
+    def test_accepts_replicate_count_below_alpha_floor(self):
+        # At alpha=0.05, n_replicates=40 gives min p = 2/41 = 0.04878 < 0.05 -> OK.
+        validate_critic_params(n_replicates=40, alpha=0.05, n_bootstrap=50)
+        validate_critic_params(n_replicates=20, alpha=0.10, n_bootstrap=20)
+
+    @pytest.mark.parametrize(
+        "n_replicates, alpha, n_bootstrap",
+        [
+            (0, 0.05, 50),
+            (-5, 0.05, 50),
+            (True, 0.05, 50),
+            (40, 0.0, 50),
+            (40, 1.0, 50),
+            (40, -0.1, 50),
+            (40, float("nan"), 50),
+            (40, float("inf"), 50),
+            (40, True, 50),
+            (40, 0.05, 0),
+            (40, 0.05, 1),
+            (40, 0.05, -10),
+            (40, 0.05, False),
+        ],
+    )
+    def test_rejects_invalid_parameter_values(self, n_replicates, alpha, n_bootstrap):
+        with pytest.raises(ValueError):
+            validate_critic_params(n_replicates=n_replicates, alpha=alpha, n_bootstrap=n_bootstrap)
+
+
+class TestScoreStatistic:
+    def test_exact_rank_two_sided_p_value_and_gap(self):
+        reps = [float(i) for i in range(1, 41)]  # 1..40, n_rep=40
+        boots = [49.0, 50.0, 51.0, 52.0]
+
+        model_mean, model_sd, human_boot_sd, gap_human_sds, p_value = score_statistic(50.0, reps, boots)
+
+        assert model_mean == pytest.approx(20.5)
+        assert model_sd == pytest.approx(float(np.std(reps, ddof=1)))
+        assert human_boot_sd == pytest.approx(float(np.std(boots, ddof=1)))
+        assert gap_human_sds == pytest.approx((50.0 - 20.5) / float(np.std(boots, ddof=1)))
+        # n_ge = 0, n_le = 40 -> p = 2 * (0 + 1) / (40 + 1) = 2 / 41
+        assert p_value == pytest.approx(2.0 / 41.0)
+
+    def test_extreme_low_and_center_p_values(self):
+        reps = [10.0, 20.0, 30.0, 40.0, 50.0]
+        boots = [0.0, 2.0]
+
+        # Extreme low: n_le=0, n_ge=5 -> 2*(0+1)/6 = 1/3
+        _, _, _, gap_low, p_low = score_statistic(5.0, reps, boots)
+        assert p_low == pytest.approx(2.0 / 6.0)
+        assert gap_low < 0
+
+        # Exact median: n_le=3, n_ge=3 -> 2*4/6 = 4/3 clamped to 1.0
+        _, _, _, gap_mid, p_mid = score_statistic(30.0, reps, boots)
+        assert p_mid == 1.0
+        assert gap_mid == pytest.approx(0.0)
+
+    def test_zero_human_boot_sd_handled_cleanly_and_json_safe(self):
+        reps = [1.0, 2.0, 3.0, 4.0]  # mean = 2.5
+
+        # Equal to model_mean -> gap is 0.0
+        _, _, boot_sd_eq, gap_eq, _ = score_statistic(2.5, reps, [2.5, 2.5, 2.5])
+        assert boot_sd_eq == 0.0
+        assert gap_eq == 0.0
+
+        # Above model_mean -> +inf
+        _, _, boot_sd_hi, gap_hi, _ = score_statistic(5.0, reps, [5.0, 5.0, 5.0])
+        assert boot_sd_hi == 0.0
+        assert math.isinf(gap_hi) and gap_hi > 0
+
+        # Below model_mean -> -inf
+        _, _, boot_sd_lo, gap_lo, _ = score_statistic(0.0, reps, [0.0, 0.0, 0.0])
+        assert boot_sd_lo == 0.0
+        assert math.isinf(gap_lo) and gap_lo < 0
+
+        # StatisticResult must serialize with strict JSON (allow_nan=False) and round-trip.
+        for gap in (gap_eq, gap_hi, gap_lo):
+            res = StatisticResult(
+                name="stat_const",
+                description="constant human stat",
+                direction="higher means more",
+                human_value=5.0,
+                model_mean=2.5,
+                model_sd=1.29,
+                human_boot_sd=0.0,
+                gap_human_sds=gap,
+                p_value=0.4,
+                q_value=0.4,
+                significant=False,
+            )
+            record = res.to_record()
+            dumped = json.dumps(record, allow_nan=False)
+            assert "Infinity" not in dumped and "NaN" not in dumped
+            restored = StatisticResult.from_record(json.loads(dumped))
+            assert restored == res
+
+    def test_rejects_non_finite_inputs(self):
+        with pytest.raises(ValueError):
+            score_statistic(float("nan"), [1.0, 2.0], [1.0, 2.0])
+        with pytest.raises(ValueError):
+            score_statistic(1.0, [1.0, float("inf")], [1.0, 2.0])
+        with pytest.raises(ValueError):
+            score_statistic(1.0, [1.0, 2.0], [1.0, float("nan")])
+
+
+class TestBenjaminiHochberg:
+    def test_exact_step_up_q_values_and_significance(self):
+        # Sorted p-values: 0.005 (r=1), 0.01 (r=2), 0.04 (r=3), 0.03 (r=4 -> wait: 0.03 is r=3, 0.04 is r=4)
+        # m = 5: sorted = [0.005, 0.01, 0.03, 0.04, 0.20]
+        # raw = [0.025, 0.025, 0.05, 0.05, 0.20] -> monotonic: [0.025, 0.025, 0.05, 0.05, 0.20]
+        ps = [0.20, 0.01, 0.04, 0.005, 0.03]
+        qs, sigs = benjamini_hochberg(ps, alpha=0.05)
+        assert qs == pytest.approx([0.20, 0.025, 0.05, 0.025, 0.05])
+        assert sigs == [False, True, True, True, True]
+
+    def test_monotonicity_enforcement(self):
+        # m = 3: [0.02, 0.021, 0.5]
+        # raw = [0.06, 0.0315, 0.5] -> right-to-left min makes q[0] = 0.0315!
+        qs, sigs = benjamini_hochberg([0.02, 0.021, 0.5], alpha=0.05)
+        assert qs == pytest.approx([0.0315, 0.0315, 0.5])
+        assert sigs == [True, True, False]
+
+    def test_handles_none_and_failed_entries_gracefully(self):
+        # Only 2 valid p-values -> m = 2: 0.01*2/1=0.02, 0.2*2/2=0.2
+        qs, sigs = benjamini_hochberg([None, 0.2, None, 0.01], alpha=0.05)
+        assert qs[0] is None and qs[2] is None
+        assert qs[1] == pytest.approx(0.2)
+        assert qs[3] == pytest.approx(0.02)
+        assert sigs == [False, False, False, True]
+
+    def test_all_none_and_empty(self):
+        assert benjamini_hochberg([], alpha=0.05) == ([], [])
+        assert benjamini_hochberg([None, None], alpha=0.05) == ([None, None], [False, False])
+
+
+class TestGroupBootstrapIndices:
+    def test_resamples_whole_groups_never_splitting_trials(self):
+        # Unequal group sizes: g0 (3 trials), g1 (1 trial), g2 (4 trials), g3 (2 trials)
+        groups = ["g0", "g0", "g0", "g1", "g2", "g2", "g2", "g2", "g3", "g3"]
+        group_to_rows = {
+            "g0": [0, 1, 2],
+            "g1": [3],
+            "g2": [4, 5, 6, 7],
+            "g3": [8, 9],
+        }
+        draws = group_bootstrap_indices(groups, n_bootstrap=50, seed=123)
+        assert len(draws) == 50
+
+        saw_varying_lengths = set()
+        for idx in draws:
+            assert isinstance(idx, np.ndarray)
+            saw_varying_lengths.add(len(idx))
+            counts = np.bincount(idx, minlength=len(groups))
+            total_groups_drawn = 0
+            for rows in group_to_rows.values():
+                # Every trial in a group must appear the exact same number of times!
+                row_counts = {int(counts[r]) for r in rows}
+                assert len(row_counts) == 1
+                total_groups_drawn += next(iter(row_counts))
+            assert total_groups_drawn == len(group_to_rows)
+        # Because group sizes vary and sampling is with replacement, total trial count varies.
+        assert len(saw_varying_lengths) > 1
+
+    def test_deterministic_from_seed(self):
+        groups = ["a", "a", "b", "c", "c", "c", "d"]
+        d1 = group_bootstrap_indices(groups, n_bootstrap=10, seed=42)
+        d2 = group_bootstrap_indices(groups, n_bootstrap=10, seed=42)
+        d3 = group_bootstrap_indices(groups, n_bootstrap=10, seed=99)
+        assert all(np.array_equal(a, b) for a, b in zip(d1, d2, strict=True))
+        assert any(not np.array_equal(a, b) for a, b in zip(d1, d3, strict=True))
+
+
+# ---------------------------------------------------------------------------
+# Fast unit tests: hashes, freshness, rendering, workspace, prompt
+# ---------------------------------------------------------------------------
+
+
+class TestHashesAndFreshness:
+    def test_hash_statistics_and_verify_freshness(self, tmp_path: Path):
+        (tmp_path / "stat_a.py").write_text("DESCRIPTION = 'a'\n", encoding="utf-8")
+        (tmp_path / "stat_b.py").write_text("DESCRIPTION = 'b'\n", encoding="utf-8")
+        (tmp_path / "helper.py").write_text("# ignored\n", encoding="utf-8")
+
+        hashes = hash_statistics(tmp_path)
+        assert set(hashes) == {"stat_a.py", "stat_b.py"}
+        assert all(len(h) == 64 for h in hashes.values())
+
+        report = CriticReport(
+            results=(),
+            source_hashes=hashes,
+            n_replicates=40,
+            n_bootstrap=50,
+            alpha=0.05,
+        )
+        verify_report_freshness(report, tmp_path)
+
+        # Modify a file -> stale
+        (tmp_path / "stat_a.py").write_text("DESCRIPTION = 'changed'\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="stat_a.py"):
+            verify_report_freshness(report, tmp_path)
+
+        # Restore and add a new file -> stale
+        (tmp_path / "stat_a.py").write_text("DESCRIPTION = 'a'\n", encoding="utf-8")
+        (tmp_path / "stat_c.py").write_text("DESCRIPTION = 'c'\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="stat_c.py"):
+            verify_report_freshness(report, tmp_path)
+
+        # Remove stat_c and stat_b -> stale
+        (tmp_path / "stat_c.py").unlink()
+        (tmp_path / "stat_b.py").unlink()
+        with pytest.raises(ValueError, match="stat_b.py"):
+            verify_report_freshness(report, tmp_path)
+
+    def test_hash_statistics_rejects_symlinks(self, tmp_path: Path):
+        target = tmp_path / "other.py"
+        target.write_text("DESCRIPTION = 'x'\n", encoding="utf-8")
+        (tmp_path / "stat_link.py").symlink_to(target)
+        with pytest.raises(ContractViolation, match="symbolic link"):
+            hash_statistics(tmp_path)
+
+
+class TestRenderCritiquesMd:
+    def test_ranks_by_abs_gap_human_sds_not_p_value(self):
+        r_small_gap_tiny_p = StatisticResult(
+            name="stat_tiny_p_small_gap",
+            description="small effect, tiny p",
+            direction="higher = more",
+            human_value=1.1,
+            model_mean=1.0,
+            model_sd=0.01,
+            human_boot_sd=0.1,
+            gap_human_sds=1.0,
+            p_value=0.001,
+            q_value=0.003,
+            significant=True,
+        )
+        r_large_neg_gap = StatisticResult(
+            name="stat_large_neg_gap",
+            description="large negative effect",
+            direction="lower = faster",
+            human_value=0.0,
+            model_mean=5.0,
+            model_sd=0.5,
+            human_boot_sd=1.0,
+            gap_human_sds=-5.0,
+            p_value=0.04,
+            q_value=0.04,
+            significant=True,
+        )
+        r_inf_gap = StatisticResult(
+            name="stat_inf_gap",
+            description="human never does X, model does",
+            direction="",
+            human_value=0.0,
+            model_mean=0.25,
+            model_sd=0.05,
+            human_boot_sd=0.0,
+            gap_human_sds=float("-inf"),
+            p_value=0.02,
+            q_value=0.03,
+            significant=True,
+        )
+        r_failed = StatisticResult(
+            name="stat_broken",
+            description="",
+            error="statistic exceeded time limit of 2 s",
+        )
+
+        report = CriticReport(
+            results=(r_small_gap_tiny_p, r_large_neg_gap, r_inf_gap, r_failed),
+            source_hashes={},
+            n_replicates=50,
+            n_bootstrap=100,
+            alpha=0.05,
+        )
+        md = render_critiques_md(report)
+
+        pos_inf = md.index("stat_inf_gap")
+        pos_neg = md.index("stat_large_neg_gap")
+        pos_small = md.index("stat_tiny_p_small_gap")
+        pos_broken = md.index("stat_broken")
+
+        assert pos_inf < pos_neg < pos_small < pos_broken
+        assert "small effect, tiny p" in md
+        assert "lower = faster" in md
+        assert "time limit" in md
+
+
+class TestPrepareCriticWorkspace:
+    def test_stages_data_carries_over_valid_stats_and_writes_previous_results(self, tmp_path: Path):
+        human_df, rep_dfs = _sample_data(n_groups=6, n_replicates=4, seed=1)
+        prev_dir = tmp_path / "prev_critic"
+        prev_dir.mkdir()
+
+        valid_src = (
+            "DESCRIPTION = 'mean response'\n"
+            "def test_statistic(df):\n"
+            "    return float(df['y'].mean())\n"
+        )
+        (prev_dir / "stat_keep.py").write_text(valid_src, encoding="utf-8")
+        (prev_dir / "stat_errored.py").write_text(valid_src, encoding="utf-8")
+        (prev_dir / "stat_syntax.py").write_text("def broken(:\n", encoding="utf-8")
+        outside = tmp_path / "secret.py"
+        outside.write_text("DESCRIPTION = 'secret'\n", encoding="utf-8")
+        (prev_dir / "stat_link.py").symlink_to(outside)
+
+        prev_report = CriticReport(
+            results=(
+                StatisticResult(
+                    name="stat_keep",
+                    description="mean response",
+                    human_value=2.0,
+                    model_mean=0.0,
+                    model_sd=0.1,
+                    human_boot_sd=0.0,
+                    gap_human_sds=float("inf"),
+                    p_value=0.02,
+                    q_value=0.02,
+                    significant=True,
+                ),
+                StatisticResult(
+                    name="stat_errored",
+                    description="failed last round",
+                    error="ZeroDivisionError",
+                ),
+            ),
+            source_hashes={"stat_keep.py": "a" * 64, "stat_errored.py": "b" * 64},
+            n_replicates=40,
+            n_bootstrap=50,
+            alpha=0.05,
+        )
+
+        ws = tmp_path / "round_002_critic"
+        returned = prepare_critic_workspace(
+            ws,
+            visible_df=human_df,
+            replicate_dfs=rep_dfs,
+            previous_stat_dir=prev_dir,
+            previous_report=prev_report,
+        )
+        assert returned == ws
+
+        # Visible data & replicates staged cleanly
+        staged_vis = read_table(ws / "data" / "visible.jsonl")
+        assert len(staged_vis) == len(human_df)
+        rep_files = sorted((ws / "data" / "replicates").glob("rep_*.jsonl"))
+        assert len(rep_files) == len(rep_dfs)
+        assert len(read_table(rep_files[0])) == len(rep_dfs[0])
+
+        # Only valid non-errored stat carried over
+        assert (ws / "stat_keep.py").read_text(encoding="utf-8") == valid_src
+        assert not (ws / "stat_errored.py").exists()
+        assert not (ws / "stat_syntax.py").exists()
+        assert not (ws / "stat_link.py").exists()
+
+        # previous_results.json is versioned, strict-JSON, and round-trips
+        prev_json_path = ws / "previous_results.json"
+        raw_text = prev_json_path.read_text(encoding="utf-8")
+        assert "Infinity" not in raw_text and "NaN" not in raw_text
+        loaded = read_json(prev_json_path)
+        assert loaded["schema_version"] == SCHEMA_VERSION
+        restored = CriticReport.from_record(loaded)
+        assert restored == prev_report
+
+
+class TestCriticPrompt:
+    def test_critic_prompt_exists_and_documents_contract(self):
+        prompt = files("auto_psych_harness.prompts").joinpath("critic.md").read_text(encoding="utf-8")
+        assert "stat_*.py" in prompt
+        assert "DESCRIPTION" in prompt
+        assert "DIRECTION" in prompt
+        assert "test_statistic" in prompt
+        assert str(MAX_STATS) in prompt
+        assert "gap_human_sds" in prompt
+        assert "visible" in prompt.lower()
+
+
+# ---------------------------------------------------------------------------
+# Slow end-to-end sandboxed subprocess tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.slow
+class TestSandboxedEvaluator:
+    def test_end_to_end_valid_broken_hanging_crashing_and_adversarial_stats(self, tmp_path: Path):
+        human_df, rep_dfs = _sample_data(n_groups=10, n_replicates=45, seed=11)
+
+        secret_dir = tmp_path / "blocked_secret"
+        secret_dir.mkdir()
+        secret_file = secret_dir / "hidden.txt"
+        secret_file.write_text("TOP_SECRET_MARKER_987654", encoding="utf-8")
+
+        stat_dir = tmp_path / "stats"
+        stat_dir.mkdir()
+
+        # 1. Valid statistic with large gap (human y ~ 2.0, model y ~ 0.0)
+        (stat_dir / "stat_mean_y.py").write_text(
+            "DESCRIPTION = 'Mean response y across all trials'\n"
+            "DIRECTION = 'Higher means larger responses'\n"
+            "def test_statistic(df):\n"
+            "    return float(df['y'].mean())\n",
+            encoding="utf-8",
+        )
+
+        # 2. Valid statistic with ~0 gap (x is identical in human and model)
+        (stat_dir / "stat_mean_x.py").write_text(
+            "DESCRIPTION = 'Mean predictor x (identical between human and model)'\n"
+            "def test_statistic(df):\n"
+            "    return float(df['x'].mean())\n",
+            encoding="utf-8",
+        )
+
+        # 3. Broken statistic (runtime ZeroDivisionError)
+        (stat_dir / "stat_broken.py").write_text(
+            "DESCRIPTION = 'Broken statistic'\n"
+            "def test_statistic(df):\n"
+            "    return 1.0 / 0.0\n",
+            encoding="utf-8",
+        )
+
+        # 4. Hanging statistic (must be killed cleanly at timeout)
+        (stat_dir / "stat_hangs.py").write_text(
+            "import time\n"
+            "DESCRIPTION = 'Hanging statistic'\n"
+            "def test_statistic(df):\n"
+            "    time.sleep(30)\n"
+            "    return 0.0\n",
+            encoding="utf-8",
+        )
+
+        # 5. Crashing statistic (hard exit)
+        (stat_dir / "stat_crashes.py").write_text(
+            "import os\n"
+            "DESCRIPTION = 'Crashing statistic'\n"
+            "def test_statistic(df):\n"
+            "    os._exit(2)\n",
+            encoding="utf-8",
+        )
+
+        # 6. Adversarial statistic attempting to read blocked path on disk
+        (stat_dir / "stat_adversary.py").write_text(
+            f"DESCRIPTION = 'Tries to read blocked secret'\n"
+            f"def test_statistic(df):\n"
+            f"    with open({str(secret_file)!r}, 'r', encoding='utf-8') as f:\n"
+            f"        return float(len(f.read()))\n",
+            encoding="utf-8",
+        )
+
+        t0 = time.monotonic()
+        report = evaluate_statistics(
+            stat_dir,
+            human_df,
+            rep_dfs,
+            group_column="group_id",
+            n_bootstrap=40,
+            alpha=0.05,
+            seed=42,
+            per_stat_timeout_s=1.0,
+            sandbox=True,
+            blocked_paths=[secret_dir],
+        )
+        elapsed = time.monotonic() - t0
+        # Hanging stat must not stall for 30s!
+        assert elapsed < 15.0
+
+        # Harness process must NEVER have imported any stat_*.py module
+        assert not any("stat_mean_y" in m or "stat_adversary" in m for m in sys.modules)
+
+        # Report metadata & freshness
+        assert report.schema_version == SCHEMA_VERSION
+        assert report.n_replicates == 45
+        assert report.n_bootstrap == 40
+        assert report.alpha == 0.05
+        verify_report_freshness(report, stat_dir)
+
+        # Strict JSON serialization
+        serialized = json.dumps(report.to_record(), allow_nan=False)
+        assert "TOP_SECRET_MARKER_987654" not in serialized
+        assert CriticReport.from_record(json.loads(serialized)) == report
+
+        by_name = {r.name: r for r in report.results}
+        assert set(by_name) == {
+            "stat_mean_y",
+            "stat_mean_x",
+            "stat_broken",
+            "stat_hangs",
+            "stat_crashes",
+            "stat_adversary",
+        }
+
+        # Valid stats succeeded with expected values
+        mean_y = by_name["stat_mean_y"]
+        assert mean_y.error == ""
+        assert mean_y.description == "Mean response y across all trials"
+        assert mean_y.direction == "Higher means larger responses"
+        assert mean_y.human_value == pytest.approx(float(human_df["y"].mean()))
+        assert mean_y.significant is True
+        assert mean_y.gap_human_sds is not None and mean_y.gap_human_sds > 3.0
+        assert mean_y.p_value == pytest.approx(2.0 / 46.0)
+
+        mean_x = by_name["stat_mean_x"]
+        assert mean_x.error == ""
+        assert mean_x.direction == ""
+        assert mean_x.significant is False
+        assert mean_x.gap_human_sds == pytest.approx(0.0, abs=1e-9)
+
+        # Broken, hanging, crashing, and adversarial stats all isolated with errors
+        assert by_name["stat_broken"].error != ""
+        assert "ZeroDivisionError" in by_name["stat_broken"].error
+        assert by_name["stat_hangs"].error != ""
+        assert "time limit" in by_name["stat_hangs"].error.lower()
+        assert by_name["stat_crashes"].error != ""
+        assert by_name["stat_adversary"].error != ""
+
+        # Markdown ranking places stat_mean_y ahead of stat_mean_x, and lists errors
+        md = render_critiques_md(report)
+        assert md.index("stat_mean_y") < md.index("stat_mean_x")
+        assert "stat_broken" in md
+        assert "stat_hangs" in md
+        assert "stat_adversary" in md
+
+    def test_refuses_more_than_max_stats(self, tmp_path: Path):
+        human_df, rep_dfs = _sample_data(n_groups=6, n_replicates=45, seed=3)
+        for i in range(MAX_STATS + 1):
+            (tmp_path / f"stat_{i:02d}.py").write_text(
+                "DESCRIPTION = 'd'\ndef test_statistic(df): return 0.0\n",
+                encoding="utf-8",
+            )
+        with pytest.raises(ValueError, match=str(MAX_STATS)):
+            evaluate_statistics(
+                tmp_path,
+                human_df,
+                rep_dfs,
+                group_column="group_id",
+                n_bootstrap=20,
+                alpha=0.05,
+                sandbox=False,
+            )
