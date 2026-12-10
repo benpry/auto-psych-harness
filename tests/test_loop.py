@@ -801,6 +801,44 @@ def test_no_hand_set_numbers_gate_rejects_magic_constants_before_worker(cfg, tmp
     assert not any("round_001/slot_0" in p for p in worker_calls)
 
 
+def test_no_hand_set_numbers_gate_exempts_seeds_but_not_proposals_or_repairs(cfg, tmp_path):
+    magic = (
+        '"""Logistic in x with a hand-set offset."""\n'
+        "import numpy as np\n"
+        'PARAMS = {"beta": (-10.0, 10.0)}\n'
+        "def predict(params, context):\n"
+        '    return 1.0 / (1.0 + np.exp(-(params["beta"] * context["x"] + 0.37)))\n'
+    )
+    (tmp_path / "seeds").mkdir()
+    (tmp_path / "seeds" / "offset.py").write_text(magic)
+    (tmp_path / "proposal.py").write_text(magic)
+    task = tmp_path / "task_with_magic_seed.py"
+    task.write_text(f"""
+import importlib.util
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("toy_base", {str(TOY / "task.py")!r})
+base = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(base)
+
+
+class WithMagicSeed(base.ToyBinaryTask):
+    def seed_models(self, contract):
+        return {{**super().seed_models(contract), "offset": Path({str(tmp_path / "seeds" / "offset.py")!r})}}
+
+
+TASK = WithMagicSeed()
+""")
+    gated_cfg = replace(cfg, task=task, sandbox=False, rounds=1, slots=1, no_hand_set_numbers=True)
+    proposals = {"round_001/slot_0": tmp_path / "proposal.py", "round_001/slot_0/repair": tmp_path / "proposal.py"}
+    run(gated_cfg, backend=StubAgentBackend(proposals))
+
+    lines = ledger_by_call(gated_cfg)
+    assert lines["seed__offset"]["outcome"] == "admitted"
+    for call_id in ("round_001/slot_0", "round_001/slot_0/repair"):
+        assert lines[call_id]["outcome"] == "rejected"
+        assert "hand-set numeric literals" in lines[call_id]["reason"]
+
+
 def test_one_se_selection_rule_picks_parsimonious_model_within_k_se(cfg):
     # On toy_binary, round_001__slot_0 (2 params) leads the 1-param seeds. With parsimony_k=2.0,
     # the 1-param seeds are within 2 SE and seed__bias wins the ast_nodes tie-break over seed__logistic_x.
