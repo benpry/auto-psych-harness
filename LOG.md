@@ -422,3 +422,14 @@ design.md now states the current design only. Background that used to sit there:
   Invalid intermediate optimizer states (such as negative `cov_diag` in `LowRankMultivariateNormal`)
   raise `_LinAlgError` (`RuntimeError`) inside PyTorch; translating them to `ContractViolation` lets
   `TorchMLEFitter` treat probes as `NON_FINITE_PENALTY` and ensures `check-model` never crashes.
+
+## 2026-12-10: step 4 CLI check, status and report
+
+- **A pre-flight check should run the real code path in a throwaway place, not a copy of it.**
+  `check` constructs `Run` on the config with `run_dir` replaced by a temporary directory and a
+  stub agent, then calls `seed_zoo`; a first draft re-implemented splitting, response
+  validation, worker jobs and held-out scoring (about 150 lines) and would have drifted from
+  `run`. Reusing `Run` also checks the budget and macOS-network refusals for free.
+- **Read-only report commands should read records, not re-derive them by parsing prose.**
+  Rejections are listed with their ledger reasons rather than bucketed by string prefixes,
+  which break whenever a reason's wording changes.

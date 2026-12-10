@@ -18,8 +18,9 @@
    ``prompt.md`` first. The candidate goes through the gates (``evaluate``);
    a rejected one gets one repair call with the reason. Admission is in slot
    order. ``round_complete.json`` (with the ranking) makes a round immutable.
-4. **Finish.** The model with the highest hidden-split log-likelihood is
-   written to ``final/selection.json``; then every zoo entry is scored on the
+4. **Finish.** The model chosen by ``selection_rule`` on the hidden split
+   (``best``, or ``one_se``: ``ranking.select_winner``) is written to
+   ``final/selection.json``; then every zoo entry is scored on the
    lockbox, once, into ``final/lockbox.json``. Nothing reads those scores to
    select.
 
@@ -38,10 +39,10 @@ scores the held-out predictions.
 Anything else, including an agent outcome of ``limit`` or ``error``, raises
 ``InfrastructureError`` and leaves the round unrecorded.
 
-Seams for later steps: the critic stage runs before the slots of a round;
-slots can run in parallel up to their gates; the step-2 sandbox wraps the
-model worker and agents in filesystem and network isolation; CLI agent
-backends replace the stub.
+With ``parallel_slots`` a round's slots run in threads against a
+start-of-round snapshot of the zoo and ledger; admission (with the duplicate
+gate rerun against the live zoo) stays in slot order. Seam for a later step:
+the critic stage runs before the slots of a round.
 """
 
 from __future__ import annotations
