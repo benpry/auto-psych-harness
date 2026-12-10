@@ -13,7 +13,11 @@
    through the same gates as candidates. ``seeding_complete.json`` ends it.
    If every seed fails with the same exception type, the task is blamed
    (``InfrastructureError``).
-3. **Rounds.** Each slot gets a role (``slot_roles``). Its agent is called
+3. **Rounds.** With ``critic.enabled``, the critic stage runs first
+   (``critic_stage``): a critic agent writes test statistics, which the
+   harness scores against replicates of the incumbent on the visible data
+   only, and the top misfits go into every proposer prompt of the round.
+   Each slot gets a role (``slot_roles``). Its agent is called
    with a fresh workspace (visible data only) and the full prompt, saved to
    ``prompt.md`` first. The candidate goes through the gates (``evaluate``);
    a rejected one gets one repair call with the reason. Admission is in slot
@@ -41,8 +45,7 @@ Anything else, including an agent outcome of ``limit`` or ``error``, raises
 
 With ``parallel_slots`` a round's slots run in threads against a
 start-of-round snapshot of the zoo and ledger; admission (with the duplicate
-gate rerun against the live zoo) stays in slot order. Seam for a later step:
-the critic stage runs before the slots of a round.
+gate rerun against the live zoo) stays in slot order.
 """
 
 from __future__ import annotations
@@ -66,15 +69,24 @@ import numpy as np
 from auto_psych_harness.agents import AgentBackend, AgentCall, AgentOutcome, get_backend
 from auto_psych_harness.cache import FitCache, fit_cache_key
 from auto_psych_harness.complexity import CodeComplexity, check_no_hand_set_numbers, try_measure_complexity
-from auto_psych_harness.config import RunConfig
+from auto_psych_harness.config import CRITIC_ALPHA, RunConfig
 from auto_psych_harness.contracts import get_contract
+from auto_psych_harness.critic import (
+    DEFAULT_PER_STAT_TIMEOUT_S,
+    MAX_STATS,
+    CriticReport,
+    evaluate_statistics,
+    prepare_critic_workspace,
+    render_critiques_md,
+)
+from auto_psych_harness.critic.ppc import critic_frames, replicate_responses
 from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import ContractViolation, InfrastructureError, TaskError
 from auto_psych_harness.families import get_family, log_posterior_predictive
 from auto_psych_harness.fitting import FitResult, assess, get_fitter
 from auto_psych_harness.ledger import Ledger
 from auto_psych_harness.modelfile import ModelFile, read_model_file
-from auto_psych_harness.prompts import ledger_digest, proposer_prompt, role_brief, zoo_table
+from auto_psych_harness.prompts import critic_prompt, ledger_digest, misfit_summary, proposer_prompt, role_brief, zoo_table
 from auto_psych_harness.ranking import RankRow, duplicate_of, rank, select_winner
 from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
 from auto_psych_harness.runtime.provenance import code_commit
@@ -83,7 +95,7 @@ from auto_psych_harness.runtime.spend import ModelPrice, SpendTracker, require_p
 from auto_psych_harness.split import assign_splits
 from auto_psych_harness.task import copy_task_code, load_task, model_data, reveal_steps
 from auto_psych_harness.worker import FitJob, run_job
-from auto_psych_harness.zoo import Zoo
+from auto_psych_harness.zoo import Zoo, ZooEntry
 
 SEED_PREFIX = "seed__"
 SELECTION_RULE = "highest summed log-likelihood on the hidden split"
@@ -177,6 +189,8 @@ class _RoundSnapshot:
 
 class Run:
     """One run directory and everything needed to work in it."""
+
+    critique = ""   # the current round's misfit section for proposer prompts (``critic_stage``)
 
     def __init__(self, cfg: RunConfig, backend: AgentBackend | None) -> None:
         self.cfg = cfg
@@ -280,21 +294,23 @@ class Run:
     # -- gates -------------------------------------------------------------
 
     def _run_job(self, model_path: Path, entry_id: str, split: str, draws: dict | None = None,
-                 model_file: ModelFile | None = None) -> dict:
+                 model_file: ModelFile | None = None, steps: list | None = None) -> dict:
         """Run the model in a worker that gets the visible rows and then the
         ``split``'s trials step by step (``reveal_steps``), never a response
         of a trial it has yet to predict. Candidates get
         ``model_timeout_s``; seeds are never time-limited. Raises
         ``InfrastructureError`` only if the worker fails before loading the
         model; anything later comes back as a model failure. With ``draws``
-        (the lockbox) the worker predicts at those instead of fitting."""
+        (the lockbox, the critic's replicates) the worker predicts at those
+        instead of fitting. ``steps`` stands in for the split's reveal steps
+        (the visible trials', for the critic)."""
         held_out = self.data[split]
         return run_job(FitJob(
             model_path=str(model_path), contract=self.contract.name,
             contract_options=dict(self.cfg.contract_options), family=self.task.family,
             fitter=self.cfg.fitter.name, fitter_options=dict(self.cfg.fitter.options),
             seed=derived_seed(self.cfg.split.seed, entry_id), train=self.data["visible"],
-            predict={split: self.steps[split]}, draws=draws, model_file=model_file,
+            predict={split: self.steps[split] if steps is None else steps}, draws=draws, model_file=model_file,
         ), timeout_s=None if entry_id.startswith(SEED_PREFIX) else self.cfg.model_timeout_s,
             sandbox=self.cfg.sandbox, blocked_paths=(self.cfg.task.parent, self.dir), task_code=self.task_code)
 
@@ -531,6 +547,7 @@ class Run:
         self.ledger.drop_from_round(r)
         snapshot = self._round_snapshot()
         ranking = snapshot.ranking
+        self.critique = self.critic_stage(r, ranking[0].entry_id) if self.cfg.critic.enabled else ""
         roles = slot_roles(self.cfg.slots)
         n_explore = roles.count("explore")
         lenses = list(self.task.lenses)
@@ -571,6 +588,155 @@ class Run:
             "ranking": [row.to_record() for row in final],
         })
 
+    # -- the critic --------------------------------------------------------
+
+    def critic_stage(self, r: int, incumbent: str) -> str:
+        """The critic stage before round ``r``'s slots, in ``rounds/round_RRR/critic/``.
+        Returns the misfit section for the round's proposer prompts (``misfit_summary``), or
+        ``""``.
+
+        1. A model worker predicts the visible trials at the incumbent's stored draws (its fit
+           to the visible data), and ``n_replicates`` datasets are simulated from those
+           predictions (``replicates.json``; ``_visible_replicates``).
+        2. The critic agent gets a workspace with the visible data, the replicates, the last
+           scored critique's statistics and report (``prepare_critic_workspace``), and a prompt
+           with the incumbent's hypothesis and fitted parameters. It writes ``stat_*.py``.
+        3. The harness scores them in sandboxed workers against the visible data, the
+           replicates and whole-group bootstraps of the visible data (``evaluate_statistics``).
+
+        No step reads hidden or lockbox data. ``critic.json`` ends the stage: ``ok`` (with the
+        report), ``failed`` (the incumbent could not predict, or the critic broke the
+        statistic contract) or ``unfinished``. On resume the agent is not called again once
+        ``agent.json`` exists, so its cost is charged once; steps 1 and 3 run model or critic
+        code under attempt markers, so a step interrupted once runs again, and one interrupted
+        ``MAX_ATTEMPTS`` times gives up the critic for this round."""
+        cdir = self.dir / "rounds" / f"round_{r:03d}" / "critic"
+        if not (cdir / "critic.json").exists():
+            write_json(cdir / "critic.json", {"round": r, "incumbent": incumbent, **self._critique(r, cdir, incumbent)})
+            for marker in ("replicating.json", "evaluating.json"):
+                (cdir / marker).unlink(missing_ok=True)
+        record = read_json(cdir / "critic.json")
+        if record["status"] != "ok":
+            return ""
+        return misfit_summary(CriticReport.from_record(record["report"]), incumbent=incumbent,
+                              top=self.cfg.critic.top_misfits)
+
+    def _critique(self, r: int, cdir: Path, incumbent: str) -> dict:
+        """The critic stage's outcome record (see ``critic_stage``)."""
+        entry = self.zoo.get(incumbent)
+        replicates_path = cdir / "replicates.json"
+        if not replicates_path.exists():
+            replicates, attempts = self._marked(cdir / "replicating.json", lambda: self._visible_replicates(entry, r))
+            if replicates is None:
+                return {"status": "unfinished", "attempts": attempts,
+                        "reason": f"simulating the incumbent's replicates did not finish in {attempts} attempts"}
+            if isinstance(replicates, str):
+                return {"status": "failed", "attempts": attempts, "reason": replicates}
+            write_json(replicates_path, {"incumbent": incumbent, "responses": replicates.tolist()})
+            (cdir / "replicating.json").unlink()
+        human, frames = critic_frames(self.task, self.visible_rows,
+                                      np.asarray(read_json(replicates_path)["responses"]))
+        workspace = cdir / "workspace"
+        if not (cdir / "agent.json").exists():
+            self._call_critic(r, cdir, workspace, entry, human, frames)
+        n_stats = len(list(workspace.glob("stat_*.py")))
+        if n_stats > MAX_STATS:
+            return {"status": "failed", "attempts": 0,
+                    "reason": f"the critic wrote {n_stats} statistics; at most {MAX_STATS} are allowed"}
+        report, attempts = self._marked(cdir / "evaluating.json",
+                                        lambda: self._evaluate_critic(workspace, human, frames, r))
+        if report is None:
+            return {"status": "unfinished", "attempts": attempts,
+                    "reason": f"scoring the critic's statistics did not finish in {attempts} attempts"}
+        if isinstance(report, str):
+            return {"status": "failed", "attempts": attempts, "reason": report}
+        write_text_atomic(cdir / "critiques.md", render_critiques_md(report))
+        return {"status": "ok", "attempts": attempts, "report": report.to_record()}
+
+    @staticmethod
+    def _marked(marker: Path, work: Any) -> tuple[Any, int]:
+        """``(work(), attempts)``, with ``marker`` holding the attempt count while ``work``
+        runs, or ``(None, attempts)`` without running it once ``MAX_ATTEMPTS`` runs have started
+        and none finished. The caller removes the marker once the result is recorded; an
+        ``InfrastructureError`` removes it (the harness's failure costs no attempt)."""
+        started = read_json(marker)["attempts"] if marker.exists() else 0
+        if started >= MAX_ATTEMPTS:
+            return None, started
+        write_json(marker, {"attempts": started + 1})
+        try:
+            return work(), started + 1
+        except InfrastructureError:
+            marker.unlink()
+            raise
+
+    def _visible_replicates(self, entry: ZooEntry, r: int) -> np.ndarray | str:
+        """``n_replicates`` simulated response vectors for the visible trials
+        (``replicate_responses``), from a worker that is given the visible data only: it
+        predicts the visible trials step by step at the entry's stored draws. A reason
+        (harness-only) if the model fails or predicts invalid values."""
+        result = self._run_job(entry.model_path.resolve(), entry.entry_id, "visible", draws=entry.fit().draws,
+                               steps=reveal_steps(self.task, self.visible_rows))
+        if result["status"] == "model_failure":
+            return f"the incumbent failed while predicting the visible trials: {result['detail']}"
+        predictions, sizes = result["predictions"]["visible"], result["sizes"]["visible"]
+        try:
+            for row in predictions:
+                self.family.check_prediction(row, sizes)
+        except ContractViolation as exc:
+            return f"the incumbent's predictions for the visible trials are invalid: {exc}"
+        return replicate_responses(self.family, predictions, sizes, result["draws"],
+                                   n_replicates=self.cfg.critic.n_replicates,
+                                   seed=derived_seed(self.cfg.split.seed, f"critic_replicates_{r:03d}"))
+
+    def _call_critic(self, r: int, cdir: Path, workspace: Path, entry: ZooEntry, human: Any, frames: list) -> None:
+        """The critic agent's call, under the budget as a slot's call is; ``agent.json`` ends it."""
+        call_id = f"round_{r:03d}/critic"
+        previous_dir, previous_report = self._previous_critique(r)
+        params = ", ".join(f"{k}={v:.4g}" for k, v in entry.fit().params.items()) or "none"
+        prompt = critic_prompt(
+            task_description=self.task.description(),
+            incumbent_summary=(f"`{entry.entry_id}`, the best model so far.\n\n"
+                               f"Hypothesis: {entry.origin()['hypothesis'].strip() or '(none given)'}\n\n"
+                               f"Parameters fitted to the visible data: {params}"),
+            group_column=self.task.group_column, max_stats=MAX_STATS,
+            per_stat_timeout_s=DEFAULT_PER_STAT_TIMEOUT_S)
+        self._acquire_budget_slot()
+        try:
+            shutil.rmtree(workspace, ignore_errors=True)
+            prepare_critic_workspace(workspace, visible_df=human, replicate_dfs=frames,
+                                     previous_stat_dir=previous_dir, previous_report=previous_report)
+            write_text_atomic(cdir / "prompt.md", prompt)
+            outcome = self.backend.run(AgentCall(
+                call_id=call_id, prompt=prompt, workspace=workspace, model_filename="stat_critic.py",
+                model=self.cfg.agent.model, timeout_s=self.cfg.agent.timeout_s,
+            ))
+            self._record_spend(call_id, outcome)
+        finally:
+            self._release_budget_slot()
+        self._check_outcome(call_id, outcome)
+        write_json(cdir / "agent.json", {"call_id": call_id, **outcome.to_record()})
+
+    def _previous_critique(self, r: int) -> tuple[Path | None, CriticReport | None]:
+        """The workspace and report of the latest earlier round whose critique was scored."""
+        for q in range(r - 1, 0, -1):
+            path = self.dir / "rounds" / f"round_{q:03d}" / "critic" / "critic.json"
+            if path.exists() and read_json(path)["status"] == "ok":
+                return path.parent / "workspace", CriticReport.from_record(read_json(path)["report"])
+        return None, None
+
+    def _evaluate_critic(self, workspace: Path, human: Any, frames: list, r: int) -> CriticReport | str:
+        """Score the critic's statistics (``evaluate_statistics``) on the visible data, its
+        replicates and its whole-group bootstraps, each statistic in a sandboxed worker that
+        cannot read the task or run directory. A reason if a statistic file is unreadable."""
+        try:
+            return evaluate_statistics(
+                workspace, human, frames, group_column=self.task.group_column,
+                n_bootstrap=self.cfg.critic.n_bootstrap, alpha=CRITIC_ALPHA,
+                seed=derived_seed(self.cfg.split.seed, f"critic_bootstrap_{r:03d}"),
+                sandbox=self.cfg.sandbox, blocked_paths=(self.cfg.task.parent, self.dir))
+        except ContractViolation as exc:
+            return f"a statistic file is unreadable: {exc}"
+
     def _assignment(self, role: str, target: str | None, lens: str | None) -> str:
         return role_brief(role, target=target or "", lens=f"Lens: {lens}" if lens else "")
 
@@ -591,6 +757,7 @@ class Run:
             ledger=digest,
             contract=self.contract.prompt_fragment(self.family),
             no_hand_set_numbers=self.cfg.no_hand_set_numbers,
+            critique=self.critique,
         )
 
     def _execute_slot_parallel(

@@ -50,12 +50,13 @@ def test_the_toy_runs_end_to_end_with_the_critic_on(cfg):
     summary = run(cfg)
     assert summary["selected"] == "round_001__slot_0"
     first = critic_record(cfg, 1)
-    assert first["status"] == "ok" and first["incumbent"] == "seed__logistic_x"
+    incumbent = read_json(cfg.run_dir / "rounds/round_001/round_complete.json")["incumbent_before"]
+    assert first["status"] == "ok" and first["incumbent"] == incumbent == "seed__bias"
     z = results(first)["stat_z_effect"]
-    assert z.significant and abs(z.gap_human_sds) > 3   # logistic_x ignores z; people do not
+    assert z.significant and abs(z.gap_human_sds) > 3   # the seeds ignore z; people do not
     # The critic saw the incumbent's description and visible data with its replicates.
     critic_prompt = prompt(cfg, "round_001/critic")
-    assert "seed__logistic_x" in critic_prompt and "larger the stimulus's x" in critic_prompt
+    assert "seed__bias" in critic_prompt and "fixed rate" in critic_prompt
     ws = cfg.run_dir / "rounds/round_001/critic/workspace"
     assert len(list((ws / "data/replicates").glob("rep_*.jsonl"))) == 100
     assert (cfg.run_dir / "rounds/round_001/critic/critiques.md").read_text().count("stat_") >= 2
