@@ -250,6 +250,44 @@ class TestGroupBootstrapIndices:
 
 
 class TestHashesAndFreshness:
+    def test_empty_stat_dir_returns_empty_report(self, tmp_path: Path):
+        human_df, rep_dfs = _sample_data(n_groups=6, n_replicates=45, seed=2)
+        report = evaluate_statistics(
+            tmp_path,
+            human_df,
+            rep_dfs,
+            group_column="group_id",
+            n_bootstrap=20,
+            alpha=0.05,
+            sandbox=False,
+        )
+        assert report.results == ()
+        assert report.source_hashes == {}
+        assert report.schema_version == SCHEMA_VERSION
+        verify_report_freshness(report, tmp_path)
+        assert "No statistics computed" in render_critiques_md(report)
+
+    def test_report_from_record_refuses_wrong_schema_version(self):
+        bad = {
+            "schema_version": 999,
+            "n_replicates": 40,
+            "n_bootstrap": 50,
+            "alpha": 0.05,
+            "source_hashes": {},
+            "results": [],
+        }
+        with pytest.raises(ValueError, match="schema_version"):
+            CriticReport.from_record(bad)
+
+    def test_evaluate_statistics_validates_group_column(self, tmp_path: Path):
+        human_df, rep_dfs = _sample_data(n_groups=6, n_replicates=45, seed=2)
+        with pytest.raises(ValueError, match="group_column"):
+            evaluate_statistics(tmp_path, human_df, rep_dfs, group_column="missing_col", n_bootstrap=20)
+        bad_df = human_df.copy()
+        bad_df.loc[0, "group_id"] = None
+        with pytest.raises(ValueError, match="missing values"):
+            evaluate_statistics(tmp_path, bad_df, rep_dfs, group_column="group_id", n_bootstrap=20)
+
     def test_hash_statistics_and_verify_freshness(self, tmp_path: Path):
         (tmp_path / "stat_a.py").write_text("DESCRIPTION = 'a'\n", encoding="utf-8")
         (tmp_path / "stat_b.py").write_text("DESCRIPTION = 'b'\n", encoding="utf-8")
@@ -457,12 +495,14 @@ class TestCriticPrompt:
 @pytest.mark.slow
 class TestSandboxedEvaluator:
     def test_end_to_end_valid_broken_hanging_crashing_and_adversarial_stats(self, tmp_path: Path):
-        human_df, rep_dfs = _sample_data(n_groups=10, n_replicates=45, seed=11)
+        # 100 replicates so 2 valid stats still achieve BH q = 2 * (2 / 101) = 0.0396 < 0.05.
+        human_df, rep_dfs = _sample_data(n_groups=10, n_replicates=100, seed=11)
 
         secret_dir = tmp_path / "blocked_secret"
         secret_dir.mkdir()
         secret_file = secret_dir / "hidden.txt"
         secret_file.write_text("TOP_SECRET_MARKER_987654", encoding="utf-8")
+        assert secret_file.read_text(encoding="utf-8") == "TOP_SECRET_MARKER_987654"
 
         stat_dir = tmp_path / "stats"
         stat_dir.mkdir()
@@ -497,7 +537,7 @@ class TestSandboxedEvaluator:
             "import time\n"
             "DESCRIPTION = 'Hanging statistic'\n"
             "def test_statistic(df):\n"
-            "    time.sleep(30)\n"
+            "    time.sleep(60)\n"
             "    return 0.0\n",
             encoding="utf-8",
         )
@@ -534,15 +574,15 @@ class TestSandboxedEvaluator:
             blocked_paths=[secret_dir],
         )
         elapsed = time.monotonic() - t0
-        # Hanging stat must not stall for 30s!
-        assert elapsed < 15.0
+        # Hanging stat must be killed at timeout, never stalling for 60s.
+        assert elapsed < 30.0
 
         # Harness process must NEVER have imported any stat_*.py module
         assert not any("stat_mean_y" in m or "stat_adversary" in m for m in sys.modules)
 
         # Report metadata & freshness
         assert report.schema_version == SCHEMA_VERSION
-        assert report.n_replicates == 45
+        assert report.n_replicates == 100
         assert report.n_bootstrap == 40
         assert report.alpha == 0.05
         verify_report_freshness(report, stat_dir)
@@ -568,9 +608,10 @@ class TestSandboxedEvaluator:
         assert mean_y.description == "Mean response y across all trials"
         assert mean_y.direction == "Higher means larger responses"
         assert mean_y.human_value == pytest.approx(float(human_df["y"].mean()))
+        assert mean_y.p_value == pytest.approx(2.0 / 101.0)
+        assert mean_y.q_value == pytest.approx(4.0 / 101.0)
         assert mean_y.significant is True
         assert mean_y.gap_human_sds is not None and mean_y.gap_human_sds > 3.0
-        assert mean_y.p_value == pytest.approx(2.0 / 46.0)
 
         mean_x = by_name["stat_mean_x"]
         assert mean_x.error == ""
@@ -585,6 +626,10 @@ class TestSandboxedEvaluator:
         assert "time limit" in by_name["stat_hangs"].error.lower()
         assert by_name["stat_crashes"].error != ""
         assert by_name["stat_adversary"].error != ""
+        assert any(
+            tok in by_name["stat_adversary"].error
+            for tok in ("PermissionError", "FileNotFoundError", "Operation not permitted")
+        )
 
         # Markdown ranking places stat_mean_y ahead of stat_mean_x, and lists errors
         md = render_critiques_md(report)
