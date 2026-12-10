@@ -414,3 +414,11 @@ design.md now states the current design only. Background that used to sit there:
 - **Round-trip distributions through `serialize_distribution` + `deserialize_distribution` (`validate_args=True`) in `validate` and `check_model`.**
   A model constructing an invalid distribution with `validate_args=False` otherwise passes
   `check-model` and only fails inside the harness worker.
+- **Always enforce concrete `batch_shape` and `event_shape` before `dist.log_prob(y)`.**
+  Without inferring `expected_event_shape = tuple(y_vis.shape[1:])` when `family.event_shape` is
+  `None`, returning `Independent(Normal((n, 1)), 1)` on scalar `y` broadcasts `(n,)` against
+  `(n, 1)` and multiplies `log_prob` by `n` while still returning shape `(n,)`.
+- **Wrap `(ValueError, RuntimeError)` in `predict_dist`, `validate_distribution`, and `pointwise_loglik_torch` as `ContractViolation`.**
+  Invalid intermediate optimizer states (such as negative `cov_diag` in `LowRankMultivariateNormal`)
+  raise `_LinAlgError` (`RuntimeError`) inside PyTorch; translating them to `ContractViolation` lets
+  `TorchMLEFitter` treat probes as `NON_FINITE_PENALTY` and ensures `check-model` never crashes.
