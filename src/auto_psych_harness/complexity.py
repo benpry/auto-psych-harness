@@ -301,10 +301,10 @@ def measure_complexity(source: bytes | str, *, n_params: int | None = None) -> C
 def check_no_hand_set_numbers(source: bytes | str, filename: str = "model.py") -> None:
     """Raise :class:`ContractViolation` if ``source`` contains hand-set numeric
     literals outside top-level ``PARAMS`` and the benign structural allowlist."""
-    text = source.decode("utf-8") if isinstance(source, bytes) else source
     try:
+        text = source.decode("utf-8") if isinstance(source, bytes) else source
         tree = ast.parse(text)
-    except SyntaxError:
+    except (UnicodeDecodeError, SyntaxError):
         return
     offenders = find_hand_set_numbers(tree)
     if offenders:

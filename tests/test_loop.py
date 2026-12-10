@@ -802,17 +802,16 @@ def test_no_hand_set_numbers_gate_rejects_magic_constants_before_worker(cfg, tmp
 
 
 def test_one_se_selection_rule_picks_parsimonious_model_within_k_se(cfg):
-    # On toy_binary, round_001__slot_0 (2 params) leads seed__logistic_x (1 param) by ~15 +- 11 nats.
-    # With parsimony_k=2.0, seed__logistic_x (1 param) is within 2 SE and beats the 2-param model;
-    # with rule="best", round_001__slot_0 wins.
+    # On toy_binary, round_001__slot_0 (2 params) leads the 1-param seeds. With parsimony_k=2.0,
+    # the 1-param seeds are within 2 SE and seed__bias wins the ast_nodes tie-break over seed__logistic_x.
     one_se_cfg = replace(cfg, rounds=1, slots=1, selection_rule="one_se", parsimony_k=2.0)
     summary = run(one_se_cfg)
     selection = read_json(one_se_cfg.run_dir / "final/selection.json")
     assert selection["selection_rule"] == "one_se"
     assert selection["parsimony_k"] == 2.0
     assert selection["ranking"][0]["entry_id"] == "round_001__slot_0"
-    assert summary["selected"] == "seed__logistic_x"
-    assert selection["selected"] == "seed__logistic_x"
+    assert summary["selected"] == "seed__bias"
+    assert selection["selected"] == "seed__bias"
 
 
 def test_fit_cache_avoids_redundant_worker_fits_and_never_bypasses_gates(cfg, tmp_path, monkeypatch):
