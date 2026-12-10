@@ -711,3 +711,13 @@ def test_composition_shape_guards_reject_before_construction(monkeypatch, case, 
         (spec, raw), n, event = _mixture_spec([2, 5, 3], [5, 3]), 5, ()
     with pytest.raises(ContractViolation, match=match):
         deserialize_distribution(spec, raw, expected_batch=n, expected_event_shape=event, min_scale=None)
+
+
+def test_prompt_states_the_runs_discreteness_and_min_scale():
+    generic = get_family("torch_distribution")
+    continuous = get_contract("torch_distribution", is_discrete=False, min_scale=0.07).prompt_fragment(generic)
+    assert "This run is continuous" in continuous and "`0.07`" in continuous
+    discrete = get_contract("torch_distribution", is_discrete=True).prompt_fragment(generic)
+    assert "This run is discrete" in discrete and "continuous" not in discrete.split("This run is discrete")[1].split("\n\n")[0]
+    unbounded = get_contract("torch_distribution", is_discrete=False, allow_unbounded_density=True).prompt_fragment(generic)
+    assert "This run is continuous" in unbounded and "no minimum scale" in unbounded
