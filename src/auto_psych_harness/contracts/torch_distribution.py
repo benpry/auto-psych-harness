@@ -1,0 +1,804 @@
+"""The ``torch_distribution`` contract: models return an allowlisted PyTorch distribution.
+
+A model file defines
+
+- a module docstring stating the hypothesis;
+- ``PARAMS``: a dict literal mapping each free parameter's name (an identifier)
+  to finite ``(low, high)`` bounds (it may be empty);
+- ``predict(params, context) -> torch.distributions.Distribution``: receives
+  ``params`` mapping each name in ``PARAMS`` to a scalar ``float64`` PyTorch
+  tensor and returns an allowlisted ``torch.distributions.Distribution`` with
+  ``batch_shape == (n,)`` (and ``event_shape`` matching ``family.event_shape``
+  when configured).
+
+Security & wire protocol:
+- Only exact allowlisted ``torch.distributions`` classes are accepted
+  (``type(dist) is cls``, never ``isinstance``), so custom subclasses cannot
+  forge ``.log_prob()``.
+- Distributions cross the worker/harness boundary as a compact JSON schema tree
+  (depth <= ``MAX_DIST_DEPTH``) plus one contiguous little-endian ``float64``
+  binary buffer—never pickled and never executing model code in the harness.
+- The harness reconstructs genuine ``torch.distributions`` objects with
+  ``validate_args=True``, enforces ``min_scale`` recursively on continuous
+  distributions, and evaluates ``dist.log_prob(y)`` itself.
+
+Core imports stay free of PyTorch via lazy ``_require_torch(...)`` calls.
+"""
+
+from __future__ import annotations
+
+import ast
+import math
+import types
+from dataclasses import dataclass
+from importlib.resources import files
+from string import Template
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+from scipy.special import logsumexp
+
+from auto_psych_harness.contracts.predictive import (
+    N_RANDOM_DRAWS,
+    _bounds,
+    declared_params,
+    load_module,
+)
+from auto_psych_harness.data import ModelData
+from auto_psych_harness.errors import ContractViolation, ModelFailure
+
+MAX_DIST_DEPTH = 8
+_MIN_SCALE_REL_TOL = 1e-12
+
+# Parameter lists for fixed-parameter leaf distributions.
+_CONTINUOUS_LEAF_PARAMS: dict[str, tuple[str, ...]] = {
+    "Normal": ("loc", "scale"),
+    "MultivariateNormal": ("loc", "scale_tril"),
+    "LowRankMultivariateNormal": ("loc", "cov_factor", "cov_diag"),
+    "StudentT": ("df", "loc", "scale"),
+    "Laplace": ("loc", "scale"),
+    "Cauchy": ("loc", "scale"),
+    "LogNormal": ("loc", "scale"),
+    "Exponential": ("rate",),
+    "Gamma": ("concentration", "rate"),
+    "Beta": ("concentration1", "concentration0"),
+    "Dirichlet": ("concentration",),
+    "Uniform": ("low", "high"),
+}
+
+_DISCRETE_LEAF_NAMES = frozenset({
+    "Bernoulli",
+    "Categorical",
+    "Poisson",
+    "NegativeBinomial",
+    "Geometric",
+})
+
+_PROBS_OR_LOGITS_NAMES = frozenset({
+    "Bernoulli",
+    "Categorical",
+    "NegativeBinomial",
+    "Geometric",
+})
+
+_SCALE_ATTR_NAMES = frozenset({"Normal", "Laplace", "StudentT", "Cauchy", "LogNormal"})
+
+ALL_ALLOWLISTED_NAMES = (
+    tuple(sorted(_CONTINUOUS_LEAF_PARAMS))
+    + tuple(sorted(_DISCRETE_LEAF_NAMES))
+    + ("Independent", "MixtureSameFamily")
+)
+
+
+def _require_torch(who: str) -> Any:
+    try:
+        import torch
+    except ImportError:
+        raise ImportError(
+            f"{who} requires the optional 'torch' extra (torch>=2.2); "
+            f"install with `uv sync --extra torch` or `pip install 'auto-psych-harness[torch]'`"
+        ) from None
+    return torch
+
+
+def _allowlisted_classes(torch: Any) -> tuple[dict[type, str], dict[str, type]]:
+    D = torch.distributions
+    name_to_cls: dict[str, type] = {name: getattr(D, name) for name in ALL_ALLOWLISTED_NAMES}
+    cls_to_name: dict[type, str] = {cls: name for name, cls in name_to_cls.items()}
+    return cls_to_name, name_to_cls
+
+
+def _validate_min_scale_arg(value: Any) -> float | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0.0
+    ):
+        raise ValueError(f"min_scale must be a positive finite float; got {value!r}")
+    return float(value)
+
+
+def resolve_min_scale(contract_min_scale: float | None, family_min_scale: float | None) -> float | None:
+    """Effective ``min_scale``: the stricter (larger) of contract and family bounds."""
+    if contract_min_scale is not None and family_min_scale is not None:
+        return max(contract_min_scale, family_min_scale)
+    return contract_min_scale if contract_min_scale is not None else family_min_scale
+
+
+def _stack_y(family: Any, y: Any) -> np.ndarray:
+    if hasattr(family, "stack_responses"):
+        return family.stack_responses(y)
+    return np.ascontiguousarray(np.asarray(y, dtype=np.float64), dtype=np.float64)
+
+
+def _leaf_tensors_from_dist(name: str, dist: Any) -> dict[str, Any]:
+    """Extract parameter tensors from an exact allowlisted leaf distribution."""
+    if name in _CONTINUOUS_LEAF_PARAMS:
+        return {field: getattr(dist, field) for field in _CONTINUOUS_LEAF_PARAMS[name]}
+    if name == "Poisson":
+        return {"rate": dist.rate}
+    if name in _PROBS_OR_LOGITS_NAMES:
+        use_logits = "logits" in dist.__dict__
+        param_key = "logits" if use_logits else "probs"
+        tensors: dict[str, Any] = {}
+        if name == "NegativeBinomial":
+            tensors["total_count"] = dist.total_count
+        tensors[param_key] = getattr(dist, param_key)
+        return tensors
+    raise ContractViolation(f"unsupported distribution class {name!r}")
+
+
+def _check_min_scale_recursive(dist: Any, min_scale: float, torch: Any, cls_to_name: Mapping[type, str]) -> None:
+    name = cls_to_name.get(type(dist))
+    if name is None:
+        raise ContractViolation(f"distribution type {type(dist).__name__!r} is not on the exact-class allowlist")
+    tol = min_scale * (1.0 - _MIN_SCALE_REL_TOL)
+    if name == "Independent":
+        _check_min_scale_recursive(dist.base_dist, min_scale, torch, cls_to_name)
+        return
+    if name == "MixtureSameFamily":
+        _check_min_scale_recursive(dist.component_distribution, min_scale, torch, cls_to_name)
+        return
+    if name in _SCALE_ATTR_NAMES:
+        scale = dist.scale
+        if scale.numel() > 0:
+            worst = float(scale.detach().min().cpu().item())
+            if not math.isfinite(worst) or worst < tol:
+                raise ContractViolation(
+                    f"{name} violates min_scale ({min_scale:g}): minimum scale {worst:.4g}"
+                )
+        return
+    if name == "MultivariateNormal":
+        tril = dist.scale_tril
+        if tril.numel() > 0:
+            svals = torch.linalg.svdvals(tril.detach().to(dtype=torch.float64))
+            worst = float(svals.min().cpu().item())
+            if not math.isfinite(worst) or worst < tol:
+                raise ContractViolation(
+                    f"MultivariateNormal violates min_scale ({min_scale:g}): minimum directional std {worst:.4g}"
+                )
+        return
+    if name == "LowRankMultivariateNormal":
+        cov_diag = dist.cov_diag
+        if cov_diag.numel() > 0:
+            worst_var = float(cov_diag.detach().min().cpu().item())
+            if not math.isfinite(worst_var) or worst_var < (min_scale ** 2) * (1.0 - _MIN_SCALE_REL_TOL):
+                raise ContractViolation(
+                    f"LowRankMultivariateNormal violates min_scale ({min_scale:g}): "
+                    f"minimum cov_diag {worst_var:.4g} < {min_scale ** 2:.4g}"
+                )
+        return
+
+
+def _check_dist_tree(
+    dist: Any,
+    *,
+    torch: Any,
+    cls_to_name: Mapping[type, str],
+    depth: int,
+    max_depth: int,
+) -> bool:
+    """Validate exact-class allowlist, depth, and finite parameter tensors; return ``is_discrete``."""
+    if depth > max_depth:
+        raise ContractViolation(f"distribution nesting depth exceeds maximum of {max_depth}")
+    name = cls_to_name.get(type(dist))
+    if name is None:
+        raise ContractViolation(
+            f"distribution type {type(dist).__name__!r} is not on the exact-class allowlist "
+            f"(custom subclasses are forbidden)"
+        )
+    if name == "Independent":
+        reinterp = dist.reinterpreted_batch_ndims
+        if isinstance(reinterp, bool) or not isinstance(reinterp, int) or reinterp < 0:
+            raise ContractViolation(f"Independent.reinterpreted_batch_ndims must be a non-negative int; got {reinterp!r}")
+        return _check_dist_tree(
+            dist.base_dist, torch=torch, cls_to_name=cls_to_name, depth=depth + 1, max_depth=max_depth
+        )
+    if name == "MixtureSameFamily":
+        mix_name = cls_to_name.get(type(dist.mixture_distribution))
+        if mix_name != "Categorical":
+            raise ContractViolation(
+                f"MixtureSameFamily requires exact torch.distributions.Categorical mixture_distribution; "
+                f"got {type(dist.mixture_distribution).__name__!r}"
+            )
+        _check_dist_tree(
+            dist.mixture_distribution, torch=torch, cls_to_name=cls_to_name, depth=depth + 1, max_depth=max_depth
+        )
+        return _check_dist_tree(
+            dist.component_distribution, torch=torch, cls_to_name=cls_to_name, depth=depth + 1, max_depth=max_depth
+        )
+    tensors = _leaf_tensors_from_dist(name, dist)
+    for field, tensor in tensors.items():
+        if not isinstance(tensor, torch.Tensor):
+            raise ContractViolation(f"{name}.{field} must be a torch.Tensor; got {type(tensor).__name__}")
+        if not bool(torch.all(torch.isfinite(tensor.detach()))):
+            raise ContractViolation(f"{name}.{field} contains non-finite values")
+    return name in _DISCRETE_LEAF_NAMES
+
+
+def validate_distribution(
+    dist: Any,
+    *,
+    expected_batch: int,
+    expected_event_shape: tuple[int, ...] | None,
+    min_scale: float | None,
+    max_depth: int = MAX_DIST_DEPTH,
+) -> bool:
+    """Validate an allowlisted ``torch.distributions.Distribution`` in-process; return ``is_discrete``."""
+    torch = _require_torch("torch_distribution")
+    cls_to_name, _ = _allowlisted_classes(torch)
+    is_discrete = _check_dist_tree(dist, torch=torch, cls_to_name=cls_to_name, depth=0, max_depth=max_depth)
+    if tuple(dist.batch_shape) != (expected_batch,):
+        raise ContractViolation(
+            f"expected distribution batch_shape ({expected_batch},); got {tuple(dist.batch_shape)}"
+        )
+    if expected_event_shape is not None and tuple(dist.event_shape) != tuple(expected_event_shape):
+        raise ContractViolation(
+            f"expected distribution event_shape {tuple(expected_event_shape)}; got {tuple(dist.event_shape)}"
+        )
+    if min_scale is not None:
+        _check_min_scale_recursive(dist, min_scale, torch, cls_to_name)
+    return is_discrete
+
+
+def describe_distribution(dist: Any) -> str:
+    """Short human-readable description of a distribution tree (for ``check-model``)."""
+    name = type(dist).__name__
+    if name == "Independent":
+        return f"Independent({describe_distribution(dist.base_dist)}, {dist.reinterpreted_batch_ndims})"
+    if name == "MixtureSameFamily":
+        return (
+            f"MixtureSameFamily({describe_distribution(dist.mixture_distribution)}, "
+            f"{describe_distribution(dist.component_distribution)})"
+        )
+    return name
+
+
+# -- Wire protocol: serialize / deserialize --------------------------------
+
+
+def _serialize_one(
+    dist: Any,
+    *,
+    torch: Any,
+    cls_to_name: Mapping[type, str],
+    chunks: list[np.ndarray],
+    cursor: list[int],
+    depth: int,
+    max_depth: int,
+) -> dict[str, Any]:
+    if depth > max_depth:
+        raise ContractViolation(f"distribution nesting depth exceeds maximum of {max_depth}")
+    name = cls_to_name.get(type(dist))
+    if name is None:
+        raise ContractViolation(
+            f"distribution type {type(dist).__name__!r} is not on the exact-class allowlist "
+            f"(custom subclasses are forbidden)"
+        )
+    if name == "Independent":
+        reinterp = dist.reinterpreted_batch_ndims
+        if isinstance(reinterp, bool) or not isinstance(reinterp, int) or reinterp < 0:
+            raise ContractViolation(f"Independent.reinterpreted_batch_ndims must be a non-negative int; got {reinterp!r}")
+        return {
+            "type": "Independent",
+            "base_distribution": _serialize_one(
+                dist.base_dist,
+                torch=torch,
+                cls_to_name=cls_to_name,
+                chunks=chunks,
+                cursor=cursor,
+                depth=depth + 1,
+                max_depth=max_depth,
+            ),
+            "reinterpreted_batch_ndims": reinterp,
+        }
+    if name == "MixtureSameFamily":
+        if cls_to_name.get(type(dist.mixture_distribution)) != "Categorical":
+            raise ContractViolation(
+                f"MixtureSameFamily requires exact torch.distributions.Categorical mixture_distribution; "
+                f"got {type(dist.mixture_distribution).__name__!r}"
+            )
+        return {
+            "type": "MixtureSameFamily",
+            "mixture_distribution": _serialize_one(
+                dist.mixture_distribution,
+                torch=torch,
+                cls_to_name=cls_to_name,
+                chunks=chunks,
+                cursor=cursor,
+                depth=depth + 1,
+                max_depth=max_depth,
+            ),
+            "component_distribution": _serialize_one(
+                dist.component_distribution,
+                torch=torch,
+                cls_to_name=cls_to_name,
+                chunks=chunks,
+                cursor=cursor,
+                depth=depth + 1,
+                max_depth=max_depth,
+            ),
+        }
+
+    tensors = _leaf_tensors_from_dist(name, dist)
+    refs: dict[str, dict[str, Any]] = {}
+    for field, tensor in tensors.items():
+        if not isinstance(tensor, torch.Tensor):
+            raise ContractViolation(f"{name}.{field} must be a torch.Tensor")
+        arr = np.ascontiguousarray(
+            tensor.detach().to(dtype=torch.float64, device="cpu").numpy(),
+            dtype="<f8",
+        )
+        if not bool(np.all(np.isfinite(arr))):
+            raise ContractViolation(f"{name}.{field} contains non-finite values")
+        length = int(arr.size)
+        offset = cursor[0]
+        cursor[0] = offset + length
+        chunks.append(arr.ravel())
+        refs[field] = {"shape": list(arr.shape), "offset": offset, "length": length}
+    return {"type": name, "tensors": refs}
+
+
+def serialize_distributions(
+    dists: Sequence[Any],
+    *,
+    max_depth: int = MAX_DIST_DEPTH,
+) -> tuple[list[dict[str, Any]], bytes]:
+    """Serialize one or more allowlisted distributions into JSON specs plus one
+    contiguous little-endian ``float64`` binary buffer (zero pickle)."""
+    torch = _require_torch("torch_distribution")
+    cls_to_name, _ = _allowlisted_classes(torch)
+    chunks: list[np.ndarray] = []
+    cursor = [0]
+    specs = [
+        _serialize_one(d, torch=torch, cls_to_name=cls_to_name, chunks=chunks, cursor=cursor, depth=0, max_depth=max_depth)
+        for d in dists
+    ]
+    raw = np.concatenate(chunks).astype("<f8", copy=False).tobytes() if chunks else b""
+    return specs, raw
+
+
+def serialize_distribution(dist: Any, *, max_depth: int = MAX_DIST_DEPTH) -> tuple[dict[str, Any], bytes]:
+    """Serialize a single allowlisted distribution into ``(spec, raw_bytes)``."""
+    specs, raw = serialize_distributions([dist], max_depth=max_depth)
+    return specs[0], raw
+
+
+def _count_spec_floats(spec: Any, *, depth: int, max_depth: int, cursor: list[int]) -> None:
+    """Validate a JSON distribution spec's structure and sequential offsets without importing torch."""
+    if depth > max_depth:
+        raise ContractViolation(f"distribution nesting depth exceeds maximum of {max_depth}")
+    if not isinstance(spec, dict):
+        raise ContractViolation("distribution spec must be a JSON object")
+    dist_type = spec.get("type")
+    if not isinstance(dist_type, str) or dist_type not in ALL_ALLOWLISTED_NAMES:
+        raise ContractViolation(f"distribution type {dist_type!r} is not on the allowlist")
+    if dist_type == "Independent":
+        if set(spec) != {"type", "base_distribution", "reinterpreted_batch_ndims"}:
+            raise ContractViolation("Independent spec has unexpected keys")
+        reinterp = spec["reinterpreted_batch_ndims"]
+        if isinstance(reinterp, bool) or not isinstance(reinterp, int) or reinterp < 0:
+            raise ContractViolation("Independent.reinterpreted_batch_ndims must be a non-negative integer")
+        _count_spec_floats(spec["base_distribution"], depth=depth + 1, max_depth=max_depth, cursor=cursor)
+        return
+    if dist_type == "MixtureSameFamily":
+        if set(spec) != {"type", "mixture_distribution", "component_distribution"}:
+            raise ContractViolation("MixtureSameFamily spec has unexpected keys")
+        mix = spec["mixture_distribution"]
+        if not isinstance(mix, dict) or mix.get("type") != "Categorical":
+            raise ContractViolation("MixtureSameFamily.mixture_distribution must be a Categorical spec")
+        _count_spec_floats(mix, depth=depth + 1, max_depth=max_depth, cursor=cursor)
+        _count_spec_floats(spec["component_distribution"], depth=depth + 1, max_depth=max_depth, cursor=cursor)
+        return
+
+    if set(spec) != {"type", "tensors"} or not isinstance(spec["tensors"], dict):
+        raise ContractViolation(f"{dist_type} spec must have exact keys {{'type', 'tensors'}}")
+    tensors = spec["tensors"]
+    expected_keys = _expected_tensor_keys(dist_type, set(tensors))
+    if set(tensors) != expected_keys:
+        raise ContractViolation(f"{dist_type} spec tensor keys {sorted(tensors)} do not match expected {sorted(expected_keys)}")
+    for field in _ordered_tensor_keys(dist_type, tensors):
+        ref = tensors[field]
+        if not isinstance(ref, dict) or set(ref) != {"shape", "offset", "length"}:
+            raise ContractViolation(f"{dist_type}.{field} tensor ref must have exact keys shape, offset, length")
+        shape = ref["shape"]
+        offset = ref["offset"]
+        length = ref["length"]
+        if not isinstance(shape, list) or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape):
+            raise ContractViolation(f"{dist_type}.{field} has invalid shape {shape!r}")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ContractViolation(f"{dist_type}.{field} has invalid offset {offset!r}")
+        if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+            raise ContractViolation(f"{dist_type}.{field} has invalid length {length!r}")
+        if math.prod(shape) != length:
+            raise ContractViolation(f"{dist_type}.{field} length {length} does not match shape {shape}")
+        if offset != cursor[0]:
+            raise ContractViolation(f"{dist_type}.{field} offset {offset} does not match expected {cursor[0]}")
+        cursor[0] = offset + length
+
+
+def _expected_tensor_keys(dist_type: str, actual: set[str]) -> set[str]:
+    if dist_type in _CONTINUOUS_LEAF_PARAMS:
+        return set(_CONTINUOUS_LEAF_PARAMS[dist_type])
+    if dist_type == "Poisson":
+        return {"rate"}
+    if dist_type in _PROBS_OR_LOGITS_NAMES:
+        base = {"total_count"} if dist_type == "NegativeBinomial" else set()
+        if "logits" in actual and "probs" not in actual:
+            return base | {"logits"}
+        if "probs" in actual and "logits" not in actual:
+            return base | {"probs"}
+        raise ContractViolation(f"{dist_type} spec must specify exactly one of 'probs' or 'logits'")
+    raise ContractViolation(f"unsupported distribution type {dist_type!r}")
+
+
+def _ordered_tensor_keys(dist_type: str, tensors: Mapping[str, Any]) -> tuple[str, ...]:
+    if dist_type in _CONTINUOUS_LEAF_PARAMS:
+        return _CONTINUOUS_LEAF_PARAMS[dist_type]
+    if dist_type == "Poisson":
+        return ("rate",)
+    if dist_type == "NegativeBinomial":
+        return ("total_count", "logits" if "logits" in tensors else "probs")
+    return ("logits" if "logits" in tensors else "probs",)
+
+
+def validate_specs_and_float_count(specs: Any, *, n_draws: int, max_depth: int = MAX_DIST_DEPTH) -> int:
+    """Validate a list of ``n_draws`` wire specs without importing PyTorch and
+    return the exact total number of ``float64`` values expected in the binary
+    buffer."""
+    if not isinstance(specs, list) or len(specs) != n_draws:
+        raise ContractViolation(f"expected a list of {n_draws} distribution spec(s)")
+    cursor = [0]
+    for spec in specs:
+        _count_spec_floats(spec, depth=0, max_depth=max_depth, cursor=cursor)
+    return cursor[0]
+
+
+def _reconstruct_one(
+    spec: Mapping[str, Any],
+    buf: np.ndarray,
+    *,
+    torch: Any,
+    name_to_cls: Mapping[str, type],
+) -> tuple[Any, bool]:
+    dist_type = spec["type"]
+    if dist_type == "Independent":
+        base, is_disc = _reconstruct_one(spec["base_distribution"], buf, torch=torch, name_to_cls=name_to_cls)
+        try:
+            dist = name_to_cls["Independent"](base, spec["reinterpreted_batch_ndims"], validate_args=True)
+        except (ValueError, RuntimeError) as exc:
+            raise ContractViolation(f"invalid Independent distribution: {exc}") from None
+        return dist, is_disc
+    if dist_type == "MixtureSameFamily":
+        mix, _ = _reconstruct_one(spec["mixture_distribution"], buf, torch=torch, name_to_cls=name_to_cls)
+        comp, is_disc = _reconstruct_one(spec["component_distribution"], buf, torch=torch, name_to_cls=name_to_cls)
+        try:
+            dist = name_to_cls["MixtureSameFamily"](mix, comp, validate_args=True)
+        except (ValueError, RuntimeError) as exc:
+            raise ContractViolation(f"invalid MixtureSameFamily distribution: {exc}") from None
+        return dist, is_disc
+
+    kwargs: dict[str, Any] = {}
+    for field, ref in spec["tensors"].items():
+        offset = ref["offset"]
+        length = ref["length"]
+        shape = tuple(ref["shape"])
+        arr = np.array(buf[offset : offset + length].reshape(shape), dtype=np.float64, copy=True)
+        kwargs[field] = torch.from_numpy(arr)
+    cls = name_to_cls[dist_type]
+    try:
+        dist = cls(**kwargs, validate_args=True)
+    except (ValueError, RuntimeError) as exc:
+        raise ContractViolation(f"invalid {dist_type} parameters: {exc}") from None
+    return dist, (dist_type in _DISCRETE_LEAF_NAMES)
+
+
+def deserialize_distributions(
+    specs: Sequence[Mapping[str, Any]],
+    raw_bytes: bytes,
+    *,
+    expected_batch: int,
+    expected_event_shape: tuple[int, ...] | None,
+    min_scale: float | None,
+    max_depth: int = MAX_DIST_DEPTH,
+) -> tuple[list[Any], bool]:
+    """Validate JSON wire specs and raw ``float64`` bytes, reconstruct genuine
+    allowlisted ``torch.distributions.Distribution`` objects with
+    ``validate_args=True``, enforce shapes and ``min_scale``, and return
+    ``(dists, is_discrete)``."""
+    torch = _require_torch("torch_distribution")
+    if not isinstance(specs, (list, tuple)) or len(specs) < 1:
+        raise ContractViolation("expected at least one distribution spec")
+    total_floats = validate_specs_and_float_count(list(specs), n_draws=len(specs), max_depth=max_depth)
+    if len(raw_bytes) != 8 * total_floats:
+        raise ContractViolation(
+            f"distribution buffer has {len(raw_bytes)} bytes; expected {8 * total_floats} for {total_floats} float64 values"
+        )
+    buf = np.frombuffer(raw_bytes, dtype="<f8") if total_floats else np.zeros(0, dtype="<f8")
+    if total_floats and not bool(np.all(np.isfinite(buf))):
+        raise ContractViolation("distribution buffer contains non-finite values")
+    cls_to_name, name_to_cls = _allowlisted_classes(torch)
+    dists: list[Any] = []
+    event_shape_seen: tuple[int, ...] | None = expected_event_shape
+    is_discrete_seen: bool | None = None
+    for spec in specs:
+        dist, is_disc = _reconstruct_one(spec, buf, torch=torch, name_to_cls=name_to_cls)
+        if tuple(dist.batch_shape) != (expected_batch,):
+            raise ContractViolation(
+                f"expected distribution batch_shape ({expected_batch},); got {tuple(dist.batch_shape)}"
+            )
+        actual_event = tuple(dist.event_shape)
+        if event_shape_seen is None:
+            event_shape_seen = actual_event
+        elif actual_event != event_shape_seen:
+            raise ContractViolation(
+                f"expected distribution event_shape {event_shape_seen}; got {actual_event}"
+            )
+        if is_discrete_seen is None:
+            is_discrete_seen = is_disc
+        elif is_disc != is_discrete_seen:
+            raise ContractViolation("inconsistent discrete vs continuous distribution across draws")
+        if min_scale is not None:
+            _check_min_scale_recursive(dist, min_scale, torch, cls_to_name)
+        dists.append(dist)
+    assert is_discrete_seen is not None
+    return dists, is_discrete_seen
+
+
+def deserialize_distribution(
+    spec: Mapping[str, Any],
+    raw_bytes: bytes,
+    *,
+    expected_batch: int,
+    expected_event_shape: tuple[int, ...] | None,
+    min_scale: float | None,
+    max_depth: int = MAX_DIST_DEPTH,
+) -> tuple[Any, bool]:
+    """Deserialize a single allowlisted distribution from ``(spec, raw_bytes)``."""
+    dists, is_discrete = deserialize_distributions(
+        [spec],
+        raw_bytes,
+        expected_batch=expected_batch,
+        expected_event_shape=expected_event_shape,
+        min_scale=min_scale,
+        max_depth=max_depth,
+    )
+    return dists[0], is_discrete
+
+
+def log_posterior_predictive_torch(dists: Sequence[Any], y: np.ndarray) -> np.ndarray:
+    """Pointwise log posterior predictive ``log mean_s p(y | theta_s)`` for
+    reconstructed PyTorch distributions (evaluated in the harness process)."""
+    torch = _require_torch("torch_distribution")
+    if not dists:
+        raise ContractViolation("expected at least one distribution draw")
+    y_tensor = torch.as_tensor(np.ascontiguousarray(y, dtype=np.float64), dtype=torch.float64)
+    terms: list[np.ndarray] = []
+    with torch.no_grad():
+        for dist in dists:
+            try:
+                lp = dist.log_prob(y_tensor)
+            except (ValueError, RuntimeError) as exc:
+                raise ContractViolation(f"log_prob failed on responses: {exc}") from None
+            lp_np = np.asarray(lp.detach().cpu().numpy(), dtype=np.float64)
+            if lp_np.shape != (len(y),):
+                raise ContractViolation(f"expected pointwise log_prob of shape ({len(y)},); got {lp_np.shape}")
+            terms.append(lp_np)
+    if len(terms) == 1:
+        return terms[0]
+    with np.errstate(divide="ignore"):
+        return logsumexp(np.stack(terms), axis=0) - np.log(len(terms))
+
+
+# -- Loaded model & contract -----------------------------------------------
+
+
+@dataclass
+class TorchDistributionModel:
+    """A loaded ``torch_distribution`` model file."""
+
+    path: Path
+    hypothesis: str
+    param_bounds: dict[str, tuple[float, float]]
+    module: types.ModuleType
+    family: Any
+    min_scale: float | None = None
+
+    @property
+    def all_param_bounds(self) -> dict[str, tuple[float, float]]:
+        return {**self.param_bounds, **getattr(self.family, "nuisance_param_bounds", {})}
+
+    def model_params_torch(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        torch = _require_torch("torch_distribution")
+        out: dict[str, Any] = {}
+        for k in self.param_bounds:
+            v = params[k]
+            if isinstance(v, torch.Tensor):
+                out[k] = v.to(dtype=torch.float64)
+            else:
+                out[k] = torch.tensor(float(v), dtype=torch.float64)
+        return out
+
+    def predict_dist(self, params: Mapping[str, Any], context: Any, n: int) -> Any:
+        """Call ``module.predict`` and validate allowlist, shapes, and ``min_scale``."""
+        dist = self.module.predict(self.model_params_torch(params), context)
+        validate_distribution(
+            dist,
+            expected_batch=n,
+            expected_event_shape=getattr(self.family, "event_shape", None),
+            min_scale=self.min_scale,
+        )
+        return dist
+
+    def predict(self, params: Mapping[str, float], context: Any, n: int) -> Any:
+        """Evaluate ``predict_dist`` without gradients (for prediction and serialization)."""
+        torch = _require_torch("torch_distribution")
+        with torch.no_grad():
+            return self.predict_dist(params, context, n)
+
+    def pointwise_loglik_torch(self, params: Mapping[str, Any], data: ModelData) -> Any:
+        """Pointwise ``dist.log_prob(y)`` preserving PyTorch autograd graph."""
+        torch = _require_torch("torch_distribution")
+        dist = self.predict_dist(params, data.context, len(data))
+        y_tensor = torch.as_tensor(_stack_y(self.family, data.y), dtype=torch.float64)
+        return dist.log_prob(y_tensor)
+
+    def pointwise_loglik(self, params: Mapping[str, float], data: ModelData) -> np.ndarray:
+        """Pointwise log-likelihood as a ``float64`` NumPy array."""
+        torch = _require_torch("torch_distribution")
+        with torch.no_grad():
+            lp = self.pointwise_loglik_torch(params, data)
+            return np.asarray(lp.detach().cpu().numpy(), dtype=np.float64)
+
+
+class TorchDistributionContract:
+    """Contract whose models return allowlisted ``torch.distributions.Distribution`` objects."""
+
+    name = "torch_distribution"
+    model_filename = "model.py"
+    fitters = ("torch_mle",)
+
+    def __init__(self, *, min_scale: float | None = None) -> None:
+        self.min_scale = _validate_min_scale_arg(min_scale)
+
+    @staticmethod
+    def declared_params(tree: ast.Module, filename: str) -> tuple[str, ...]:
+        return declared_params(tree, filename)
+
+    def prompt_fragment(self, family: Any) -> str:
+        text = files("auto_psych_harness.contracts").joinpath("torch_distribution.md").read_text(encoding="utf-8")
+        eff_min_scale = resolve_min_scale(self.min_scale, getattr(family, "min_scale", None))
+        min_scale_clause = (
+            f"Every continuous distribution's scale (and the minimum directional standard deviation of "
+            f"`MultivariateNormal` / `sqrt(cov_diag)` of `LowRankMultivariateNormal`) must be at least "
+            f"`{eff_min_scale:g}`."
+            if eff_min_scale is not None
+            else "Keep continuous scales well-conditioned and strictly positive."
+        )
+        event_shape = getattr(family, "event_shape", None)
+        event_shape_clause = (
+            f"The distribution's `event_shape` must be `{event_shape}`."
+            if event_shape is not None
+            else "The distribution's `event_shape` must match the response shape on every trial."
+        )
+        return Template(text).substitute(
+            prediction=family.prediction_description,
+            min_scale_clause=min_scale_clause,
+            event_shape_clause=event_shape_clause,
+        )
+
+    def validate(self, path: Path, data: ModelData, family: Any) -> TorchDistributionModel:
+        torch = _require_torch("torch_distribution")
+        path = Path(path).resolve()
+        module, docstring = load_module(path)
+        if not docstring.strip():
+            raise ContractViolation(f"{path.name} must start with a docstring stating the hypothesis")
+        declared = self.declared_params(ast.parse(path.read_bytes()), path.name)
+        bounds = _bounds(module, path.name)
+        if list(bounds) != list(declared):
+            raise ContractViolation(
+                f"PARAMS must not change after its dict literal: the file declares "
+                f"{list(declared)}, but PARAMS holds {list(bounds)} when it runs"
+            )
+        collision = sorted(set(bounds) & set(getattr(family, "nuisance_params", ())))
+        if collision:
+            raise ContractViolation(
+                f"PARAMS cannot declare family nuisance parameter(s) {', '.join(collision)}; "
+                f"the {family.name!r} family fits them automatically"
+            )
+        if not callable(getattr(module, "predict", None)):
+            raise ContractViolation(f"{path.name} must define predict(params, context)")
+
+        eff_min_scale = resolve_min_scale(self.min_scale, getattr(family, "min_scale", None))
+        model = TorchDistributionModel(path, docstring.strip(), bounds, module, family, min_scale=eff_min_scale)
+
+        y_np = _stack_y(family, data.y)
+        y_tensor = torch.as_tensor(y_np, dtype=torch.float64)
+        expected_event = getattr(family, "event_shape", None)
+        if expected_event is None:
+            expected_event = tuple(y_tensor.shape[1:])
+
+        rng = np.random.default_rng(0)
+        draws = [{k: (lo + hi) / 2.0 for k, (lo, hi) in bounds.items()}]
+        draws += [{k: float(rng.uniform(lo, hi)) for k, (lo, hi) in bounds.items()} for _ in range(N_RANDOM_DRAWS)]
+
+        for params in draws:
+            t_params = {
+                k: torch.tensor(val, dtype=torch.float64, requires_grad=True)
+                for k, val in params.items()
+            }
+            try:
+                dist = model.predict_dist(t_params, data.context, len(data))
+                if tuple(dist.event_shape) != expected_event:
+                    raise ContractViolation(
+                        f"expected distribution event_shape {expected_event}; got {tuple(dist.event_shape)}"
+                    )
+                try:
+                    lp = dist.log_prob(y_tensor)
+                except (ValueError, RuntimeError) as exc:
+                    raise ContractViolation(f"log_prob failed on visible responses: {exc}") from None
+                if tuple(lp.shape) != (len(data),):
+                    raise ContractViolation(f"expected log_prob shape ({len(data)},); got {tuple(lp.shape)}")
+                if not bool(torch.all(torch.isfinite(lp.detach()))):
+                    n_bad = int((~torch.isfinite(lp.detach())).sum().item())
+                    raise ContractViolation(f"log_prob has {n_bad} non-finite values on visible data")
+                if t_params:
+                    total = lp.sum()
+                    if not total.requires_grad:
+                        raise ContractViolation(
+                            "log_prob must be differentiable with respect to PARAMS "
+                            "(keep calculations in PyTorch tensors; do not detach or call .item())"
+                        )
+                    grads = torch.autograd.grad(total, list(t_params.values()), allow_unused=True)
+                    for name_k, g in zip(t_params, grads):
+                        if g is not None and not bool(torch.all(torch.isfinite(g.detach()))):
+                            raise ContractViolation(f"autograd gradient for parameter {name_k!r} is not finite")
+            except ContractViolation as exc:
+                raise ContractViolation(f"at params {params}: {exc}") from None
+        return model
+
+    def check_model(self, path: Path, data: ModelData, family: Any, fitter: Any) -> str:
+        """Validate, then fit on ``data`` (the visible split). Returns a concise
+        report including distribution type, log-likelihood, and parameters."""
+        model = self.validate(path, data, family)
+        fit = fitter.fit(model, data, seed=0)
+        if not np.isfinite(fit.train_loglik):
+            raise ModelFailure("the fit is not trusted: the in-sample log-likelihood is not finite at any start")
+        if not fit.converged:
+            raise ModelFailure(f"the fit is not trusted: {fit.note}")
+        dist = model.predict(fit.params, data.context, len(data))
+        lines = [
+            f"check-model passed: {Path(path).name}",
+            f"distribution: {describe_distribution(dist)}",
+            f"in-sample log-likelihood: {fit.train_loglik:.3f} over {len(data)} trials",
+            "parameters:",
+        ]
+        for name, value in fit.params.items():
+            low, high = model.all_param_bounds[name]
+            at_bound = " (AT BOUND)" if np.isclose(value, low) or np.isclose(value, high) else ""
+            lines.append(f"  {name} = {value:.4g}  in [{low:g}, {high:g}]{at_bound}")
+        return "\n".join(lines)

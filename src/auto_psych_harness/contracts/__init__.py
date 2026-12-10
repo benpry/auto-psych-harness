@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from auto_psych_harness.contracts.predictive import PredictiveContract
+from auto_psych_harness.contracts.torch_distribution import TorchDistributionContract
 from auto_psych_harness.data import ModelData
 
 
@@ -37,7 +38,10 @@ class Contract(Protocol):
     def check_model(self, path: Path, data: ModelData, family: Any, fitter: Any) -> str: ...
 
 
-CONTRACTS: dict[str, type[Contract] | Contract] = {"predictive": PredictiveContract}
+CONTRACTS: dict[str, type[Contract] | Contract] = {
+    "predictive": PredictiveContract,
+    "torch_distribution": TorchDistributionContract,
+}
 
 
 def get_contract(name: str, **options: Any) -> Contract:
