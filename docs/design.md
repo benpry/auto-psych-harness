@@ -627,14 +627,19 @@ incumbent replicates without ever importing statistic code in the harness proces
   conditioning on the human history.
 - The `pymc_full` and `sequential_step` contracts (above).
 
-## RefBank, sketched
+## RefBank
 
-One Task per modeled response, sharing a loader of the Redivis export (`choices` or
-`selections`; the token and the CC-BY-NC licence stay with the user), with `game_id` groups,
-trial order within a game, and each context holding the game's earlier trials.
-`refbank_listener` predicts the index of `choice_id` in `option_set` (`categorical_varying`;
-`choice_id` and `correct` are response-derived; timed-out choices are dropped in `load_data`).
-`refbank_message_length` predicts message length (`poisson` or `negative_binomial`) without the
-current trial's message or choice. `tests/tasks/refbank_mini` is a synthetic stand-in, and
-`tests/tasks/refbank_embeddings` is a Hawkins-2020-style utterance-embedding stand-in for the
-`torch_distribution` contract.
+`examples/refbank/` (its README is written for outside users). `task/refbank_data.py` reads a
+local export of the Redivis tables and never downloads anything; the token and the CC-BY-NC
+licence stay with the user. The export's names (written by `refbank-import`, read by
+`refbankr`) are `selections`, `round_num`, `image_options`, `target_image` and
+`selected_image`. The codebook's names, `choices`, `rep_num`, `option_set`, `target` and
+`choice_id`, are accepted too. The loader's table uses the codebook's names. One Task per
+modeled response, with `game_id` groups and trial order within a game; each context holds the
+game's earlier trials. `refbank_listener` predicts the index of `choice_id` in `option_set`
+(`categorical_varying`, one row per listener choice; `choice_id` and `correct` are
+response-derived; `timed_out` and `unk` choices and excluded trials are dropped in
+`load_data`). *Planned:* `refbank_message_length` predicts message length (`poisson` or
+`negative_binomial`) without the current trial's message or choice.
+`tests/tasks/refbank_mini` is an older synthetic stand-in. `tests/tasks/refbank_embeddings` is
+a Hawkins-2020-style utterance-embedding stand-in for the `torch_distribution` contract.

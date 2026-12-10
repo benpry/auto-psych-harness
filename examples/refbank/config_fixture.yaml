@@ -1,0 +1,19 @@
+# The RefBank listener task on the synthetic fixture (task/fixture/, no real data),
+# with stub "agents": round 1 proposes accuracy + entrainment (admitted) and a
+# uniform model (a duplicate of the chance seed, rejected). No agent is called.
+schema_version: 1
+label: exploratory
+run_dir: runs/fixture
+task: task/task_fixture.py
+contract: predictive
+fitter: {name: mle, n_starts: 4}
+agent:
+  backend: stub
+  options:
+    proposals:
+      round_001/slot_0: proposals/accuracy_and_entrainment.py
+      round_001/slot_1: proposals/uniform.py
+rounds: 1
+slots: 2
+split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
+duplicate_tolerance: 0.001
