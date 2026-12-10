@@ -8,7 +8,7 @@
    lockbox (``split.py``), check that every response is one the family can
    score for its trial (else ``TaskError``, before any agent runs), and write ``run.json`` (the resolved config, config
    and data hashes, the agent-network record, the copied task files' hashes) and ``split.json``. An existing run directory is resumed, and refused if its
-   config or data changed.
+   config, data, code commit or copied task code changed.
 2. **Seed the zoo** with the task's seed models for the run's contract,
    through the same gates as candidates. ``seeding_complete.json`` ends it.
    If every seed fails with the same exception type, the task is blamed
@@ -252,6 +252,8 @@ class Run:
                     f"{self.dir} was started under a different code commit "
                     f"({manifest.get('code_commit')!r} != {current_commit!r}); use a new run_dir"
                 )
+            if manifest.get("task_code") != self.task_code_hashes:
+                raise ValueError(f"{self.dir} was started under different task code; use a new run_dir")
         else:
             write_json(self.dir / "split.json", {"groups": assignment})
             write_json(manifest_path, {

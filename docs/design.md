@@ -381,7 +381,8 @@ entries after the best in rotation by round.
 - Workspaces hold nothing held out and name no path outside themselves.
 - **Resume.** A round with `round_complete.json` is never touched. An unfinished round's zoo
   entries and ledger lines are dropped and the round redone; a call whose `agent.json` exists
-  is not made again. Resuming refuses a changed `config_hash`, `data_hash` or `code_commit`.
+  is not made again. Resuming refuses a changed `config_hash`, `data_hash`, `code_commit` or task code (the
+  hashes of the copied task files in `run.json["task_code"]`).
 - **The attempt rule.** Every job that runs model code (seed, candidate, lockbox) is marked with
   an attempt count while it runs. A marker without a result means the run stopped there (Ctrl-C,
   preemption, or a model that killed the harness): the first such attempt is re-run; after
