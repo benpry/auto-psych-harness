@@ -11,15 +11,16 @@ Write your model as one self-contained Python file, `model.py`, in your workspac
   `float64` PyTorch tensor. Keep calculations in PyTorch tensors (do not call `.item()`, `.detach()`,
   or convert to NumPy) so `torch_mle` can compute exact autograd gradients. $prediction
 
-$event_shape_clause $min_scale_clause
+$event_shape_clause
 
 Only exact allowlisted `torch.distributions` classes are accepted (custom subclasses are forbidden):
 
-- **Continuous:** `Normal`, `MultivariateNormal`, `LowRankMultivariateNormal`, `StudentT`,
-  `Laplace`, `Cauchy`, `LogNormal`, `Exponential`, `Gamma`, `Beta`, `Dirichlet`, `Uniform`
-- **Discrete:** `Bernoulli`, `Categorical`, `Poisson`, `NegativeBinomial`, `Geometric`
+- **Continuous:** `Normal`
+- **Discrete:** `Categorical`, `Poisson`, `NegativeBinomial`
 - **Compositions (recursive, max depth 8):** `Independent`, `MixtureSameFamily` (with a
   `Categorical` mixture distribution)
+
+$run_clause
 
 `predict` may be called with any set of trials: all visible trials at once, but held-out trials a
 few at a time (each group's next trial, in order). Compute each trial's distribution from its own

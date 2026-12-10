@@ -4,7 +4,8 @@
 
 1. **Open the run.** First refuse, before writing anything, a budgeted run whose agent model
    has no price or that sets no ``max_call_usd`` (``require_priced_model``) and, on macOS, a real agent without
-   ``allow_agent_network_on_macos`` (``agent_network_policy``). Load the task, split its groups into visible, hidden and
+   ``allow_agent_network_on_macos`` (``agent_network_policy``), and a ``torch_distribution`` run whose ``is_discrete``
+   contradicts its family's (``TaskError``). Load the task, split its groups into visible, hidden and
    lockbox (``split.py``), check that every response is one the family can
    score for its trial (else ``TaskError``, before any agent runs), and write ``run.json`` (the resolved config, config
    and data hashes, the agent-network record, the copied task files' hashes) and ``split.json``. An existing run directory is resumed, and refused if its
@@ -211,6 +212,8 @@ class Run:
                                  for f in sorted(self.task_code.dir.iterdir())}
         self.contract = get_contract(cfg.contract, **cfg.contract_options)
         self.family = get_family(self.task.family)
+        if hasattr(self.contract, "run_is_discrete"):  # torch_distribution: run and family must agree (TaskError)
+            self.contract.run_is_discrete(self.family)
         self.predictive_draws = get_fitter(cfg.fitter.name, **cfg.fitter.options).predictive_draws
         if backend is not None:
             self.backend = backend

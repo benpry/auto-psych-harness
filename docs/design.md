@@ -60,8 +60,9 @@ the harness or other jobs.
     then S rows of little-endian `float64` predictions).
   - For `torch_distribution`: `0x01` + 4-byte big-endian uint32 JSON spec length + UTF-8 JSON
     spec tree + contiguous little-endian `float64` parameter buffer (or `0x00` on failure).
-    The harness validates the exact-class allowlist, shapes, `min_scale`, and discreteness
-    consistency before sending step t + 1.
+    The harness checks that the reply carries exactly one spec per draw, then validates the
+    exact-class allowlist, shapes (from the wire shapes, before constructing anything),
+    `min_scale`, and the run's discreteness before sending step t + 1.
   Round trips equal the most trials any group has. Any failure, wrong size, allowlist or
   `min_scale` violation, or timeout rejects the candidate with one fixed reason ("the model
   failed while predicting held-out trials").
@@ -105,16 +106,21 @@ class Task(Protocol):
   - `hash` (the default): each group's split is a domain-labeled hash of its id with `seed` (and
     `lockbox_seed` for the lockbox), so adding groups never moves an existing one and replicate
     runs that differ only in `seed` share one lockbox. Fractions (default 60/20/20) are met on
-    average. Optional `stratify_by` partitions groups by a constant-per-group stratum column
-    (requiring at least 3 groups per stratum), sorts within each stratum by the domain-labeled
-    lockbox and split hashes, and slices exact per-stratum quotas—trading append-stability for
-    exact within-stratum balance while still fixing each stratum's lockbox by `lockbox_seed`.
+    average. Optional `stratify_by` names a column that must be constant within every group;
+    each group is still assigned by its own hashes, so the fractions hold within every stratum on
+    average, not exactly, and appending groups never moves an existing one. Exact per-stratum
+    quotas were tried and dropped: they moved existing groups, the lockbox included, whenever a
+    stratum grew, and over-allocated tiny strata. So `stratify_by` checks the column but does not
+    change any group's split; a stratum that needs guaranteed representation in every split needs
+    the `column` or `values` strategy.
   - `column`: reads each group's split directly from `split.column` (`visible`, `hidden` or
     `lockbox`).
   - `values`: maps values of `split.by` (as strings) via `lockbox_values`, `hidden_values` and
     optional `visible_values`; when `visible_values` is omitted, all remaining values go to
     `visible`, and when specified, any unassigned value raises `TaskError` (no silently dropped
-    rows).
+    rows). Every listed value must occur in the data, compared as strings (so YAML `1` does not
+    match data `1.0`), else `TaskError`: a typo must not send the groups it meant to hold out
+    to `visible`.
 - **`context(rows, history)`** gives models everything they may read about `rows`, which come
   without the response and `response_derived_columns`. `history` holds rows with responses; a
   trial's context may use the earlier trials of its own group. The visible split's context is
@@ -153,7 +159,7 @@ class ResponseFamily(Protocol):
     nuisance_params: tuple[str, ...]                            # fitted alongside the model's own
     nuisance_param_bounds: Mapping[str, tuple[float, float]]
     prediction_description: str                                 # what a prediction is, for the prompt
-    is_discrete: bool | None                                    # True: discrete; False: continuous; None: infer from dist
+    is_discrete: bool | None                                    # True: discrete; False: continuous; None: undeclared (torch_distribution: the run config fixes it)
     def prediction_sizes(self, context: Any, n: int) -> np.ndarray: ...   # numbers per trial
     def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray: ...
         # the flat canonical form (sizes.sum() floats); raises ContractViolation
@@ -176,7 +182,7 @@ output (1-D JAX arrays included). `log_prob` dispatches to JAX on JAX values, fo
 | `poisson` | count ≥ 0 | rate λ > 0 |
 | `negative_binomial` | count ≥ 0 | mean μ > 0; nuisance `dispersion` r in (1e-3, 100), variance μ + μ²/r |
 | `sequential_action` | 0-based index among legal actions (`n_legal`, `legal_sizes` or `option_sizes`) | a probability vector; optional fixed uniform `lapse` |
-| `torch_distribution` | scalar or vector/tensor (e.g. embeddings); optional `event_shape`, `is_discrete`, `min_scale` | an allowlisted `torch.distributions.Distribution` (used with the `torch_distribution` contract) |
+| `torch_distribution` | scalar or vector/tensor (e.g. embeddings); optional `event_shape`, `is_discrete` (a declaration the run must agree with), `min_scale` (can only tighten the contract's) | an allowlisted `torch.distributions.Distribution` (used with the `torch_distribution` contract) |
 
 Nuisance parameters are fitted with the model's own (`all_param_bounds`); a model whose
 `PARAMS` collides with them is rejected. `predict` gets only the model's own parameters, and
@@ -221,25 +227,43 @@ high)}` as a dict literal (the harness reads the names without running the file)
 `predict(params, context)`; `validate` checks finite bounds and a valid prediction at the
 bounds' midpoint and at random draws. The harness owns the likelihood (`family.log_prob`).
 
-The `torch_distribution` contract (optional `torch` extra; fitted by `torch_mle`; optional
-`min_scale: float > 0`) lets a model file return a `torch.distributions.Distribution` from
-`predict(params, context)` where `params` maps each name in `PARAMS` to a scalar `float64`
-PyTorch tensor. Only exact allowlisted classes (`type(dist) is cls`, never `isinstance`, so
-custom subclasses cannot forge `.log_prob()`) are accepted: 12 continuous (`Normal`,
-`MultivariateNormal`, `LowRankMultivariateNormal`, `StudentT`, `Laplace`, `Cauchy`, `LogNormal`,
-`Exponential`, `Gamma`, `Beta`, `Dirichlet`, `Uniform`), 5 discrete (`Bernoulli`, `Categorical`,
-`Poisson`, `NegativeBinomial`, `Geometric`), and recursive compositions up to depth 8
-(`Independent`, `MixtureSameFamily` with exact `Categorical` mixture). Distributions cross the worker boundary as a compact JSON schema tree (nesting depth ≤ 8,
-tensor rank ≤ 8) plus one contiguous little-endian `float64` buffer (zero pickle); the harness
-reconstructs genuine PyTorch distributions with `validate_args=True`, enforces `min_scale`
-recursively on every continuous allowlisted class (using `max` of contract and family
-`min_scale`: `scale` for `Normal`/`Laplace`/`StudentT`/`Cauchy`, `scale` and `stddev` for
-`LogNormal`, `high - low` for `Uniform`, `stddev` for `Exponential`/`Gamma`/`Beta`/`Dirichlet`,
-`svdvals(scale_tril)` for `MultivariateNormal`, and `cov_diag` for `LowRankMultivariateNormal`),
-enforces `family.is_discrete` when set (`None` on generic `torch_distribution` infers from the
-reconstructed tree), and evaluates `dist.log_prob(y)` itself. `validate` and `check_model`
-round-trip through the same `validate_args=True` wire serializer/reconstructor and verify
-finite `log_prob` and finite autograd gradients at the midpoint and random draws.
+The `torch_distribution` contract (optional `torch` extra; fitted by `torch_mle`) lets a model
+file return a `torch.distributions.Distribution` from `predict(params, context)` where `params`
+maps each name in `PARAMS` to a scalar `float64` PyTorch tensor. Its options, all recorded in
+`run.json`: `is_discrete` (required) fixes the run's discreteness, so every model returns a pmf
+or every model a density and the two never rank in one zoo; a continuous run also needs
+`min_scale: float > 0` or an explicit `allow_unbounded_density: true`. A task family that
+declares the opposite `is_discrete` is a `TaskError` when the run opens, before `run.json` is
+written. The agent prompt states the run's discreteness and its `min_scale`.
+
+Only exact allowlisted classes (`type(dist) is cls`, never `isinstance`, so custom subclasses
+cannot forge `.log_prob()`) are accepted: `Normal`, `Categorical`, `Poisson`, `NegativeBinomial`,
+and recursive compositions up to depth 8 (`Independent`, `MixtureSameFamily` with exact
+`Categorical` mixture); any other class fails closed. The list was trimmed on 2026-12-10: `Gamma`,
+`Beta`, `Dirichlet` (concentration below 1) and `LogNormal` (large sigma) have unbounded density
+however `min_scale` bounds their scale (each scored about +23 nats per trial at y = 1e-12), and
+the other classes (`MultivariateNormal`, `LowRankMultivariateNormal`, `StudentT`, `Laplace`,
+`Cauchy`, `Exponential`, `Uniform`, `Bernoulli`, `Geometric`) were unused. Add a class back only
+when a task needs it and it has a density bound under `min_scale`.
+
+Distributions cross the worker boundary as a compact JSON schema tree (nesting depth ≤ 8, tensor
+rank ≤ 8) plus one contiguous little-endian `float64` buffer (zero pickle). Before constructing
+anything, the harness computes every spec's batch and event shapes from its tensor shapes as
+PyTorch would broadcast them, rejects any mismatch with the expected shapes, and caps the
+broadcast size of one reply's distributions at `MAX_DIST_ELEMENTS` (2^22; phase 2 caps all its
+steps together, since it keeps them until scoring), so a small payload
+cannot exhaust harness memory. It then reconstructs genuine PyTorch distributions with
+`validate_args=True`, enforces `min_scale` on every `Normal` scale (the larger of the contract's
+and the family's), enforces the run's `is_discrete`, and evaluates `dist.log_prob(y)` itself.
+`validate` and `check_model` round-trip through the same `validate_args=True` wire
+serializer/reconstructor and verify finite `log_prob` and finite autograd gradients at the
+midpoint and random draws.
+
+*Open issue (embeddings):* continuous models of RefBank message embeddings are wanted, but exact
+repeats break their scores. In the `refbank_embeddings` fixture 65% of trials repeat an earlier
+message exactly; a model that predicts a repeat pins its sigma at `min_scale`, and at real
+embedding dimensionality each repeat would score about 1,000 nats, which dominates the ranking.
+Not fixed yet.
 
 *Planned:* `pymc_full` (the agent writes `build_model(data)` with an observed `y`; a data
 contract forbids `Potential`s on responses; a `nuts` fitter returns per-draw predictions for
@@ -320,7 +344,8 @@ schema_version: 1
 label: exploratory          # or confirmatory
 run_dir: runs/toy           # relative paths resolve against the config file's directory
 task: task.py               # a Python file that defines TASK
-contract: predictive        # or {name: predictive, ...options}
+contract: predictive        # or {name: predictive, ...options}, e.g.
+                            # {name: torch_distribution, is_discrete: false, min_scale: 0.05}
 fitter: {name: mle, n_starts: 4}   # other keys are the fitter's options (validated eagerly)
 agent: {backend: stub, model: null, timeout_s: 1800, options: {proposals: {...}}}
 rounds: 2
@@ -460,7 +485,7 @@ shown as `-`, and never rejects the model. A rejection's `reason` reaches agents
 |---|---|---|
 | Model failure | anything after the handshake: an exception, the worker dying, the time limit, a reply over the cap or of the wrong shape, a forged `error`, any phase-2 failure; an unreadable model file; invalid held-out predictions; an untrusted fit; a duplicate; no file; an unfinished evaluation | the candidate is rejected |
 | Infrastructure failure | a worker that fails before `ready` (task code that cannot load included); every seed failing with the same exception type; an agent `limit` or `error` | `InfrastructureError`; the round is not recorded and reruns on resume |
-| Task error | responses invalid for their family and context; data-dependent split errors (missing/varying column, unassigned values, empty split) | `TaskError` when the run opens |
+| Task error | responses invalid for their family and context; data-dependent split errors (missing/varying column, unassigned or unmatched values, empty split) | `TaskError` when the run opens |
 
 Seeds pass the same gates as candidates (model file, contract, trusted fit, duplicate) except
 the hand-set-numbers gate, which applies only to agents' candidates and repairs: seeds are

@@ -26,7 +26,7 @@ from auto_psych_harness.fitting import assess
 
 
 def test_torch_distribution_contract_metadata_and_options():
-    c = get_contract("torch_distribution", min_scale=0.05)
+    c = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
     assert c.name == "torch_distribution"
     assert c.model_filename == "model.py"
     assert c.fitters == ("torch_mle",)
@@ -37,11 +37,11 @@ def test_torch_distribution_contract_metadata_and_options():
     assert "0.05" in frag and "MixtureSameFamily" in frag and "check-model" in frag
 
     # Default min_scale is None
-    assert get_contract("torch_distribution").min_scale is None
+    assert get_contract("torch_distribution", is_discrete=True).min_scale is None
 
     for bad in (0, 0.0, -0.1, float("nan"), float("inf"), True, False, "0.05"):
         with pytest.raises(ValueError, match="min_scale"):
-            get_contract("torch_distribution", min_scale=bad)
+            get_contract("torch_distribution", is_discrete=False, min_scale=bad)
     with pytest.raises(TypeError):
         get_contract("torch_distribution", unknown_opt=1)
 
@@ -77,7 +77,9 @@ def predict(params, context):
 '''
     data = ModelData({"x": np.zeros(5)}, np.zeros(5), np.array(["g"] * 5, dtype=object))
     with pytest.raises(ContractViolation, match="allowlist|exact"):
-        get_contract("torch_distribution").validate(write_model(src, "forged.py"), data, get_family("torch_distribution"))
+        get_contract("torch_distribution", is_discrete=False, min_scale=0.05).validate(
+            write_model(src, "forged.py"), data, get_family("torch_distribution")
+        )
 
 
 def test_non_allowlisted_distribution_and_non_categorical_mixture_are_rejected():
@@ -138,35 +140,17 @@ def _roundtrip_cases():
     scale_1d = torch.rand(n, generator=rng, dtype=torch.float64) + 0.3
     loc_3d = torch.randn(n, 3, generator=rng, dtype=torch.float64)
     scale_3d = torch.rand(n, 3, generator=rng, dtype=torch.float64) + 0.3
-    # SPD covariance for MultivariateNormal
-    a = torch.randn(n, 3, 3, generator=rng, dtype=torch.float64) * 0.3
-    cov = a @ a.transpose(-1, -2) + 0.5 * torch.eye(3, dtype=torch.float64)
-    tril = torch.linalg.cholesky(cov)
 
     y_scalar = torch.randn(n, generator=rng, dtype=torch.float64)
-    y_pos = torch.rand(n, generator=rng, dtype=torch.float64) + 0.2
     y_unit = torch.rand(n, generator=rng, dtype=torch.float64) * 0.8 + 0.1
     y_3d = torch.randn(n, 3, generator=rng, dtype=torch.float64)
     y_simplex = torch.softmax(torch.randn(n, 3, generator=rng, dtype=torch.float64), dim=-1)
-    y_bin = torch.tensor([0.0, 1.0, 1.0, 0.0, 1.0], dtype=torch.float64)
     y_cat = torch.tensor([0, 2, 1, 0, 2], dtype=torch.float64)
     y_cnt = torch.tensor([0.0, 1.0, 3.0, 5.0, 2.0], dtype=torch.float64)
 
     return [
         ("Normal", D.Normal(loc_1d, scale_1d), y_scalar, False),
         ("Independent_Normal", D.Independent(D.Normal(loc_3d, scale_3d), 1), y_3d, False),
-        ("MVN_scale_tril", D.MultivariateNormal(loc_3d, scale_tril=tril), y_3d, False),
-        ("MVN_cov", D.MultivariateNormal(loc_3d, covariance_matrix=cov), y_3d, False),
-        ("LowRankMVN", D.LowRankMultivariateNormal(loc_3d, torch.randn(n, 3, 1, generator=rng, dtype=torch.float64) * 0.2, torch.full((n, 3), 0.4, dtype=torch.float64)), y_3d, False),
-        ("StudentT", D.StudentT(torch.full((n,), 4.0, dtype=torch.float64), loc_1d, scale_1d), y_scalar, False),
-        ("Laplace", D.Laplace(loc_1d, scale_1d), y_scalar, False),
-        ("Cauchy", D.Cauchy(loc_1d, scale_1d), y_scalar, False),
-        ("LogNormal", D.LogNormal(loc_1d, scale_1d), y_pos, False),
-        ("Exponential", D.Exponential(scale_1d), y_pos, False),
-        ("Gamma", D.Gamma(scale_1d + 1.0, scale_1d), y_pos, False),
-        ("Beta", D.Beta(scale_1d + 1.0, scale_1d + 0.5), y_unit, False),
-        ("Dirichlet", D.Dirichlet(scale_3d + 1.0), y_simplex, False),
-        ("Uniform", D.Uniform(torch.zeros(n, dtype=torch.float64), torch.ones(n, dtype=torch.float64)), y_unit, False),
         (
             "Mixture_IndNormal_logits",
             D.MixtureSameFamily(
@@ -182,27 +166,11 @@ def _roundtrip_cases():
             y_3d,
             False,
         ),
-        (
-            "Mixture_MVN_probs",
-            D.MixtureSameFamily(
-                D.Categorical(probs=torch.tensor([[0.3, 0.7]] * n, dtype=torch.float64)),
-                D.MultivariateNormal(
-                    torch.randn(n, 2, 3, generator=rng, dtype=torch.float64),
-                    scale_tril=tril.unsqueeze(1).expand(n, 2, 3, 3),
-                ),
-            ),
-            y_3d,
-            False,
-        ),
-        ("Bernoulli_probs", D.Bernoulli(probs=y_unit), y_bin, True),
-        ("Bernoulli_logits", D.Bernoulli(logits=loc_1d), y_bin, True),
         ("Categorical_probs", D.Categorical(probs=y_simplex), y_cat, True),
         ("Categorical_logits", D.Categorical(logits=loc_3d), y_cat, True),
         ("Poisson", D.Poisson(scale_1d + 1.0), y_cnt, True),
         ("NegativeBinomial_probs", D.NegativeBinomial(total_count=torch.full((n,), 2.5, dtype=torch.float64), probs=y_unit), y_cnt, True),
         ("NegativeBinomial_logits", D.NegativeBinomial(total_count=torch.full((n,), 2.5, dtype=torch.float64), logits=loc_1d), y_cnt, True),
-        ("Geometric_probs", D.Geometric(probs=y_unit), y_cnt, True),
-        ("Geometric_logits", D.Geometric(logits=loc_1d), y_cnt, True),
     ]
 
 
@@ -277,107 +245,16 @@ def predict(params, context):
     data = ModelData({"prev": prev_np}, y_obj, np.array(["g"] * n, dtype=object))
     fam = TorchDistributionFamily(event_shape=(d,), min_scale=0.05)
     with pytest.raises(ContractViolation, match="min_scale"):
-        get_contract("torch_distribution", min_scale=0.05).validate(write_model(spike_src, "spike.py"), data, fam)
+        get_contract("torch_distribution", is_discrete=False, min_scale=0.05).validate(write_model(spike_src, "spike.py"), data, fam)
     # Also enforced when only the family specifies min_scale
     with pytest.raises(ContractViolation, match="min_scale"):
-        get_contract("torch_distribution").validate(write_model(spike_src, "spike2.py"), data, fam)
-
-
-def test_min_scale_enforced_on_mvn_lowrank_and_other_continuous_families():
-    n = 3
-    # MVN with small eigenvalue despite unit diagonal in scale_tril:
-    # L = [[1, 0], [50, 1]] has min singular value ~ 0.02 < 0.05!
-    tril_bad = torch.tensor([[[1.0, 0.0], [50.0, 1.0]]] * n, dtype=torch.float64)
-    mvn_bad = D.MultivariateNormal(torch.zeros(n, 2, dtype=torch.float64), scale_tril=tril_bad)
-    spec, raw = serialize_distribution(mvn_bad)
-    with pytest.raises(ContractViolation, match="min_scale"):
-        deserialize_distribution(spec, raw, expected_batch=n, expected_event_shape=(2,), min_scale=0.05)
-
-    # MVN right at min_scale passes cleanly
-    tril_ok = torch.eye(2, dtype=torch.float64).expand(n, 2, 2) * 0.05
-    mvn_ok = D.MultivariateNormal(torch.zeros(n, 2, dtype=torch.float64), scale_tril=tril_ok)
-    spec_ok, raw_ok = serialize_distribution(mvn_ok)
-    deserialize_distribution(spec_ok, raw_ok, expected_batch=n, expected_event_shape=(2,), min_scale=0.05)
-
-    # LowRankMultivariateNormal with cov_diag < min_scale**2 fails
-    lr_bad = D.LowRankMultivariateNormal(
-        torch.zeros(n, 2, dtype=torch.float64),
-        torch.zeros(n, 2, 1, dtype=torch.float64),
-        torch.full((n, 2), 0.01**2, dtype=torch.float64),
-    )
-    spec_lr, raw_lr = serialize_distribution(lr_bad)
-    with pytest.raises(ContractViolation, match="min_scale"):
-        deserialize_distribution(spec_lr, raw_lr, expected_batch=n, expected_event_shape=(2,), min_scale=0.05)
-
-    # Laplace, StudentT, Cauchy, LogNormal
-    for dist in (
-        D.Laplace(torch.zeros(n, dtype=torch.float64), torch.full((n,), 0.01, dtype=torch.float64)),
-        D.StudentT(torch.full((n,), 3.0, dtype=torch.float64), torch.zeros(n, dtype=torch.float64), torch.full((n,), 0.01, dtype=torch.float64)),
-        D.Cauchy(torch.zeros(n, dtype=torch.float64), torch.full((n,), 0.01, dtype=torch.float64)),
-        D.LogNormal(torch.zeros(n, dtype=torch.float64), torch.full((n,), 0.01, dtype=torch.float64)),
-    ):
-        s, r = serialize_distribution(dist)
-        with pytest.raises(ContractViolation, match="min_scale"):
-            deserialize_distribution(s, r, expected_batch=n, expected_event_shape=(), min_scale=0.05)
-
-
-@pytest.mark.parametrize(
-    "name, dist_factory",
-    [
-        ("Uniform_narrow", lambda n: D.Uniform(torch.zeros(n, dtype=torch.float64), torch.full((n,), 1e-8, dtype=torch.float64))),
-        ("Exponential_huge_rate", lambda n: D.Exponential(torch.full((n,), 1e8, dtype=torch.float64))),
-        ("Gamma_narrow", lambda n: D.Gamma(torch.full((n,), 100.0, dtype=torch.float64), torch.full((n,), 1e6, dtype=torch.float64))),
-        ("Beta_narrow", lambda n: D.Beta(torch.full((n,), 1e6, dtype=torch.float64), torch.full((n,), 1e6, dtype=torch.float64))),
-        ("Dirichlet_narrow", lambda n: D.Dirichlet(torch.full((n, 3), 1e8, dtype=torch.float64))),
-        ("LogNormal_tiny_loc", lambda n: D.LogNormal(torch.full((n,), -20.0, dtype=torch.float64), torch.full((n,), 0.05, dtype=torch.float64))),
-    ],
-)
-def test_min_scale_blocks_all_continuous_bypasses_directly_and_in_mixture(name, dist_factory):
-    n = 3
-    dist = dist_factory(n)
-    spec, raw = serialize_distribution(dist)
-    with pytest.raises(ContractViolation, match="min_scale"):
-        deserialize_distribution(spec, raw, expected_batch=n, expected_event_shape=tuple(dist.event_shape), min_scale=0.05)
-
-    # Also blocked inside MixtureSameFamily (second component is wide, first is the bypass)
-    if name == "Dirichlet_narrow":
-        conc = torch.stack([
-            torch.full((n, 3), 1e8, dtype=torch.float64),
-            torch.full((n, 3), 2.0, dtype=torch.float64),
-        ], dim=1)
-        comp = D.Dirichlet(conc)
-    elif name == "Uniform_narrow":
-        comp = D.Uniform(
-            torch.zeros(n, 2, dtype=torch.float64),
-            torch.stack([torch.full((n,), 1e-8, dtype=torch.float64), torch.ones(n, dtype=torch.float64)], dim=1),
+        get_contract("torch_distribution", is_discrete=False, allow_unbounded_density=True).validate(
+            write_model(spike_src, "spike2.py"), data, fam
         )
-    elif name == "Exponential_huge_rate":
-        comp = D.Exponential(
-            torch.stack([torch.full((n,), 1e8, dtype=torch.float64), torch.ones(n, dtype=torch.float64)], dim=1)
-        )
-    elif name == "Gamma_narrow":
-        comp = D.Gamma(
-            torch.stack([torch.full((n,), 100.0, dtype=torch.float64), torch.full((n,), 2.0, dtype=torch.float64)], dim=1),
-            torch.stack([torch.full((n,), 1e6, dtype=torch.float64), torch.ones(n, dtype=torch.float64)], dim=1),
-        )
-    elif name == "Beta_narrow":
-        comp = D.Beta(
-            torch.stack([torch.full((n,), 1e6, dtype=torch.float64), torch.full((n,), 2.0, dtype=torch.float64)], dim=1),
-            torch.stack([torch.full((n,), 1e6, dtype=torch.float64), torch.full((n,), 2.0, dtype=torch.float64)], dim=1),
-        )
-    else:  # LogNormal_tiny_loc
-        comp = D.LogNormal(
-            torch.stack([torch.full((n,), -20.0, dtype=torch.float64), torch.zeros(n, dtype=torch.float64)], dim=1),
-            torch.stack([torch.full((n,), 0.05, dtype=torch.float64), torch.ones(n, dtype=torch.float64)], dim=1),
-        )
-    mix = D.MixtureSameFamily(D.Categorical(logits=torch.zeros(n, 2, dtype=torch.float64)), comp)
-    spec_m, raw_m = serialize_distribution(mix)
-    with pytest.raises(ContractViolation, match="min_scale"):
-        deserialize_distribution(spec_m, raw_m, expected_batch=n, expected_event_shape=tuple(mix.event_shape), min_scale=0.05)
 
 
 def test_family_is_discrete_parity_enforced_in_validate_and_deserialize(write_model):
-    # Generic family has is_discrete=None (allows either); explicit True/False is strictly enforced
+    # The generic family declares no discreteness (the run's contract option fixes it)
     assert get_family("torch_distribution").is_discrete is None
 
     n = 4
@@ -408,7 +285,7 @@ def predict(params, context):
     data = ModelData({"x": np.zeros(n)}, np.array([0, 1, 0, 1], dtype=float), np.array(["g"] * n, dtype=object))
     disc_fam = TorchDistributionFamily(is_discrete=True)
     with pytest.raises(ContractViolation, match="discrete"):
-        get_contract("torch_distribution").validate(write_model(norm_src, "cont_in_disc.py"), data, disc_fam)
+        get_contract("torch_distribution", is_discrete=True).validate(write_model(norm_src, "cont_in_disc.py"), data, disc_fam)
 
 
 def test_deserialize_rejects_excessive_tensor_rank_cleanly_as_contract_violation():
@@ -449,11 +326,14 @@ def predict(params, context):
     return D.Categorical(probs=probs, validate_args=False)
 '''
     data = ModelData({"x": np.zeros(4)}, np.array([0, 1, 0, 1], dtype=float), np.array(["g"] * 4, dtype=object))
-    c = get_contract("torch_distribution")
     with pytest.raises(ContractViolation):
-        c.validate(write_model(bad_norm_src, "bad_norm_nocheck.py"), data, get_family("torch_distribution"))
+        get_contract("torch_distribution", is_discrete=False, min_scale=0.05).validate(
+            write_model(bad_norm_src, "bad_norm_nocheck.py"), data, get_family("torch_distribution")
+        )
     with pytest.raises(ContractViolation):
-        c.validate(write_model(bad_cat_src, "bad_cat_nocheck.py"), data, TorchDistributionFamily(is_discrete=True))
+        get_contract("torch_distribution", is_discrete=True).validate(
+            write_model(bad_cat_src, "bad_cat_nocheck.py"), data, TorchDistributionFamily(is_discrete=True)
+        )
 
 
 def test_log_posterior_predictive_torch_rejects_event_shape_and_batch_shape_mismatch():
@@ -476,42 +356,6 @@ def test_log_posterior_predictive_torch_rejects_event_shape_and_batch_shape_mism
         log_posterior_predictive_torch([d_bad_batch], y_scalar)
 
 
-def test_check_model_handles_lowrank_mvn_negative_cov_diag_without_linalg_crash(write_model):
-    from auto_psych_harness.errors import ModelFailure
-    from auto_psych_harness.fitting import get_fitter
-
-    # Valid at midpoint (0.7) and rng(0) draws (~1.06, 0.10, -0.493 -> cov_diag > 0),
-    # but lower bound a=-0.6 gives cov_diag=-0.1 < 0, which L-BFGS-B probes when y is tightly concentrated.
-    src = '''"""LowRankMVN with validate_args=False whose cov_diag can turn negative near the lower bound."""
-import torch
-import torch.distributions as D
-
-PARAMS = {"a": (-0.6, 2.0)}
-
-def predict(params, context):
-    n = len(context["idx"])
-    loc = torch.zeros((n, 2), dtype=torch.float64)
-    cov_factor = torch.full((n, 2, 1), 0.1, dtype=torch.float64)
-    cov_diag = (params["a"] + 0.5).expand(n, 2)
-    return D.LowRankMultivariateNormal(loc, cov_factor, cov_diag, validate_args=False)
-'''
-    n = 12
-    y_obj = np.empty(n, dtype=object)
-    for i in range(n):
-        y_obj[i] = [0.0, 0.0]
-    data = ModelData({"idx": np.arange(n)}, y_obj, np.array(["g"] * n, dtype=object))
-    fam = TorchDistributionFamily(event_shape=(2,))
-    c = get_contract("torch_distribution")
-    fitter = get_fitter("torch_mle", n_starts=2)
-    path = write_model(src, "lowrank_neg.py")
-    # Must NEVER raise an uncaught RuntimeError/_LinAlgError; either converges cleanly or raises ModelFailure
-    try:
-        report = c.check_model(path, data, fam, fitter)
-        assert "check-model passed" in report
-    except ModelFailure:
-        pass
-
-
 def test_autograd_backward_runtime_error_is_contract_violation_and_handled_in_fitter(write_model):
     from auto_psych_harness.fitting import get_fitter
 
@@ -532,7 +376,7 @@ def predict(params, context):
     n = 8
     data = ModelData({"x": np.linspace(-1.0, 1.0, n)}, np.zeros(n, dtype=np.float64), np.array(["g"] * n, dtype=object))
     fam = TorchDistributionFamily(event_shape=())
-    c = get_contract("torch_distribution")
+    c = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
     path = write_model(inplace_src, "inplace_bwd.py")
 
     # 1. validate and check_model must raise ContractViolation (not uncaught RuntimeError)
@@ -571,7 +415,7 @@ def predict(params, context):
 '''
     data = ModelData({"x": np.zeros(4)}, np.zeros(4), np.array(["g"] * 4, dtype=object))
     with pytest.raises(ContractViolation, match="differentiable|autograd|grad"):
-        get_contract("torch_distribution").validate(
+        get_contract("torch_distribution", is_discrete=False, min_scale=0.05).validate(
             write_model(src_detached, "detached.py"), data, get_family("torch_distribution")
         )
 
@@ -601,10 +445,279 @@ def test_core_imports_work_without_torch_and_torch_ops_raise_actionable_error(mo
 
     monkeypatch.setattr(builtins, "__import__", block_torch)
     # Constructing contract and family must NOT import torch
-    c = get_contract("torch_distribution", min_scale=0.05)
+    c = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
     assert c.min_scale == 0.05
     fam = get_family("torch_distribution")
     assert fam.name == "torch_distribution"
     # Actually deserializing raises actionable ImportError naming torch
     with pytest.raises(ImportError, match="torch"):
         deserialize_distribution({}, b"", expected_batch=1, expected_event_shape=None, min_scale=None)
+
+
+# -- Trimmed allowlist -------------------------------------------------------
+
+_REMOVED_CLASSES = {
+    "MultivariateNormal": lambda: D.MultivariateNormal(torch.zeros(3, 2, dtype=torch.float64), scale_tril=torch.eye(2, dtype=torch.float64).expand(3, 2, 2)),
+    "LowRankMultivariateNormal": lambda: D.LowRankMultivariateNormal(torch.zeros(3, 2, dtype=torch.float64), torch.zeros(3, 2, 1, dtype=torch.float64), torch.ones(3, 2, dtype=torch.float64)),
+    "StudentT": lambda: D.StudentT(torch.full((3,), 4.0, dtype=torch.float64)),
+    "Laplace": lambda: D.Laplace(torch.zeros(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)),
+    "Cauchy": lambda: D.Cauchy(torch.zeros(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)),
+    "LogNormal": lambda: D.LogNormal(torch.zeros(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)),
+    "Exponential": lambda: D.Exponential(torch.ones(3, dtype=torch.float64)),
+    "Gamma": lambda: D.Gamma(torch.ones(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)),
+    "Beta": lambda: D.Beta(torch.ones(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)),
+    "Dirichlet": lambda: D.Dirichlet(torch.ones(3, 2, dtype=torch.float64)),
+    "Uniform": lambda: D.Uniform(torch.zeros(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64)),
+    "Bernoulli": lambda: D.Bernoulli(probs=torch.full((3,), 0.5, dtype=torch.float64)),
+    "Geometric": lambda: D.Geometric(probs=torch.full((3,), 0.5, dtype=torch.float64)),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_REMOVED_CLASSES))
+def test_classes_outside_the_trimmed_allowlist_are_rejected(name):
+    """Only Normal, Categorical, Poisson, NegativeBinomial, Independent and
+    MixtureSameFamily are allowed; every other class is rejected on both sides
+    of the wire, alone or inside a composition."""
+    from auto_psych_harness.contracts.torch_distribution import ALL_ALLOWLISTED_NAMES, validate_distribution
+
+    assert set(ALL_ALLOWLISTED_NAMES) == {
+        "Normal", "Categorical", "Poisson", "NegativeBinomial", "Independent", "MixtureSameFamily"
+    }
+    dist = _REMOVED_CLASSES[name]()
+    with pytest.raises(ContractViolation, match="allowlist"):
+        serialize_distribution(dist)
+    with pytest.raises(ContractViolation, match="allowlist"):
+        validate_distribution(dist, expected_batch=3, expected_event_shape=tuple(dist.event_shape), min_scale=None)
+    spec = {"type": name, "tensors": {"x": {"shape": [3], "offset": 0, "length": 3}}}
+    with pytest.raises(ContractViolation, match="allowlist"):
+        deserialize_distribution(spec, b"\x00" * 24, expected_batch=3, expected_event_shape=(), min_scale=None)
+    wrapped = {"type": "Independent", "base_distribution": spec, "reinterpreted_batch_ndims": 0}
+    with pytest.raises(ContractViolation, match="allowlist"):
+        deserialize_distribution(wrapped, b"\x00" * 24, expected_batch=3, expected_event_shape=(), min_scale=None)
+
+
+# -- Shapes are checked before anything is constructed ----------------------
+
+
+def _outer_normal_spec(rows: int, cols: int) -> tuple[dict, bytes]:
+    """A ``Normal`` whose ``loc`` is ``[rows, 1]`` and ``scale`` ``[1, cols]``:
+    ``rows + cols`` floats on the wire that broadcast to ``rows * cols``."""
+    spec = {"type": "Normal", "tensors": {
+        "loc": {"shape": [rows, 1], "offset": 0, "length": rows},
+        "scale": {"shape": [1, cols], "offset": rows, "length": cols},
+    }}
+    return spec, np.ones(rows + cols).astype("<f8").tobytes()
+
+
+def test_broadcast_shape_mismatch_is_rejected_before_any_distribution_is_constructed(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("a distribution was constructed before its shapes were checked")
+
+    monkeypatch.setattr(D, "Normal", boom)
+    spec, raw = _outer_normal_spec(50, 50)
+    with pytest.raises(ContractViolation, match="batch_shape"):
+        deserialize_distribution(spec, raw, expected_batch=50, expected_event_shape=(), min_scale=0.05)
+    wrapped = {"type": "Independent", "base_distribution": spec, "reinterpreted_batch_ndims": 1}
+    with pytest.raises(ContractViolation, match="event_shape"):
+        deserialize_distribution(wrapped, raw, expected_batch=50, expected_event_shape=(), min_scale=0.05)
+
+
+def test_mixture_that_broadcasts_past_the_element_cap_is_rejected():
+    from auto_psych_harness.contracts.torch_distribution import MAX_DIST_ELEMENTS
+
+    n, k = 1000, MAX_DIST_ELEMENTS // 1000 + 1
+    comp, comp_raw = _outer_normal_spec(n, k)
+    mix = {"type": "Categorical", "tensors": {"logits": {"shape": [1, k], "offset": 0, "length": k}}}
+    comp["tensors"]["loc"]["offset"] += k
+    comp["tensors"]["scale"]["offset"] += k
+    spec = {"type": "MixtureSameFamily", "mixture_distribution": mix, "component_distribution": comp}
+    raw = np.zeros(k).astype("<f8").tobytes() + comp_raw
+    with pytest.raises(ContractViolation, match="elements"):
+        deserialize_distribution(spec, raw, expected_batch=n, expected_event_shape=(), min_scale=0.05)
+
+
+@pytest.mark.slow
+def test_hostile_broadcast_payload_is_rejected_with_bounded_memory():
+    """A 256 KB payload that broadcasts to 16000 x 16000 used ~500 MB in the
+    harness before shapes were checked up front."""
+    import subprocess
+
+    script = r'''
+import resource, sys
+import numpy as np
+import torch
+from auto_psych_harness.contracts.torch_distribution import deserialize_distributions
+from auto_psych_harness.errors import ContractViolation
+N = 16000
+specs = [{"type": "Normal", "tensors": {
+    "loc": {"shape": [N, 1], "offset": 0, "length": N},
+    "scale": {"shape": [1, N], "offset": N, "length": N}}}]
+raw = np.ones(2 * N).astype("<f8").tobytes()
+unit = 1 if sys.platform == "darwin" else 1024
+base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+try:
+    deserialize_distributions(specs, raw, expected_batch=N, expected_event_shape=(), min_scale=0.05)
+    print("accepted")
+except ContractViolation:
+    print("rejected")
+print((resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit - base) / 2**20)
+'''
+    out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True).stdout.split()
+    assert out[0] == "rejected"
+    assert float(out[1]) < 50.0
+
+
+# -- The run fixes discreteness and the density bound -----------------------
+
+
+def test_contract_requires_is_discrete_and_a_density_bound_for_continuous_runs():
+    with pytest.raises(ValueError, match="is_discrete"):
+        get_contract("torch_distribution")
+    with pytest.raises(ValueError, match="is_discrete"):
+        get_contract("torch_distribution", is_discrete="yes")
+    with pytest.raises(ValueError, match="min_scale"):
+        get_contract("torch_distribution", is_discrete=False)
+    with pytest.raises(ValueError, match="allow_unbounded_density"):
+        get_contract("torch_distribution", is_discrete=False, allow_unbounded_density="yes")
+    with pytest.raises(ValueError, match="allow_unbounded_density"):
+        get_contract("torch_distribution", is_discrete=False, min_scale=0.05, allow_unbounded_density=True)
+
+    assert get_contract("torch_distribution", is_discrete=True).is_discrete is True
+    cont = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
+    assert (cont.is_discrete, cont.min_scale) == (False, 0.05)
+    opted_out = get_contract("torch_distribution", is_discrete=False, allow_unbounded_density=True)
+    assert opted_out.min_scale is None and opted_out.allow_unbounded_density is True
+
+
+def test_run_config_records_the_discreteness_and_density_opt_out(tmp_path):
+    import yaml
+
+    from auto_psych_harness.config import load_config
+
+    base = {
+        "schema_version": 1, "label": "exploratory", "run_dir": "runs/r", "task": "task.py",
+        "fitter": {"name": "torch_mle"}, "agent": {"backend": "stub"}, "rounds": 1, "slots": 1,
+    }
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump({**base, "contract": "torch_distribution"}))
+    with pytest.raises(ValueError, match="is_discrete"):
+        load_config(path)
+    path.write_text(yaml.safe_dump({**base, "contract": {
+        "name": "torch_distribution", "is_discrete": False, "allow_unbounded_density": True}}))
+    record = load_config(path).to_record()
+    assert record["contract_options"] == {"is_discrete": False, "allow_unbounded_density": True}
+
+
+_NORMAL_SRC = '''"""Normal around mu."""
+import torch
+import torch.distributions as D
+
+PARAMS = {"mu": (-1.0, 1.0)}
+
+def predict(params, context):
+    n = len(context["x"])
+    return D.Normal(params["mu"].expand(n), torch.full((n,), 0.5, dtype=torch.float64))
+'''
+
+_POISSON_SRC = '''"""Poisson with rate exp(mu)."""
+import torch
+import torch.distributions as D
+
+PARAMS = {"mu": (-1.0, 1.0)}
+
+def predict(params, context):
+    n = len(context["x"])
+    return D.Poisson(torch.exp(params["mu"]).expand(n))
+'''
+
+
+def test_the_runs_discreteness_is_enforced_on_the_generic_family(write_model):
+    data = ModelData({"x": np.zeros(4)}, np.array([0, 1, 0, 2], dtype=float), np.array(["g"] * 4, dtype=object))
+    generic = get_family("torch_distribution")
+    discrete = get_contract("torch_distribution", is_discrete=True)
+    continuous = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
+    discrete.validate(write_model(_POISSON_SRC, "pois.py"), data, generic)
+    continuous.validate(write_model(_NORMAL_SRC, "norm.py"), data, generic)
+    with pytest.raises(ContractViolation, match="discrete"):
+        discrete.validate(write_model(_NORMAL_SRC, "norm2.py"), data, generic)
+    with pytest.raises(ContractViolation, match="continuous"):
+        continuous.validate(write_model(_POISSON_SRC, "pois2.py"), data, generic)
+
+
+def test_a_family_that_contradicts_the_runs_discreteness_is_a_task_error(write_model):
+    from auto_psych_harness.errors import TaskError
+
+    data = ModelData({"x": np.zeros(4)}, np.array([0, 1, 0, 2], dtype=float), np.array(["g"] * 4, dtype=object))
+    with pytest.raises(TaskError, match="is_discrete"):
+        get_contract("torch_distribution", is_discrete=True).validate(
+            write_model(_POISSON_SRC, "pois.py"), data, TorchDistributionFamily(is_discrete=False)
+        )
+
+
+def test_one_reply_may_broadcast_to_at_most_2_to_the_22_elements():
+    """2**25 elements still peaked at ~1.3 GB in log_prob; 2**22 keeps one
+    reply's broadcast tensors near 32 MB of float64 each."""
+    n = 1000
+    k = 2**22 // n + 1
+    comp, comp_raw = _outer_normal_spec(n, k)
+    mix = {"type": "Categorical", "tensors": {"logits": {"shape": [k], "offset": 0, "length": k}}}
+    comp["tensors"]["loc"]["offset"] += k
+    comp["tensors"]["scale"]["offset"] += k
+    spec = {"type": "MixtureSameFamily", "mixture_distribution": mix, "component_distribution": comp}
+    raw = np.zeros(k).astype("<f8").tobytes() + comp_raw
+    with pytest.raises(ContractViolation, match="elements"):
+        deserialize_distribution(spec, raw, expected_batch=n, expected_event_shape=(), min_scale=0.05)
+
+
+def _normal_spec(shape: list[int], offset: int = 0) -> tuple[dict, int]:
+    size = int(np.prod(shape))
+    return {"type": "Normal", "tensors": {
+        "loc": {"shape": shape, "offset": offset, "length": size},
+        "scale": {"shape": shape, "offset": offset + size, "length": size},
+    }}, 2 * size
+
+
+def _mixture_spec(logits_shape: list[int], comp_shape: list[int]) -> tuple[dict, bytes]:
+    n_logits = int(np.prod(logits_shape))
+    comp, n_comp = _normal_spec(comp_shape, offset=n_logits)
+    mix = {"type": "Categorical", "tensors": {"logits": {"shape": logits_shape, "offset": 0, "length": n_logits}}}
+    spec = {"type": "MixtureSameFamily", "mixture_distribution": mix, "component_distribution": comp}
+    return spec, np.ones(n_logits + n_comp).astype("<f8").tobytes()
+
+
+@pytest.mark.parametrize("case, match", [
+    ("independent_rank", "reinterpreted_batch_ndims 2 exceeds"),
+    ("mixture_k", "3 mixture components but component batch_shape"),
+    ("mixture_scalar_component", "mixture components but component batch_shape"),
+    ("mixture_batch", "mixture batch_shape .* does not match component batch_shape"),
+])
+def test_composition_shape_guards_reject_before_construction(monkeypatch, case, match):
+    """Each guard in the wire shape check must fire itself: constructors are
+    disabled, so PyTorch cannot catch the problem later."""
+    def boom(*args, **kwargs):
+        raise AssertionError("a distribution was constructed before its shapes were checked")
+
+    for name in ("Normal", "Categorical", "Independent", "MixtureSameFamily"):
+        monkeypatch.setattr(D, name, boom)
+    if case == "independent_rank":
+        base, n_floats = _normal_spec([3])
+        spec = {"type": "Independent", "base_distribution": base, "reinterpreted_batch_ndims": 2}
+        raw, n, event = np.ones(n_floats).astype("<f8").tobytes(), 3, ()
+    elif case == "mixture_k":
+        (spec, raw), n, event = _mixture_spec([3, 3], [3, 4]), 3, ()
+    elif case == "mixture_scalar_component":
+        (spec, raw), n, event = _mixture_spec([3], []), 3, ()
+    else:
+        (spec, raw), n, event = _mixture_spec([2, 5, 3], [5, 3]), 5, ()
+    with pytest.raises(ContractViolation, match=match):
+        deserialize_distribution(spec, raw, expected_batch=n, expected_event_shape=event, min_scale=None)
+
+
+def test_prompt_states_the_runs_discreteness_and_min_scale():
+    generic = get_family("torch_distribution")
+    continuous = get_contract("torch_distribution", is_discrete=False, min_scale=0.07).prompt_fragment(generic)
+    assert "This run is continuous" in continuous and "`0.07`" in continuous
+    discrete = get_contract("torch_distribution", is_discrete=True).prompt_fragment(generic)
+    assert "This run is discrete" in discrete and "continuous" not in discrete.split("This run is discrete")[1].split("\n\n")[0]
+    unbounded = get_contract("torch_distribution", is_discrete=False, allow_unbounded_density=True).prompt_fragment(generic)
+    assert "This run is continuous" in unbounded and "no minimum scale" in unbounded
