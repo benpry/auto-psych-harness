@@ -478,6 +478,23 @@ def test_check_sandbox_succeeds_live_on_macos():
     assert status.platform == "darwin"
 
 
+def test_check_sandbox_fails_when_an_unlisted_file_is_readable(monkeypatch):
+    """The probe must try to read a file it was not given: here that file is made readable,
+    so a probe that skipped the check would pass and this test would fail."""
+    if not check_sandbox().available:
+        pytest.skip("no working OS sandbox on this host")
+    real_wrap = sandbox.wrap_worker_command
+
+    def wrap_with_unlisted_readable(cmd, *, workdir, readable_paths=(), **kwargs):
+        unlisted = Path(workdir).parent / "unlisted.txt"
+        return real_wrap(cmd, workdir=workdir, readable_paths=[*readable_paths, unlisted], **kwargs)
+
+    monkeypatch.setattr(sandbox, "wrap_worker_command", wrap_with_unlisted_readable)
+    status = check_sandbox()
+    assert status.available is False
+    assert "read-not-blocked" in status.detail
+
+
 def test_check_sandbox_reports_unavailable_when_binary_missing(monkeypatch):
     monkeypatch.setattr(sandbox.shutil, "which", lambda name: None)
     monkeypatch.setattr(sandbox, "MACOS_SANDBOX_EXEC", "/nonexistent/sandbox-exec")
