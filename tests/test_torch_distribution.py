@@ -652,3 +652,18 @@ def test_a_family_that_contradicts_the_runs_discreteness_is_a_task_error(write_m
         get_contract("torch_distribution", is_discrete=True).validate(
             write_model(_POISSON_SRC, "pois.py"), data, TorchDistributionFamily(is_discrete=False)
         )
+
+
+def test_one_reply_may_broadcast_to_at_most_2_to_the_22_elements():
+    """2**25 elements still peaked at ~1.3 GB in log_prob; 2**22 keeps one
+    reply's broadcast tensors near 32 MB of float64 each."""
+    n = 1000
+    k = 2**22 // n + 1
+    comp, comp_raw = _outer_normal_spec(n, k)
+    mix = {"type": "Categorical", "tensors": {"logits": {"shape": [k], "offset": 0, "length": k}}}
+    comp["tensors"]["loc"]["offset"] += k
+    comp["tensors"]["scale"]["offset"] += k
+    spec = {"type": "MixtureSameFamily", "mixture_distribution": mix, "component_distribution": comp}
+    raw = np.zeros(k).astype("<f8").tobytes() + comp_raw
+    with pytest.raises(ContractViolation, match="elements"):
+        deserialize_distribution(spec, raw, expected_batch=n, expected_event_shape=(), min_scale=0.05)
