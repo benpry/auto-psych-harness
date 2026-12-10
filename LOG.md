@@ -393,3 +393,24 @@ design.md now states the current design only. Background that used to sit there:
   Moving visible floats out of JSON keeps Phase-1 metadata small even for high-dimensional embedding
   models while preserving exact byte caps, deadline-bounded pipe reads, and every existing JSON
   parameter-forgery check.
+
+## 2026-12-10: torch_distribution review fixes
+
+- **Close `min_scale` on every allowlisted continuous family, failing closed on any unhandled class.**
+  Enforcing `min_scale` only on `.scale` leaves Dirac-spike bypasses through `Uniform(0, 1e-8)`,
+  `Exponential(1e8)`, `Gamma(100, 1e6)`, `Beta(1e6, 1e6)`, `Dirichlet([1e8]*3)`, and
+  `LogNormal(-20, 0.05)` (where log-space `scale` is 0.05 while `stddev` is ~1e-10). Every
+  continuous allowlisted class must have an explicit scale/width/`stddev` check, with an explicit
+  `ContractViolation` fallback so a newly added class can never bypass it silently.
+- **Enforce `family.is_discrete` when specified instead of letting a model override discreteness.**
+  Letting the returned distribution alone flip `assess(..., is_discrete=...)` would let a continuous
+  `Normal` bypass the `<= 0` check on a discrete task; generic `torch_distribution` uses
+  `is_discrete=None` to infer from the reconstructed tree, while explicit `True`/`False` is
+  enforced in both `validate` and harness deserialization.
+- **Cap wire tensor rank and wrap all NumPy/PyTorch wire reconstruction errors as `ContractViolation`.**
+  NumPy's 64-dimension limit causes `buf.reshape([1]*65)` to raise an uncaught `ValueError` in the
+  harness; capping `MAX_TENSOR_NDIM = 8` and catching `(ValueError, RuntimeError, OverflowError, TypeError)`
+  during wire reconstruction guarantees hostile specs always fail as `model_failure`.
+- **Round-trip distributions through `serialize_distribution` + `deserialize_distribution` (`validate_args=True`) in `validate` and `check_model`.**
+  A model constructing an invalid distribution with `validate_args=False` otherwise passes
+  `check-model` and only fails inside the harness worker.

@@ -152,7 +152,7 @@ class ResponseFamily(Protocol):
     nuisance_params: tuple[str, ...]                            # fitted alongside the model's own
     nuisance_param_bounds: Mapping[str, tuple[float, float]]
     prediction_description: str                                 # what a prediction is, for the prompt
-    is_discrete: bool                                           # True: log-prob <= 0; False: continuous density
+    is_discrete: bool | None                                    # True: discrete; False: continuous; None: infer from dist
     def prediction_sizes(self, context: Any, n: int) -> np.ndarray: ...   # numbers per trial
     def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray: ...
         # the flat canonical form (sizes.sum() floats); raises ContractViolation
@@ -228,14 +228,17 @@ custom subclasses cannot forge `.log_prob()`) are accepted: 12 continuous (`Norm
 `MultivariateNormal`, `LowRankMultivariateNormal`, `StudentT`, `Laplace`, `Cauchy`, `LogNormal`,
 `Exponential`, `Gamma`, `Beta`, `Dirichlet`, `Uniform`), 5 discrete (`Bernoulli`, `Categorical`,
 `Poisson`, `NegativeBinomial`, `Geometric`), and recursive compositions up to depth 8
-(`Independent`, `MixtureSameFamily` with exact `Categorical` mixture). Distributions cross the
-worker boundary as a compact JSON schema tree plus one contiguous little-endian `float64`
-buffer (zero pickle); the harness reconstructs genuine PyTorch distributions with
-`validate_args=True`, enforces `min_scale` recursively (using `max` of contract and family
-`min_scale`, including `svdvals(scale_tril)` for `MultivariateNormal` and `cov_diag` for
-`LowRankMultivariateNormal`), determines `is_discrete` from the reconstructed tree, and
-evaluates `dist.log_prob(y)` itself. `validate` also verifies finite `log_prob` and finite
-autograd gradients at the midpoint and random draws.
+(`Independent`, `MixtureSameFamily` with exact `Categorical` mixture). Distributions cross the worker boundary as a compact JSON schema tree (nesting depth ≤ 8,
+tensor rank ≤ 8) plus one contiguous little-endian `float64` buffer (zero pickle); the harness
+reconstructs genuine PyTorch distributions with `validate_args=True`, enforces `min_scale`
+recursively on every continuous allowlisted class (using `max` of contract and family
+`min_scale`: `scale` for `Normal`/`Laplace`/`StudentT`/`Cauchy`, `scale` and `stddev` for
+`LogNormal`, `high - low` for `Uniform`, `stddev` for `Exponential`/`Gamma`/`Beta`/`Dirichlet`,
+`svdvals(scale_tril)` for `MultivariateNormal`, and `cov_diag` for `LowRankMultivariateNormal`),
+enforces `family.is_discrete` when set (`None` on generic `torch_distribution` infers from the
+reconstructed tree), and evaluates `dist.log_prob(y)` itself. `validate` and `check_model`
+round-trip through the same `validate_args=True` wire serializer/reconstructor and verify
+finite `log_prob` and finite autograd gradients at the midpoint and random draws.
 
 *Planned:* `pymc_full` (the agent writes `build_model(data)` with an observed `y`; a data
 contract forbids `Potential`s on responses; a `nuts` fitter returns per-draw predictions for
