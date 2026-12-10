@@ -16,11 +16,12 @@ strategies are supported via ``assign_splits``:
 
   The two hashes carry different domain labels, so they are independent even
   when ``seed == lockbox_seed`` (without the labels, a group that missed the
-  lockbox would also tend to miss hidden). With ``stratify_by``, distinct
-  groups are partitioned by their constant stratum column (at least 3 groups
-  per stratum), sorted by their domain-labeled hashes within each stratum, and
-  sliced to exact per-stratum counts (trading append-stability for exact
-  within-stratum balance while still fixing the lockbox by ``lockbox_seed``).
+  lockbox would also tend to miss hidden). ``stratify_by`` names a column that
+  must be constant within every group; each group is still assigned by its
+  own hashes, so the fractions hold within every stratum on average, not
+  exactly, and appending groups never moves an existing one. (Exact
+  per-stratum quotas would move existing groups, the lockbox included,
+  whenever a stratum grows.)
 - ``column``: read each group's split directly from a column whose values are
   ``visible``, ``hidden`` or ``lockbox`` and constant within every group.
 - ``values``: map values of a constant-per-group column (``by``) to
@@ -137,33 +138,9 @@ def assign_splits(df: pd.DataFrame, group_column: str, split: SplitConfig) -> di
 
     if split.strategy == "hash":
         fractions = (split.visible, split.hidden, split.lockbox)
-        if split.stratify_by is None:
-            return split_groups(groups, fractions, split.seed, split.lockbox_seed)
-        _validate_fractions(fractions)
-        _, hidden, lockbox = fractions
-        group_to_stratum = _group_attribute(df, group_column, groups, split.stratify_by)
-        by_stratum: dict[str, list[str]] = {}
-        for group, stratum in group_to_stratum.items():
-            by_stratum.setdefault(stratum, []).append(group)
-        assignment: dict[str, str] = {}
-        for stratum, stratum_groups in by_stratum.items():
-            n = len(stratum_groups)
-            if n < len(SPLITS):
-                raise ValueError(
-                    f"stratum {stratum!r} in {split.stratify_by!r} has only {n} group(s); "
-                    f"at least {len(SPLITS)} are required to populate all splits"
-                )
-            by_lockbox = sorted(stratum_groups, key=lambda g: (_uniform("lockbox", split.lockbox_seed, g), str(g)))
-            n_lockbox = max(1, min(n - 2, round(n * lockbox)))
-            for g in by_lockbox[:n_lockbox]:
-                assignment[g] = "lockbox"
-            rest = sorted(by_lockbox[n_lockbox:], key=lambda g: (_uniform("split", split.seed, g), str(g)))
-            n_hidden = max(1, min(n - n_lockbox - 1, round(n * hidden)))
-            for g in rest[:n_hidden]:
-                assignment[g] = "hidden"
-            for g in rest[n_hidden:]:
-                assignment[g] = "visible"
-        return assignment
+        if split.stratify_by is not None:
+            _group_attribute(df, group_column, groups, split.stratify_by)
+        return split_groups(groups, fractions, split.seed, split.lockbox_seed)
 
     if split.strategy == "column":
         if not split.column:

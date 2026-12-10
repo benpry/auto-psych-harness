@@ -104,10 +104,13 @@ class Task(Protocol):
   - `hash` (the default): each group's split is a domain-labeled hash of its id with `seed` (and
     `lockbox_seed` for the lockbox), so adding groups never moves an existing one and replicate
     runs that differ only in `seed` share one lockbox. Fractions (default 60/20/20) are met on
-    average. Optional `stratify_by` partitions groups by a constant-per-group stratum column
-    (requiring at least 3 groups per stratum), sorts within each stratum by the domain-labeled
-    lockbox and split hashes, and slices exact per-stratum quotas—trading append-stability for
-    exact within-stratum balance while still fixing each stratum's lockbox by `lockbox_seed`.
+    average. Optional `stratify_by` names a column that must be constant within every group;
+    each group is still assigned by its own hashes, so the fractions hold within every stratum on
+    average, not exactly, and appending groups never moves an existing one. Exact per-stratum
+    quotas were tried and dropped: they moved existing groups, the lockbox included, whenever a
+    stratum grew, and over-allocated tiny strata. So `stratify_by` checks the column but does not
+    change any group's split; a stratum that needs guaranteed representation in every split needs
+    the `column` or `values` strategy.
   - `column`: reads each group's split directly from `split.column` (`visible`, `hidden` or
     `lockbox`).
   - `values`: maps values of `split.by` (as strings) via `lockbox_values`, `hidden_values` and
