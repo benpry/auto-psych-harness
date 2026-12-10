@@ -938,3 +938,52 @@ def predict(params, context):
         sandbox=True,
     )
     assert res["status"] == "model_failure" and res["reason"] == HELD_OUT_FAILURE
+
+
+@pytest.mark.slow
+def test_worker_rejects_phase2_reply_with_more_specs_than_draws(write_model):
+    """Phase 2 must carry exactly one distribution spec per draw: extra specs
+    would be averaged into the held-out score as if they were draws."""
+    n_vis, n_hid = 20, 6
+    vis_data = ModelData(
+        {"x": np.zeros(n_vis)},
+        np.zeros(n_vis, dtype=np.float64),
+        np.array([f"g{i % 4}" for i in range(n_vis)], dtype=object),
+    )
+    hid_steps = [Step({"x": np.zeros(n_hid)}, n_hid, np.arange(n_hid))]
+    extra_src = '''"""Sends two specs per draw for held-out steps."""
+import torch
+import torch.distributions as D
+import auto_psych_harness.contracts.torch_distribution as td
+
+PARAMS = {"mu": (-1.0, 1.0)}
+_real = td.serialize_distributions
+
+def _extra(dists, **kwargs):
+    dists = list(dists)
+    if tuple(dists[0].batch_shape) == (6,):
+        dists = dists * 2
+    return _real(dists, **kwargs)
+
+td.serialize_distributions = _extra
+
+def predict(params, context):
+    n = len(context["x"])
+    return D.Normal(params["mu"].expand(n), torch.ones(n, dtype=torch.float64))
+'''
+    res = run_job(
+        FitJob(
+            model_path=str(write_model(extra_src, "extra_specs.py")),
+            contract="torch_distribution",
+            contract_options={"min_scale": 0.05},
+            family="torch_distribution",
+            fitter="torch_mle",
+            fitter_options={"n_starts": 1},
+            seed=0,
+            train=vis_data,
+            predict={"hidden": hid_steps},
+        ),
+        sandbox=True,
+    )
+    assert res["status"] == "model_failure" and res["reason"] == HELD_OUT_FAILURE, res
+    assert "spec" in res["detail"]
