@@ -267,3 +267,85 @@ def test_the_fixture_follows_the_refbank_export_schema():
                                                 "message_num", "message_irrelevant", "time_stamp", "dataset_id"}
     np.testing.assert_array_equal(raw("trials.csv")["option_set_size"].astype(int),
                                   raw("trials.csv")["image_options"].str.split(";").map(len))
+
+
+def test_a_parquet_export_without_pyarrow_says_how_to_install_it(tmp_path, monkeypatch):
+    loader = refbank_data()
+    data = tmp_path / "export"
+    data.mkdir()
+    for name in TABLE_FILES:
+        raw(name).to_parquet(data / name.replace(".csv", ".parquet"))
+
+    def no_engine(*args, **kwargs):
+        raise ImportError("Unable to find a usable engine")
+
+    monkeypatch.setattr(pd, "read_parquet", no_engine)
+    with pytest.raises(loader.RefBankDataError, match="uv sync --extra parquet"):
+        loader.load_listener_trials(data)
+
+
+# --- the message-length task -------------------------------------------------------------------
+
+
+def length_task():
+    return load_task(TASK_DIR / "task_length_fixture.py")
+
+
+def describer_word_counts():
+    """Words in each trial's relevant describer messages, computed from the raw fixture."""
+    msgs = raw("messages.csv")
+    msgs = msgs[msgs["role"].eq("describer") & ~msgs["message_irrelevant"].str.lower().eq("true")]
+    return msgs.groupby("trial_id")["text"].apply(lambda t: sum(len(x.split()) for x in t))
+
+
+def test_the_message_length_loader_counts_relevant_describer_words_per_trial():
+    df = refbank_data().load_message_lengths(FIXTURE)
+    trials = raw("trials.csv")
+    kept = trials[~trials["exclude"].str.lower().eq("true")]
+    counts = describer_word_counts()
+    kept = kept[kept["trial_id"].isin(counts.index)]
+    assert sorted(df["trial_id"]) == sorted(kept["trial_id"])
+    assert df.set_index("trial_id")["message_length"].to_dict() == counts.loc[df["trial_id"]].to_dict()
+    assert {"game_id", "trial_id", "trial_num", "rep_num", "option_set", "target", "message_length"} <= set(df.columns)
+    assert raw("messages.csv")["message_irrelevant"].str.lower().eq("true").any()
+
+
+def test_the_message_length_loader_reads_codebook_names_and_needs_no_choices_table(tmp_path):
+    loader = refbank_data()
+    data = copy_fixture(tmp_path / "export", edit={
+        "trials.csv": lambda d: d.rename(columns={"round_num": "rep_num", "image_options": "option_set",
+                                                  "target_image": "target"}),
+        "messages.csv": lambda d: d.rename(columns={"message_num": "message_number"}),
+    })
+    (data / "selections.csv").unlink()
+    pd.testing.assert_frame_equal(loader.load_message_lengths(data), loader.load_message_lengths(FIXTURE))
+
+
+def test_the_message_length_task_predicts_word_counts_from_the_game_so_far():
+    task = length_task()
+    assert task.family == "negative_binomial" and task.response_column == "message_length"
+    assert task.group_column == "game_id" and task.order_column == "trial_num"
+    assert task.description().strip() and len(task.lenses) >= 2
+    assert task.description() != fixture_task().description()
+    df = task.load_data()
+    ctx = model_data(task, df).context
+    assert set(ctx) == {"game_id", "trial_num", "rep_num", "n_options", "target", "history"}
+    assert ctx["n_options"].tolist() == df["option_set"].map(len).tolist()
+    for step in reveal_steps(task, df):
+        for t, hist in zip(step.context["trial_num"], step.context["history"]):
+            assert all(h["trial_num"] < t for h in hist)
+            assert all(set(h) == {"trial_num", "rep_num", "target", "message_length"} for h in hist)
+    first_game = df[df["game_id"] == df["game_id"].iloc[0]]
+    last = model_data(task, first_game).context["history"][-1]
+    assert [h["message_length"] for h in last] == first_game["message_length"].tolist()[:-1]
+
+
+def test_the_message_length_seeds_pass_the_predictive_contract():
+    task = length_task()
+    df = task.load_data()
+    data = model_data(task, df)
+    seeds = task.seed_models("predictive")
+    assert set(seeds) == {"constant_length", "rep_decay"}
+    for path in seeds.values():
+        get_contract("predictive").validate(path, data, get_family(task.family))
+    assert set(fixture_task().seed_models("predictive")) == {"chance", "accuracy_by_rep", "lexical_entrainment"}

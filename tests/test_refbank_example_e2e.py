@@ -43,3 +43,11 @@ def test_a_stub_agent_run_completes_on_the_fixture(tmp_path):
     lockbox = read_json(cfg.run_dir / "final/lockbox.json")
     assert set(lockbox["scores"]) == zoo
     assert all(np.isfinite(s["score"]) for s in lockbox["scores"].values())
+
+
+def test_check_passes_on_the_message_length_fixture_config(capsys):
+    rc = main(["check", "--config", str(REFBANK / "config_length_fixture.yaml")])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    for seed in ("seed__constant_length", "seed__rep_decay"):
+        assert f"[PASS] {seed}" in out, out
