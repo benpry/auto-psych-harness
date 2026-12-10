@@ -34,6 +34,7 @@ a family a task or test brings; a task names its family.
 from __future__ import annotations
 
 import importlib
+import math
 from typing import Any, Mapping, Protocol, Sequence
 
 import numpy as np
@@ -51,6 +52,7 @@ class ResponseFamily(Protocol):
     nuisance_params: tuple[str, ...]
     nuisance_param_bounds: Mapping[str, tuple[float, float]]
     prediction_description: str
+    is_discrete: bool
 
     def prediction_sizes(self, context: Any, n: int) -> np.ndarray: ...
 
@@ -202,6 +204,7 @@ class Bernoulli:
     """A binary response; the prediction is P(y = 1) for each trial."""
 
     name = "bernoulli"
+    is_discrete: bool = True
     nuisance_params: tuple[str, ...] = ()
     nuisance_param_bounds: Mapping[str, tuple[float, float]] = {}
     prediction_description = ("The response is binary, so the prediction is a NumPy array with "
@@ -268,6 +271,7 @@ class CategoricalVarying:
     """
 
     name = "categorical_varying"
+    is_discrete: bool = True
     nuisance_params: tuple[str, ...] = ()
     nuisance_param_bounds: Mapping[str, tuple[float, float]] = {}
     prediction_description = (
@@ -323,6 +327,7 @@ class Poisson:
     """Non-negative integer count response with predicted positive rate ``lambda > 0``."""
 
     name = "poisson"
+    is_discrete: bool = True
     nuisance_params: tuple[str, ...] = ()
     nuisance_param_bounds: Mapping[str, tuple[float, float]] = {}
     prediction_description = (
@@ -373,6 +378,7 @@ class NegativeBinomial:
     """
 
     name = "negative_binomial"
+    is_discrete: bool = True
     nuisance_params: tuple[str, ...] = ("dispersion",)
     nuisance_param_bounds: Mapping[str, tuple[float, float]] = {"dispersion": NB_DISPERSION_BOUNDS}
     prediction_description = (
@@ -454,6 +460,7 @@ class SequentialAction:
     """
 
     name = "sequential_action"
+    is_discrete: bool = True
     nuisance_params: tuple[str, ...] = ()
     nuisance_param_bounds: Mapping[str, tuple[float, float]] = {}
     prediction_description = (
@@ -517,12 +524,164 @@ class SequentialAction:
         return out
 
 
+def _try_float_array(value: Any) -> np.ndarray | None:
+    """Convert one trial's response (scalar, list, tuple, or ndarray) to a
+    contiguous float64 ndarray, rejecting strings, bytes, None, and booleans."""
+    if value is None or isinstance(value, (str, bytes, bool, np.bool_)):
+        return None
+    if isinstance(value, np.ndarray) and value.dtype == bool:
+        return None
+    if isinstance(value, (list, tuple)) and any(isinstance(v, (bool, np.bool_, str, bytes, type(None))) for v in value):
+        return None
+    try:
+        arr = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if arr.dtype != np.float64:
+        return None
+    return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+class TorchDistributionFamily:
+    """Response family for the ``torch_distribution`` contract.
+
+    Supports scalar responses and vector/tensor responses (e.g. precomputed
+    utterance embeddings stored as per-row lists or arrays in a DataFrame
+    column). Tasks may use ``"torch_distribution"`` directly or expose a
+    configured instance via ``module:attribute`` (e.g.
+    ``TorchDistributionFamily(event_shape=(d,), min_scale=0.05)``).
+    """
+
+    name = "torch_distribution"
+    nuisance_params: tuple[str, ...] = ()
+    nuisance_param_bounds: Mapping[str, tuple[float, float]] = {}
+
+    def __init__(
+        self,
+        *,
+        event_shape: Sequence[int] | None = None,
+        is_discrete: bool = False,
+        min_scale: float | None = None,
+        prediction_description: str | None = None,
+    ) -> None:
+        if not isinstance(is_discrete, bool):
+            raise ValueError(f"is_discrete must be a bool; got {is_discrete!r}")
+        if event_shape is not None:
+            if isinstance(event_shape, (str, bytes)) or not isinstance(event_shape, Sequence):
+                raise ValueError(f"event_shape must be a sequence of positive integers; got {event_shape!r}")
+            dims: list[int] = []
+            for d in event_shape:
+                if isinstance(d, bool) or not isinstance(d, int) or d < 1:
+                    raise ValueError(f"event_shape dimensions must be positive integers; got {event_shape!r}")
+                dims.append(d)
+            parsed_shape: tuple[int, ...] | None = tuple(dims)
+        else:
+            parsed_shape = None
+        if min_scale is not None:
+            if (
+                isinstance(min_scale, bool)
+                or not isinstance(min_scale, (int, float))
+                or not math.isfinite(min_scale)
+                or min_scale <= 0.0
+            ):
+                raise ValueError(f"min_scale must be a positive finite float; got {min_scale!r}")
+            parsed_min_scale: float | None = float(min_scale)
+        else:
+            parsed_min_scale = None
+        self.event_shape = parsed_shape
+        self.is_discrete = is_discrete
+        self.min_scale = parsed_min_scale
+        if prediction_description is not None:
+            self.prediction_description = prediction_description
+        else:
+            shape_note = f" with event_shape {parsed_shape}" if parsed_shape is not None else ""
+            scale_note = f" and continuous scale >= {parsed_min_scale:g}" if parsed_min_scale is not None else ""
+            self.prediction_description = (
+                f"Return an allowlisted torch.distributions.Distribution with batch_shape == (n,){shape_note}{scale_note}."
+            )
+
+    def prediction_sizes(self, context: Any, n: int) -> np.ndarray:
+        return np.ones(n, dtype=int)
+
+    def stack_responses(self, y: Any) -> np.ndarray:
+        """Convert scalar or per-row vector/tensor responses to a contiguous float64 ndarray."""
+        arr = np.asarray(y)
+        n = len(arr)
+        if n == 0:
+            shape = (0, *self.event_shape) if self.event_shape is not None else (0,)
+            return np.zeros(shape, dtype=np.float64)
+        if arr.dtype != object:
+            if arr.dtype == bool:
+                raise ValueError("responses cannot be booleans")
+            out = np.ascontiguousarray(arr, dtype=np.float64)
+        else:
+            parts: list[np.ndarray] = []
+            for i, item in enumerate(arr):
+                part = _try_float_array(item)
+                if part is None:
+                    raise ValueError(f"trial {i} response is not a numeric scalar or array: {item!r}")
+                parts.append(part)
+            first_shape = parts[0].shape
+            for i, part in enumerate(parts[1:], start=1):
+                if part.shape != first_shape:
+                    raise ValueError(f"trial {i} response has shape {part.shape}; expected {first_shape}")
+            out = np.ascontiguousarray(np.stack(parts, axis=0), dtype=np.float64)
+        if self.event_shape is not None and out.shape[1:] != self.event_shape:
+            raise ValueError(f"expected response event_shape {self.event_shape}; got {out.shape[1:]}")
+        return out
+
+    def valid_responses(self, y: np.ndarray, sizes: np.ndarray) -> np.ndarray:
+        """Every trial response must be finite and match ``event_shape`` (or a shared shape)."""
+        arr = np.asarray(y)
+        n = len(sizes)
+        if len(arr) != n:
+            return np.zeros(n, dtype=bool)
+        if n == 0:
+            return np.zeros(0, dtype=bool)
+        if arr.dtype != object:
+            if arr.dtype == bool:
+                return np.zeros(n, dtype=bool)
+            try:
+                num = np.asarray(arr, dtype=np.float64)
+            except (TypeError, ValueError, OverflowError):
+                return np.zeros(n, dtype=bool)
+            if self.event_shape is not None and num.shape[1:] != self.event_shape:
+                return np.zeros(n, dtype=bool)
+            if num.ndim == 1:
+                return np.isfinite(num)
+            return np.all(np.isfinite(num), axis=tuple(range(1, num.ndim)))
+
+        ok = np.zeros(n, dtype=bool)
+        expected_shape = self.event_shape
+        for i, item in enumerate(arr):
+            part = _try_float_array(item)
+            if part is None or not bool(np.all(np.isfinite(part))):
+                continue
+            if expected_shape is None:
+                expected_shape = part.shape
+            if part.shape == expected_shape:
+                ok[i] = True
+        return ok
+
+    def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray:
+        raise ContractViolation("the torch_distribution family requires the torch_distribution contract")
+
+    def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
+                 nuisance: Mapping[str, float]) -> np.ndarray:
+        raise ContractViolation("the torch_distribution family requires the torch_distribution contract")
+
+    def sample(self, prediction: np.ndarray, sizes: np.ndarray, rng: np.random.Generator,
+               nuisance: Mapping[str, float] | None = None) -> np.ndarray:
+        raise NotImplementedError("sample responses directly from the torch.distributions.Distribution")
+
+
 FAMILIES: dict[str, ResponseFamily] = {
     "bernoulli": Bernoulli(),
     "categorical_varying": CategoricalVarying(),
     "poisson": Poisson(),
     "negative_binomial": NegativeBinomial(),
     "sequential_action": SequentialAction(),
+    "torch_distribution": TorchDistributionFamily(),
 }
 
 

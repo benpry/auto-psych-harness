@@ -472,18 +472,19 @@ class NumPyroNUTSFitter:
 
 
 def assess(train_loglik: float, converged: bool, note: str,
-           heldout_pointwise: np.ndarray) -> tuple[bool, str, str]:
+           heldout_pointwise: np.ndarray, *, is_discrete: bool = True) -> tuple[bool, str, str]:
     """Whether a fit can be trusted, a reason that may be shown to agents, and
     a detail for the harness only: it converged and every log-likelihood is
-    finite and (the families being discrete) at most 0. The reason never
-    describes held-out rows (how many are non-finite would reveal responses)."""
+    finite (and at most 0 when ``is_discrete=True``; continuous log-densities
+    may be positive). The reason never describes held-out rows (how many are
+    non-finite would reveal responses)."""
     if not np.isfinite(train_loglik):
         reason = "the in-sample log-likelihood is not finite at any start"
         return False, reason, reason
     if not np.all(np.isfinite(heldout_pointwise)):
         return (False, "the held-out log-likelihood is not finite",
                 f"{int(np.sum(~np.isfinite(heldout_pointwise)))} held-out log-likelihoods are not finite")
-    if np.any(heldout_pointwise > 1e-9):
+    if is_discrete and np.any(heldout_pointwise > 1e-9):
         return (False, "a held-out log-probability is above 0, which is impossible",
                 f"{int(np.sum(heldout_pointwise > 1e-9))} held-out log-probabilities are above 0")
     if not converged:
