@@ -372,3 +372,24 @@ design.md now states the current design only. Background that used to sit there:
   `get_fitter(name, **options)` in `load_config` catches bad values (booleans, non-positive
   integers, non-finite or out-of-range probabilities) only when each fitter validates its own
   arguments in `__init__`, which also protects direct callers and worker jobs.
+
+## 2026-12-10: torch_distribution contract, torch_mle, and binary Phase-1 payloads
+
+- **Check `MultivariateNormal` `min_scale` via `svdvals(scale_tril)`, not the Cholesky diagonal.**
+  A lower-triangular factor with unit diagonal and large off-diagonal shear (e.g. `[[1, 0], [50, 1]]`)
+  still has a tiny minimum covariance eigenvalue; the smallest singular value of `scale_tril` equals
+  the exact minimum directional standard deviation without squaring the condition number.
+- **Treat `ContractViolation` during L-BFGS-B line search as `NON_FINITE_PENALTY`, then validate the optimum.**
+  Box bounds on correlated `MultivariateNormal` parameters (`sigma`, `rho`) can momentarily violate
+  `min_scale` in a box corner during line search even when the optimum is well inside the valid
+  region; penalizing line-search probes lets L-BFGS-B backtrack cleanly while `validate`, post-fit
+  scoring, and harness deserialization still strictly reject any invalid optimum.
+- **Preserve `probs` vs. `logits` parameterization when serializing discrete PyTorch distributions.**
+  Inspecting `"logits" in dist.__dict__` avoids turning `probs = 0.0` into `-inf` logits (which fail
+  finite checks) and avoids underflowing large finite `logits` to `0.0` probabilities (which distort
+  `log_prob`), keeping round-trip parity to `1e-12`.
+- **In PyTorch `Independent`, the wrapped distribution attribute is `base_dist`, not `base_distribution`.**
+- **Split Phase-1 visible predictions into a compact JSON metadata frame plus a raw binary `float64` frame.**
+  Moving visible floats out of JSON keeps Phase-1 metadata small even for high-dimensional embedding
+  models while preserving exact byte caps, deadline-bounded pipe reads, and every existing JSON
+  parameter-forgery check.

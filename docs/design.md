@@ -43,25 +43,35 @@ the harness or other jobs.
   (`InfrastructureError`); anything after it is the model's.
 - **Phase 1 (visible).** The worker gets the model file's bytes (in a fresh temp dir that is
   its working directory), the plug-in names and the visible `ModelData`. It validates, fits
-  (or takes given draws) and predicts the visible rows once per draw. It replies in JSON of an
-  exact shape: `params` (the names the file's `PARAMS` literal declares plus the family's
-  nuisance parameters, finite floats), `draws` (S finite values of each of those parameters),
-  `converged`, `note` and `visible` (S × the visible prediction values). Phase 1 is the only
-  phase whose text may reach agents.
+  (or takes given draws) and predicts the visible rows once per draw. It replies with two
+  frames: first a compact JSON metadata frame of exact shape (`params`: the names the file's
+  `PARAMS` literal declares plus the family's nuisance parameters, finite floats; `draws`: S
+  finite values of each; `converged`; `note`; plus `visible_specs` for `torch_distribution`),
+  immediately followed (on `status == "ok"`) by a raw little-endian `float64` binary tensor
+  frame (`8 · S · Σ prediction_sizes` bytes for `predictive`, or exact `8 · total_floats`
+  matching `visible_specs` for `torch_distribution`). Phase 1 is the only phase whose text may
+  reach agents.
 - **Phase 2 (held out, step by step).** Then the harness reveals the hidden (or lockbox) split
   in the causal order of `task.reveal_steps`. Step t holds every held-out group's trials at its
   t-th position by `order_column` (tied trials share a step; no order column means one step).
-  The harness sends step t's contexts, reads back exactly 1 + 8 · S · Σ`prediction_sizes`
-  bytes (a success byte, then S rows of float64 predictions), and only then sends step t + 1,
-  whose contexts may hold step t's responses. Round trips equal the most trials any group has.
-  Any failure, wrong size or timeout rejects the candidate with one fixed reason ("the model
+  The harness sends step t's contexts and reads back step t's reply before sending step t + 1,
+  whose contexts may hold step t's responses:
+  - For `predictive`: exactly 1 + 8 · S · Σ`prediction_sizes` bytes (a success byte `0x01`,
+    then S rows of little-endian `float64` predictions).
+  - For `torch_distribution`: `0x01` + 4-byte big-endian uint32 JSON spec length + UTF-8 JSON
+    spec tree + contiguous little-endian `float64` parameter buffer (or `0x00` on failure).
+    The harness validates the exact-class allowlist, shapes, `min_scale`, and discreteness
+    consistency before sending step t + 1.
+  Round trips equal the most trials any group has. Any failure, wrong size, allowlist or
+  `min_scale` violation, or timeout rejects the candidate with one fixed reason ("the model
   failed while predicting held-out trials").
-- Replies are read from the raw pipe against a deadline with a size cap (phase 1: 256 KiB plus
-  40 bytes per number), and never unpickled: the model controls the worker.
-- The harness computes the in-sample log-likelihood from the visible predictions and scores
-  held-out predictions itself, so a model can forge neither. It cannot check `converged`,
-  which the model can forge (the fitter runs beside model code); a forged flag admits a fit
-  that did not converge but cannot raise its score.
+- Replies are read from the raw pipe against a deadline with a size cap (phase-1 JSON: 256 KiB
+  plus 40 bytes per parameter number, plus 64 KiB/draw for distribution specs; phase-1 and
+  phase-2 binary frames capped per contract), and never unpickled: the model controls the worker.
+- The harness computes the in-sample log-likelihood from the visible predictions (or
+  reconstructed distributions) and scores held-out predictions itself, so a model can forge
+  neither. It cannot check `converged`, which the model can forge (the fitter runs beside model
+  code); a forged flag admits a fit that did not converge but cannot raise its score.
 
 **What agents learn from held-out data:** each zoo entry's summed hidden log-likelihood, its
 gap to the best and the gap's clustered SE; whether a candidate was admitted; the fixed
@@ -142,6 +152,7 @@ class ResponseFamily(Protocol):
     nuisance_params: tuple[str, ...]                            # fitted alongside the model's own
     nuisance_param_bounds: Mapping[str, tuple[float, float]]
     prediction_description: str                                 # what a prediction is, for the prompt
+    is_discrete: bool                                           # True: log-prob <= 0; False: continuous density
     def prediction_sizes(self, context: Any, n: int) -> np.ndarray: ...   # numbers per trial
     def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray: ...
         # the flat canonical form (sizes.sum() floats); raises ContractViolation
@@ -164,6 +175,7 @@ output (1-D JAX arrays included). `log_prob` dispatches to JAX on JAX values, fo
 | `poisson` | count ≥ 0 | rate λ > 0 |
 | `negative_binomial` | count ≥ 0 | mean μ > 0; nuisance `dispersion` r in (1e-3, 100), variance μ + μ²/r |
 | `sequential_action` | 0-based index among legal actions (`n_legal`, `legal_sizes` or `option_sizes`) | a probability vector; optional fixed uniform `lapse` |
+| `torch_distribution` | scalar or vector/tensor (e.g. embeddings); optional `event_shape`, `is_discrete`, `min_scale` | an allowlisted `torch.distributions.Distribution` (used with the `torch_distribution` contract) |
 
 Nuisance parameters are fitted with the model's own (`all_param_bounds`); a model whose
 `PARAMS` collides with them is rejected. `predict` gets only the model's own parameters, and
@@ -208,6 +220,23 @@ high)}` as a dict literal (the harness reads the names without running the file)
 `predict(params, context)`; `validate` checks finite bounds and a valid prediction at the
 bounds' midpoint and at random draws. The harness owns the likelihood (`family.log_prob`).
 
+The `torch_distribution` contract (optional `torch` extra; fitted by `torch_mle`; optional
+`min_scale: float > 0`) lets a model file return a `torch.distributions.Distribution` from
+`predict(params, context)` where `params` maps each name in `PARAMS` to a scalar `float64`
+PyTorch tensor. Only exact allowlisted classes (`type(dist) is cls`, never `isinstance`, so
+custom subclasses cannot forge `.log_prob()`) are accepted: 12 continuous (`Normal`,
+`MultivariateNormal`, `LowRankMultivariateNormal`, `StudentT`, `Laplace`, `Cauchy`, `LogNormal`,
+`Exponential`, `Gamma`, `Beta`, `Dirichlet`, `Uniform`), 5 discrete (`Bernoulli`, `Categorical`,
+`Poisson`, `NegativeBinomial`, `Geometric`), and recursive compositions up to depth 8
+(`Independent`, `MixtureSameFamily` with exact `Categorical` mixture). Distributions cross the
+worker boundary as a compact JSON schema tree plus one contiguous little-endian `float64`
+buffer (zero pickle); the harness reconstructs genuine PyTorch distributions with
+`validate_args=True`, enforces `min_scale` recursively (using `max` of contract and family
+`min_scale`, including `svdvals(scale_tril)` for `MultivariateNormal` and `cov_diag` for
+`LowRankMultivariateNormal`), determines `is_discrete` from the reconstructed tree, and
+evaluates `dist.log_prob(y)` itself. `validate` also verifies finite `log_prob` and finite
+autograd gradients at the midpoint and random draws.
+
 *Planned:* `pymc_full` (the agent writes `build_model(data)` with an observed `y`; a data
 contract forbids `Potential`s on responses; a `nuts` fitter returns per-draw predictions for
 held-out contexts via `pm.set_data`) and `sequential_step` (think-aloud's `step_prob` with a
@@ -238,15 +267,19 @@ class Fitter(Protocol):               # runs in the model worker
   gradients, a non-finite objective counted as 1e10; the best start must converge. S = 1.
 - `jax_mle` (optional `jax` extra): the same with exact gradients from
   `jax.jit(jax.value_and_grad(...))` under scoped `jax.enable_x64()`. S = 1.
+- `torch_mle` (optional `torch` extra): the same for `torch_distribution` models with exact
+  PyTorch `float64` autograd gradients through `-model.pointwise_loglik_torch(params, train).sum()`.
+  S = 1.
 - `numpyro_nuts` (optional `jax` extra): NUTS with `Uniform` priors over `all_param_bounds`.
   Convergence gate: R-hat ≤ 1.05, rank-normalized bulk ESS ≥ 100, divergences ≤ 0.1%, with one
   refit at `target_accept_prob = 0.95` on a near miss (R-hat ≤ 1.2, ESS ≥ 20, divergences ≤
   2%; derived seed). Its draws are `predictive_draws` posterior samples thinned evenly across
   chains (default 200, or `num_samples × num_chains` if fewer; more is an error); `params` are
   posterior means.
-- The harness, not the fitter, turns per-draw predictions into scores (`FitResult`, which keeps
-  the draws). A fit is trusted only if it converged and every log-likelihood is finite and
-  ≤ 0; an untrusted fit is rejected and never scored.
+- The harness, not the fitter, turns per-draw predictions (or reconstructed distributions) into
+  scores (`FitResult`, which keeps the draws). A fit is trusted (`assess`) only if it converged
+  and every log-likelihood is finite—and ≤ 0 when `is_discrete=True` (continuous log-densities
+  may be positive); an untrusted fit is rejected and never scored.
 - Fit seeds derive from the run seed and the entry id. `run.json` records S
   (`predictive_draws`).
 - **Lockbox.** The lockbox job passes the draws stored in the entry's `fit.json` (the ones its
@@ -424,4 +457,6 @@ trial order within a game, and each context holding the game's earlier trials.
 `refbank_listener` predicts the index of `choice_id` in `option_set` (`categorical_varying`;
 `choice_id` and `correct` are response-derived; timed-out choices are dropped in `load_data`).
 `refbank_message_length` predicts message length (`poisson` or `negative_binomial`) without the
-current trial's message or choice. `tests/tasks/refbank_mini` is a synthetic stand-in.
+current trial's message or choice. `tests/tasks/refbank_mini` is a synthetic stand-in, and
+`tests/tasks/refbank_embeddings` is a Hawkins-2020-style utterance-embedding stand-in for the
+`torch_distribution` contract.
