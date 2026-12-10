@@ -35,8 +35,8 @@ uv sync
 uv run auto-psych-harness check --config examples/toy_binary/config.yaml    # sandbox, task, splits, seeds; writes nothing
 uv run auto-psych-harness run --config examples/toy_binary/config.yaml      # writes examples/toy_binary/runs/toy
 uv run auto-psych-harness status --config examples/toy_binary/config.yaml   # or report, for a Markdown summary
-uv run pytest -m "not slow"   # the fast suite: 526 tests in about 6 s
-uv run pytest                 # everything: 197 more tests, about 18 min (model workers, the sandbox, the CLI, the loop and MCMC)
+uv run pytest -m "not slow"   # the fast suite: 554 tests in about 6 s
+uv run pytest                 # everything: 220 more tests, about 18 min (model workers, the sandbox, the CLI, the loop and MCMC)
 ```
 
 The toy task (`examples/toy_binary/`) has synthetic binary choices generated from a known model,

@@ -557,3 +557,16 @@ design.md now states the current design only. Background that used to sit there:
   later needs a test with constructors disabled.
 - **Bound what the harness keeps, not just each reply.** Phase 2 keeps every step's
   distributions until scoring, so a per-reply cap still grew with the step count; cap the total.
+
+## 2026-12-10: critic-loop review fixes
+
+- **Attribute an error where the code knows whose input it was.** `evaluate_statistics` raised
+  the same `ValueError` for a missing stat dir (the agent's output) and for bad parameters (the
+  caller's), so the loop could not tell them apart and crashed until the attempt cap gave up.
+  Raise `ContractViolation` for anything the agent wrote, keep `ValueError` for the caller's
+  arguments, and let the caller catch only the former; never catch `ValueError` to cover it.
+- **An agent can break its workspace, not just its files.** Test the deleted or replaced
+  directory as well as malformed files inside it.
+- **A test that passes at once proves nothing until a mutation makes it fail.** For tests that
+  pin existing behaviour, break the line each one guards (reorder a record write and a check,
+  drop a marker cleanup, catch the wrong type) and watch it fail before trusting it.
