@@ -1,0 +1,156 @@
+"""End-to-end tests for the Hawkins-2020-style RefBank embeddings fixture."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+import yaml
+from pyprojroot import here
+
+from auto_psych_harness import loop
+from auto_psych_harness.config import load_config
+from auto_psych_harness.records import read_json, read_jsonl
+from auto_psych_harness.task import load_task, reveal_steps
+
+TASK_DIR = here("tests/tasks/refbank_embeddings")
+TASK_FILE = TASK_DIR / "task.py"
+PROPOSALS_DIR = TASK_DIR / "proposals"
+
+
+def test_refbank_embeddings_task_schema_exact_repeats_and_causal_reveal():
+    task = load_task(TASK_FILE)
+    assert task.group_column == "game_id"
+    assert task.response_column == "utterance_embedding"
+    assert task.order_column == "trial_num"
+
+    df = task.load_data()
+    for col in ("game_id", "corpus", "rep_num", "trial_num", "speaker", "target", "utterance_embedding"):
+        assert col in df.columns
+    assert df["corpus"].nunique() >= 2
+
+    # Verify exact repeated utterances across rounds (e_t == e_{t-1}) exist in the dataset
+    exact_repeats = 0
+    for (_, _), grp in df.sort_values("trial_num").groupby(["game_id", "target"]):
+        embs = list(grp["utterance_embedding"])
+        assert all(len(e) == 8 for e in embs)
+        for prev_e, cur_e in zip(embs, embs[1:]):
+            if np.array_equal(prev_e, cur_e):
+                exact_repeats += 1
+    assert exact_repeats >= 20
+
+    # Causal reveal check: held-out trial t sees ONLY earlier trials (< t) and no current response
+    steps = reveal_steps(task, df.head(48).reset_index(drop=True))
+    assert len(steps) > 1
+    for step in steps:
+        assert "utterance_embedding" not in step.context
+        assert "utterance_text" not in step.context
+        assert "selection" not in step.context
+        for t_cur, hist in zip(step.context["trial_num"], step.context["history"]):
+            assert all(h["trial_num"] < t_cur for h in hist)
+            for h in hist:
+                assert "utterance_embedding" in h and "selection" in h and "utterance_text" in h
+
+
+@pytest.mark.slow
+def test_refbank_embeddings_end_to_end_sandboxed_loop_and_check_model(tmp_path):
+    run_dir = tmp_path / "run_refbank_emb"
+    cfg_file = tmp_path / "config.yaml"
+    cfg_raw = {
+        "schema_version": 1,
+        "label": "exploratory",
+        "run_dir": str(run_dir),
+        "task": str(TASK_FILE),
+        "contract": {"name": "torch_distribution", "min_scale": 0.05},
+        "fitter": {"name": "torch_mle", "n_starts": 2},
+        "agent": {
+            "backend": "stub",
+            "options": {
+                "proposals": {
+                    "round_001/slot_0": str(PROPOSALS_DIR / "mixture_history.py"),
+                    "round_001/slot_1": str(PROPOSALS_DIR / "dirac_spike.py"),
+                    "round_001/slot_2": str(PROPOSALS_DIR / "forged_subclass.py"),
+                }
+            },
+        },
+        "rounds": 1,
+        "slots": 3,
+        "split": {
+            "strategy": "hash",
+            "stratify_by": "corpus",
+            "visible": 0.6,
+            "hidden": 0.2,
+            "lockbox": 0.2,
+            "seed": 1,
+            "lockbox_seed": 0,
+        },
+        "sandbox": True,
+    }
+    cfg_file.write_text(yaml.safe_dump(cfg_raw), encoding="utf-8")
+    cfg = load_config(cfg_file)
+
+    summary = loop.run(cfg)
+
+    # mixture_history (slot_0) admitted and beats seed; dirac_spike and forged_subclass rejected
+    assert summary["selected"] == "round_001__slot_0"
+    assert set(summary["lockbox"]) == {"seed__isotropic_prototype", "round_001__slot_0"}
+
+    seed_fit = read_json(run_dir / "zoo" / "seed__isotropic_prototype" / "fit.json")
+    mix_fit = read_json(run_dir / "zoo" / "round_001__slot_0" / "fit.json")
+    assert mix_fit["trusted"] is True and seed_fit["trusted"] is True
+    # Continuous positive held-out log-density admitted cleanly
+    assert mix_fit["heldout_score"] > 0.0
+    assert any(v > 0.0 for v in mix_fit["heldout_pointwise"])
+    assert mix_fit["heldout_score"] > seed_fit["heldout_score"] + 10.0
+
+    # Verify dirac_spike and forged_subclass rejections in ledger
+    ledger = read_jsonl(run_dir / "ledger.jsonl")
+    by_call = {row["call_id"]: row for row in ledger}
+    assert by_call["round_001/slot_0"]["outcome"] == "admitted"
+    assert by_call["round_001/slot_1"]["outcome"] == "rejected"
+    assert "min_scale" in by_call["round_001/slot_1"]["reason"]
+    assert by_call["round_001/slot_2"]["outcome"] == "rejected"
+    assert "allowlist" in by_call["round_001/slot_2"]["reason"]
+
+    # Lockbox scored once and both admitted entries scored cleanly
+    lockbox = read_json(run_dir / "final" / "lockbox.json")
+    assert lockbox["selected"] == "round_001__slot_0"
+    for eid in ("seed__isotropic_prototype", "round_001__slot_0"):
+        assert lockbox["scores"][eid]["error"] is None
+        assert np.isfinite(lockbox["scores"][eid]["score"])
+    assert lockbox["scores"]["round_001__slot_0"]["score"] > lockbox["scores"]["seed__isotropic_prototype"]["score"]
+
+    # check-model CLI passes on mixture_history and fails cleanly on dirac_spike & forged_subclass
+    ws_mix = run_dir / "rounds" / "round_001" / "slot_0" / "workspace"
+    ws_spike = run_dir / "rounds" / "round_001" / "slot_1" / "workspace"
+    ws_forged = run_dir / "rounds" / "round_001" / "slot_2" / "workspace"
+
+    res_mix = subprocess.run(
+        [sys.executable, "-m", "auto_psych_harness.cli", "check-model", "--workspace", str(ws_mix)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_mix.returncode == 0, res_mix.stdout + res_mix.stderr
+    assert "check-model passed" in res_mix.stdout
+    assert "MixtureSameFamily" in res_mix.stdout
+
+    res_spike = subprocess.run(
+        [sys.executable, "-m", "auto_psych_harness.cli", "check-model", "--workspace", str(ws_spike)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_spike.returncode == 1
+    assert "min_scale" in res_spike.stdout
+
+    res_forged = subprocess.run(
+        [sys.executable, "-m", "auto_psych_harness.cli", "check-model", "--workspace", str(ws_forged)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_forged.returncode == 1
+    assert "allowlist" in res_forged.stdout
