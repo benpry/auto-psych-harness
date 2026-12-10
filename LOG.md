@@ -481,3 +481,19 @@ design.md now states the current design only. Background that used to sit there:
 - **Gates that police agent behaviour should not apply to human reference models.** The
   no-hand-set-numbers gate now skips seeds (by the `seed__` prefix); proposals and repairs stay
   gated.
+
+## 2026-12-10: step 4 integration review fixes
+
+- **Code that walks agent-written ASTs must not recurse, or must tolerate RecursionError.**
+  `copy.deepcopy`, `ast.unparse` and `ast.NodeVisitor` recurse once per nesting level, so a sum
+  of ~250 terms crashed the harness (an unattributed `RecursionError`) on every candidate. The
+  hand-set-numbers finder is now an explicit-stack walk; complexity measurement returns
+  "unknown" instead of failing (`try_measure_complexity`).
+- **A test survives a mutation when its fixture cannot tell the variants apart.** Three slots
+  could not show a missing budget reservation; `gap_se = 1.0` could not show a missing SE
+  scaling. Choose fixture values where the mutant gives a different answer, and check it does.
+- **Don't cache what is already recorded once.** Lockbox scores already live in
+  `final/lockbox/`; a second store only adds a way for them to disagree.
+- **A heuristic gate should say what it allows and state itself up front.** The hand-set-numbers
+  gate exempts integers and epsilons ≤ 1e-6, is named in the proposer and repair prompts, and
+  is documented as evadable (`1 / 2`, `float("0.3")`, `math.pi`).
