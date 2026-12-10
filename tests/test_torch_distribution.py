@@ -512,6 +512,48 @@ def predict(params, context):
         pass
 
 
+def test_autograd_backward_runtime_error_is_contract_violation_and_handled_in_fitter(write_model):
+    from auto_psych_harness.fitting import get_fitter
+
+    # In-place mutation of a sigmoid output needed by its backward raises a C++ RuntimeError
+    # with no model.py frames in the traceback.
+    inplace_src = '''"""In-place mutation breaks PyTorch backward."""
+import torch
+import torch.distributions as D
+
+PARAMS = {"w": (-2.0, 2.0)}
+
+def predict(params, context):
+    x = torch.as_tensor(context["x"], dtype=torch.float64)
+    loc = torch.sigmoid(params["w"] * x)
+    loc.add_(0.1)
+    return D.Normal(loc, torch.ones_like(loc))
+'''
+    n = 8
+    data = ModelData({"x": np.linspace(-1.0, 1.0, n)}, np.zeros(n, dtype=np.float64), np.array(["g"] * n, dtype=object))
+    fam = TorchDistributionFamily(event_shape=())
+    c = get_contract("torch_distribution")
+    path = write_model(inplace_src, "inplace_bwd.py")
+
+    # 1. validate and check_model must raise ContractViolation (not uncaught RuntimeError)
+    with pytest.raises(ContractViolation, match="gradient"):
+        c.validate(path, data, fam)
+    fitter = get_fitter("torch_mle", n_starts=1)
+    with pytest.raises(ContractViolation, match="gradient"):
+        c.check_model(path, data, fam, fitter)
+
+    # 2. TorchMLEFitter.fit must also handle a backward RuntimeError without crashing
+    import importlib.util
+    from auto_psych_harness.contracts.torch_distribution import TorchDistributionModel
+
+    spec = importlib.util.spec_from_file_location("inplace_bwd_direct", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    loaded = TorchDistributionModel(path=path, hypothesis="", param_bounds={"w": (-2.0, 2.0)}, module=mod, family=fam)
+    fit = fitter.fit(loaded, data, seed=0)
+    assert isinstance(fit.converged, bool)
+
+
 # -- Contract validation checks (autograd, shapes, bounds) -----------------
 
 
