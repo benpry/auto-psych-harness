@@ -22,6 +22,7 @@ import yaml
 
 from auto_psych_harness.contracts import CONTRACTS, get_contract
 from auto_psych_harness.fitting import get_fitter
+from auto_psych_harness.ranking import SELECTION_RULES
 from auto_psych_harness.records import SCHEMA_VERSION
 
 LABELS = ("exploratory", "confirmatory")
@@ -81,6 +82,11 @@ class RunConfig:
     allow_agent_network_on_macos: bool = False  # let real agents run on macOS, whose sandbox cannot cut their shell's network
     prices: dict[str, dict[str, float]] = field(default_factory=dict)  # USD per 1M tokens, by model (``PRICE_KEYS``)
     contract_options: dict[str, Any] = field(default_factory=dict)
+    selection_rule: str = "best"
+    parsimony_k: float = 1.0
+    no_hand_set_numbers: bool = False
+    fit_cache: bool = True
+    parallel_slots: bool = True
     config_hash: str = ""
     schema_version: int = SCHEMA_VERSION
 
@@ -112,6 +118,11 @@ TOP_LEVEL_KEYS = {
     "sandbox",
     "allow_agent_network_on_macos",
     "prices",
+    "selection_rule",
+    "parsimony_k",
+    "no_hand_set_numbers",
+    "fit_cache",
+    "parallel_slots",
 }
 PRICE_KEYS = ("input_per_m", "output_per_m", "cache_read_per_m", "cache_write_per_m")
 REQUIRED_PRICE_KEYS = PRICE_KEYS[:2]
@@ -333,6 +344,19 @@ def load_config(path: Path) -> RunConfig:
         path, "duplicate_tolerance", raw.get("duplicate_tolerance", 1e-3), allow_zero=True
     )
     model_timeout_s = _finite_number(path, "model_timeout_s", raw.get("model_timeout_s", 600.0))
+    selection_rule = raw.get("selection_rule", "best")
+    if not isinstance(selection_rule, str) or selection_rule not in SELECTION_RULES:
+        raise ValueError(f"{path}: selection_rule must be one of {SELECTION_RULES}; got {selection_rule!r}")
+    parsimony_k = _finite_number(path, "parsimony_k", raw.get("parsimony_k", 1.0))
+    no_hand_set_numbers = raw.get("no_hand_set_numbers", False)
+    if not isinstance(no_hand_set_numbers, bool):
+        raise ValueError(f"{path}: no_hand_set_numbers must be a boolean")
+    fit_cache = raw.get("fit_cache", True)
+    if not isinstance(fit_cache, bool):
+        raise ValueError(f"{path}: fit_cache must be a boolean")
+    parallel_slots = raw.get("parallel_slots", True)
+    if not isinstance(parallel_slots, bool):
+        raise ValueError(f"{path}: parallel_slots must be a boolean")
     return RunConfig(
         label=raw["label"],
         run_dir=root / raw["run_dir"],
@@ -351,5 +375,10 @@ def load_config(path: Path) -> RunConfig:
         sandbox=sandbox,
         allow_agent_network_on_macos=allow_agent_network_on_macos,
         prices=prices,
+        selection_rule=selection_rule,
+        parsimony_k=parsimony_k,
+        no_hand_set_numbers=no_hand_set_numbers,
+        fit_cache=fit_cache,
+        parallel_slots=parallel_slots,
         config_hash=hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest(),
     )
