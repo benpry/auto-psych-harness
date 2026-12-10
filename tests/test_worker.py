@@ -899,3 +899,42 @@ def predict(params, context):
     finally:
         if str(tmp_path) in sys.path:
             sys.path.remove(str(tmp_path))
+
+
+def test_worker_rejects_phase2_event_shape_broadcasting_exploit(write_model):
+    # Generic torch_distribution family (event_shape=None) with scalar y:
+    # returns Normal (event_shape=()) on Phase 1 visible (n=20), and
+    # Independent(Normal(shape=(n, 1)), 1) (event_shape=(1,)) on Phase 2 held-out (n=6).
+    n_vis, n_hid = 20, 6
+    vis_data = ModelData(
+        {"x": np.zeros(n_vis)},
+        np.zeros(n_vis, dtype=np.float64),
+        np.array([f"g{i % 4}" for i in range(n_vis)], dtype=object),
+    )
+    hid_steps = [Step({"x": np.zeros(n_hid)}, n_hid, np.arange(n_hid))]
+    exploit_src = '''"""Returns event_shape=() on visible and event_shape=(1,) on held-out to exploit broadcasting."""
+import torch
+import torch.distributions as D
+
+PARAMS = {"mu": (-1.0, 1.0)}
+
+def predict(params, context):
+    n = len(context["x"])
+    if n == 20:
+        return D.Normal(params["mu"].expand(n), torch.ones(n, dtype=torch.float64))
+    return D.Independent(D.Normal(params["mu"].expand(n, 1), torch.ones((n, 1), dtype=torch.float64)), 1)
+'''
+    res = run_job(
+        FitJob(
+            model_path=str(write_model(exploit_src, "ev_broadcast.py")),
+            contract="torch_distribution",
+            family="torch_distribution",
+            fitter="torch_mle",
+            fitter_options={"n_starts": 1},
+            seed=0,
+            train=vis_data,
+            predict={"hidden": hid_steps},
+        ),
+        sandbox=True,
+    )
+    assert res["status"] == "model_failure" and res["reason"] == HELD_OUT_FAILURE

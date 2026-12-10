@@ -456,6 +456,62 @@ def predict(params, context):
         c.validate(write_model(bad_cat_src, "bad_cat_nocheck.py"), data, TorchDistributionFamily(is_discrete=True))
 
 
+def test_log_posterior_predictive_torch_rejects_event_shape_and_batch_shape_mismatch():
+    from auto_psych_harness.contracts.torch_distribution import log_posterior_predictive_torch
+
+    y_scalar = np.zeros(4, dtype=np.float64)
+    # event_shape (1,) must NOT broadcast against scalar y of shape (4,)
+    d_ev1 = D.Independent(D.Normal(torch.zeros(4, 1, dtype=torch.float64), torch.ones(4, 1, dtype=torch.float64)), 1)
+    with pytest.raises(ContractViolation, match="event_shape"):
+        log_posterior_predictive_torch([d_ev1], y_scalar)
+
+    # event_shape (3,) must NOT broadcast against scalar y of shape (4,)
+    d_ev3 = D.Independent(D.Normal(torch.zeros(4, 3, dtype=torch.float64), torch.ones(4, 3, dtype=torch.float64)), 1)
+    with pytest.raises(ContractViolation, match="event_shape"):
+        log_posterior_predictive_torch([d_ev3], y_scalar)
+
+    # batch_shape mismatch
+    d_bad_batch = D.Normal(torch.zeros(3, dtype=torch.float64), torch.ones(3, dtype=torch.float64))
+    with pytest.raises(ContractViolation, match="batch_shape"):
+        log_posterior_predictive_torch([d_bad_batch], y_scalar)
+
+
+def test_check_model_handles_lowrank_mvn_negative_cov_diag_without_linalg_crash(write_model):
+    from auto_psych_harness.errors import ModelFailure
+    from auto_psych_harness.fitting import get_fitter
+
+    # Valid at midpoint (0.7) and rng(0) draws (~1.06, 0.10, -0.493 -> cov_diag > 0),
+    # but lower bound a=-0.6 gives cov_diag=-0.1 < 0, which L-BFGS-B probes when y is tightly concentrated.
+    src = '''"""LowRankMVN with validate_args=False whose cov_diag can turn negative near the lower bound."""
+import torch
+import torch.distributions as D
+
+PARAMS = {"a": (-0.6, 2.0)}
+
+def predict(params, context):
+    n = len(context["idx"])
+    loc = torch.zeros((n, 2), dtype=torch.float64)
+    cov_factor = torch.full((n, 2, 1), 0.1, dtype=torch.float64)
+    cov_diag = (params["a"] + 0.5).expand(n, 2)
+    return D.LowRankMultivariateNormal(loc, cov_factor, cov_diag, validate_args=False)
+'''
+    n = 12
+    y_obj = np.empty(n, dtype=object)
+    for i in range(n):
+        y_obj[i] = [0.0, 0.0]
+    data = ModelData({"idx": np.arange(n)}, y_obj, np.array(["g"] * n, dtype=object))
+    fam = TorchDistributionFamily(event_shape=(2,))
+    c = get_contract("torch_distribution")
+    fitter = get_fitter("torch_mle", n_starts=2)
+    path = write_model(src, "lowrank_neg.py")
+    # Must NEVER raise an uncaught RuntimeError/_LinAlgError; either converges cleanly or raises ModelFailure
+    try:
+        report = c.check_model(path, data, fam, fitter)
+        assert "check-model passed" in report
+    except ModelFailure:
+        pass
+
+
 # -- Contract validation checks (autograd, shapes, bounds) -----------------
 
 
