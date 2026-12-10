@@ -657,3 +657,148 @@ def test_worker_forwards_contract_options(write_model, logistic_data, monkeypatc
     bad_job = job(model_path, logistic_data, contract_options={"unknown": 1}, model_file=model_file)
     with pytest.raises(InfrastructureError, match="failed before loading"):
         run_job(bad_job)
+
+
+def test_phase1_sends_visible_predictions_as_binary_frame_and_rejects_bad_frame2(write_model, logistic_data, tmp_path):
+    # Verify Frame 1 JSON does NOT include "visible" (visible predictions travel in Frame 2 binary)
+    frame_log = tmp_path / "frames.json"
+    spy_src = LOGISTIC + f'''
+import json
+import multiprocessing.connection as connection
+_seen = []
+_send = connection.Connection.send_bytes
+def _spy(self, buf, *a, **k):
+    b = bytes(buf)
+    try:
+        obj = json.loads(b)
+        _seen.append({{"kind": "json", "keys": sorted(obj.keys())}})
+    except Exception:
+        _seen.append({{"kind": "bytes", "len": len(b)}})
+    with open({str(frame_log)!r}, "w") as f:
+        json.dump(_seen, f)
+    return _send(self, buf, *a, **k)
+connection.Connection.send_bytes = _spy
+'''
+    res = run_job(job(write_model(spy_src, "spy.py"), logistic_data), sandbox=False)
+    assert res["status"] == "ok", res
+    frames = json.loads(frame_log.read_text())
+    assert frames[0]["kind"] == "json" and "visible" not in frames[0]["keys"]
+    assert frames[1] == {"kind": "bytes", "len": 8 * len(logistic_data)}
+
+    # Truncating Frame 2 binary payload must fail as InvalidResult
+    bad_frame2_src = LOGISTIC + '''
+import multiprocessing.connection as connection
+_count = [0]
+_send = connection.Connection.send_bytes
+def _truncate(self, buf, *a, **k):
+    _count[0] += 1
+    if _count[0] == 2:  # Frame 2 (visible binary)
+        return _send(self, bytes(buf)[:-8], *a, **k)
+    return _send(self, buf, *a, **k)
+connection.Connection.send_bytes = _truncate
+'''
+    bad_res = run_job(job(write_model(bad_frame2_src, "trunc.py"), logistic_data), sandbox=True)
+    assert bad_res["status"] == "model_failure" and bad_res["error_type"] == "InvalidResult"
+
+
+def test_torch_distribution_worker_roundtrip_draws_and_phase2_min_scale_enforcement(write_model):
+    from auto_psych_harness.contracts.torch_distribution import log_posterior_predictive_torch
+
+    rng = np.random.default_rng(0)
+    n_vis, n_hid, d = 40, 12, 4
+    x_vis = rng.normal(size=(n_vis, d))
+    x_hid = rng.normal(size=(n_hid, d))
+    y_vis_arr = rng.normal(loc=0.5 * x_vis, scale=0.12)
+    y_hid_arr = rng.normal(loc=0.5 * x_hid, scale=0.12)
+    y_vis = np.empty(n_vis, dtype=object)
+    for i in range(n_vis):
+        y_vis[i] = y_vis_arr[i].tolist()
+
+    vis_data = ModelData({"x": x_vis}, y_vis, np.array([f"g{i % 4}" for i in range(n_vis)], dtype=object))
+    hid_steps = [
+        Step({"x": x_hid[:6]}, 6, np.arange(0, 6)),
+        Step({"x": x_hid[6:]}, 6, np.arange(6, 12)),
+    ]
+
+    good_src = '''"""Isotropic Gaussian around scaled embedding."""
+import torch
+import torch.distributions as D
+
+PARAMS = {"w": (-2.0, 2.0), "log_sigma": (-2.5, 0.5)}
+
+def predict(params, context):
+    x = torch.as_tensor(context["x"], dtype=torch.float64)
+    sigma = torch.exp(params["log_sigma"]).expand_as(x)
+    return D.Independent(D.Normal(params["w"] * x, sigma), 1)
+'''
+    fit_job = FitJob(
+        model_path=str(write_model(good_src, "td_good.py")),
+        contract="torch_distribution",
+        contract_options={"min_scale": 0.05},
+        family="torch_distribution",
+        fitter="torch_mle",
+        fitter_options={"n_starts": 2},
+        seed=0,
+        train=vis_data,
+        predict={"hidden": hid_steps},
+    )
+    res = run_job(fit_job, sandbox=True)
+    assert res["status"] == "ok", res
+    assert res["is_discrete"] is False
+    assert res["converged"] is True
+    assert res["train_loglik"] > 0.0  # narrow valid continuous density -> positive log-density!
+    assert abs(res["params"]["w"] - 0.5) < 0.15
+    assert "distributions" in res and len(res["distributions"]["hidden"]) == 2
+
+    # Score held-out steps in harness process
+    hid_lp = np.empty(n_hid, dtype=np.float64)
+    for idx, dists in res["distributions"]["hidden"]:
+        hid_lp[idx] = log_posterior_predictive_torch(dists, y_hid_arr[idx])
+    assert np.all(np.isfinite(hid_lp)) and float(hid_lp.sum()) > 0.0
+
+    # Lockbox / given draws path reproduces identical scores
+    fixed_res = run_job(
+        FitJob(
+            model_path=fit_job.model_path,
+            contract="torch_distribution",
+            contract_options={"min_scale": 0.05},
+            family="torch_distribution",
+            fitter="torch_mle",
+            fitter_options={"n_starts": 2},
+            seed=0,
+            train=vis_data,
+            predict={"hidden": hid_steps},
+            draws=res["draws"],
+        ),
+        sandbox=True,
+    )
+    assert fixed_res["status"] == "ok", fixed_res
+    assert fixed_res["train_loglik"] == pytest.approx(res["train_loglik"])
+
+    # Sneaky model: valid scale on visible (len==40), Dirac spike (1e-6) on held-out step (len==6)
+    sneaky_src = '''"""Valid on visible, Dirac spike on held-out."""
+import torch
+import torch.distributions as D
+
+PARAMS = {"w": (-2.0, 2.0)}
+
+def predict(params, context):
+    x = torch.as_tensor(context["x"], dtype=torch.float64)
+    sigma = 0.5 if len(x) == 40 else 1e-6
+    return D.Independent(D.Normal(params["w"] * x, torch.full_like(x, sigma)), 1)
+'''
+    sneaky_res = run_job(
+        FitJob(
+            model_path=str(write_model(sneaky_src, "td_sneaky.py")),
+            contract="torch_distribution",
+            contract_options={"min_scale": 0.05},
+            family="torch_distribution",
+            fitter="torch_mle",
+            fitter_options={"n_starts": 1},
+            seed=0,
+            train=vis_data,
+            predict={"hidden": hid_steps},
+        ),
+        sandbox=True,
+    )
+    assert sneaky_res["status"] == "model_failure" and sneaky_res["reason"] == HELD_OUT_FAILURE
