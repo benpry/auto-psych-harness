@@ -441,3 +441,16 @@ design.md now states the current design only. Background that used to sit there:
   single extreme statistic is `2 * m / (n_replicates + 1)` (so `n_replicates = 45` with `m = 2`
   yields `q = 4/46 = 0.087 > 0.05` even though `2/(n_replicates + 1) < 0.05`).
 
+
+## 2026-12-10: Linux sandbox probe under bwrap's /tmp shadowing
+
+- **A sandbox probe's write-block target must be a path the sandbox shows read-only, never an
+  unlisted path under `/tmp`.** `bwrap_worker_command` binds the worker's `workdir` over `/tmp`
+  and creates mountpoint ancestors there, so on Linux an "outside" file under the probe's temp
+  dir is legitimately writable (it lands in `workdir`) and the probe failed falsely. Write into a
+  read-only-mounted directory (`ro_dir`) and into the venv (`sys.prefix`), which workers can read
+  and a malicious model would most like to modify.
+- **Make a probe's positive checks prove its negative ones are not vacuous.** The probe now must
+  read a file in `ro_dir` before it tries to write there, and the blocked directory sits inside
+  `ro_dir`, so `blocked_paths` masking (not mere absence of a mount) is what blocks the read.
+  Negative controls (no sandbox, no `blocked_paths`, no `readable_paths`) each fail the probe.
