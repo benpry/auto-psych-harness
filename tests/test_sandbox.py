@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import io
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -479,6 +483,135 @@ def test_check_sandbox_reports_unavailable_when_binary_missing(monkeypatch):
     monkeypatch.setattr(sandbox, "MACOS_SANDBOX_EXEC", "/nonexistent/sandbox-exec")
     status = check_sandbox()
     assert status.available is False
+
+
+def _parse_bwrap_mounts(argv: list[str], *, tmp_alias: Path) -> list[tuple[str, Path | None, Path]]:
+    mounts: list[tuple[str, Path | None, Path]] = []
+    i = 1
+    while i < len(argv) and argv[i] != "--":
+        flag = argv[i]
+        if flag in ("--bind", "--ro-bind", "--ro-bind-try"):
+            src, dst = Path(argv[i + 1]), Path(argv[i + 2])
+            if dst == Path("/tmp"):
+                mounts.append((flag, src, tmp_alias))
+            mounts.append((flag, src, dst))
+            i += 3
+        elif flag == "--tmpfs":
+            mounts.append((flag, None, Path(argv[i + 1])))
+            i += 2
+        elif flag in ("--proc", "--dev", "--chdir"):
+            i += 2
+        elif flag == "--symlink":
+            i += 3
+        else:
+            i += 1
+    return mounts
+
+
+def _resolve_bwrap_mount(
+    path: Path, mounts: list[tuple[str, Path | None, Path]]
+) -> tuple[str, Path | None, Path] | None:
+    best: tuple[str, Path | None, Path] | None = None
+    best_depth = -1
+    for entry in mounts:
+        dst = entry[2]
+        if path == dst or path.is_relative_to(dst):
+            depth = len(dst.parts)
+            if depth >= best_depth:
+                best = entry
+                best_depth = depth
+    return best
+
+
+def test_check_sandbox_linux_bwrap_survives_tmp_shadowing_and_masks_blocked_dir(monkeypatch):
+    """On Linux, ``bwrap_worker_command`` shadows ``/tmp`` with writable ``workdir`` and creates
+    mountpoint ancestors under ``/tmp`` when ``workdir`` lives in ``/tmp``. ``check_sandbox`` must
+    still verify write-blocking against read-only / non-``/tmp`` paths and genuine ``blocked_paths``
+    read-masking rather than failing with ``write-not-blocked`` inside shadowed ``/tmp``."""
+    monkeypatch.setattr(sandbox.sys, "platform", "linux")
+    real_which = shutil.which
+    monkeypatch.setattr(
+        sandbox.shutil,
+        "which",
+        lambda name: "/usr/bin/bwrap" if name == "bwrap" else real_which(name),
+    )
+
+    tmp_alias = Path(tempfile.gettempdir()).resolve()
+    seen_cmds: list[list[str]] = []
+    attempted_writes: list[Path] = []
+    orig_read_text = Path.read_text
+    orig_write_text = Path.write_text
+
+    def fake_run(cmd, *, env, cwd, capture_output, text, timeout):
+        seen_cmds.append(list(cmd))
+        sep = cmd.index("--")
+        probe_code = cmd[sep + 3]
+        mounts = _parse_bwrap_mounts(cmd, tmp_alias=tmp_alias)
+        # bwrap creates parent dirs inside shadowed /tmp for every mountpoint under /tmp.
+        created_in_tmp: set[Path] = {tmp_alias}
+        for _, _, dst in mounts:
+            if dst != tmp_alias and dst.is_relative_to(tmp_alias):
+                for anc in (dst, *dst.parents):
+                    if anc.is_relative_to(tmp_alias):
+                        created_in_tmp.add(anc)
+
+        def sim_read_text(self: Path, *args, **kwargs) -> str:
+            p = self.resolve()
+            mount = _resolve_bwrap_mount(p, mounts)
+            if mount is None or mount[0] == "--tmpfs":
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(p))
+            _, src, dst = mount
+            assert src is not None
+            host_path = src / p.relative_to(dst)
+            return orig_read_text(host_path, *args, **kwargs)
+
+        def sim_write_text(self: Path, data: str, *args, **kwargs) -> int:
+            p = self.resolve()
+            attempted_writes.append(p)
+            mount = _resolve_bwrap_mount(p, mounts)
+            if mount is None or mount[0] != "--bind":
+                raise OSError(errno.EROFS, "Read-only file system", str(p))
+            _, src, dst = mount
+            assert src is not None
+            if dst == tmp_alias and p.parent not in created_in_tmp:
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(p))
+            host_path = src / p.relative_to(dst)
+            host_path.parent.mkdir(parents=True, exist_ok=True)
+            return orig_write_text(host_path, data, *args, **kwargs)
+
+        def sim_connect(self, address):
+            if "--unshare-net" in cmd:
+                raise OSError(errno.ENETUNREACH, "Network is unreachable")
+            raise AssertionError("bwrap worker command must pass --unshare-net")
+
+        stdout_buf = io.StringIO()
+        stderr = ""
+        rc = 0
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "read_text", sim_read_text)
+            mp.setattr(Path, "write_text", sim_write_text)
+            mp.setattr(socket.socket, "connect", sim_connect)
+            try:
+                with contextlib.redirect_stdout(stdout_buf):
+                    exec(compile(probe_code, "<sandbox-probe>", "exec"), {"__name__": "__main__"})
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+                stderr = "" if isinstance(exc.code, int) else str(exc.code)
+        return subprocess.CompletedProcess(cmd, rc, stdout=stdout_buf.getvalue(), stderr=stderr)
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    status = check_sandbox()
+    assert status.available is True, status
+    assert status.mechanism == "bwrap"
+    assert len(seen_cmds) == 1
+    cmd = seen_cmds[0]
+    # Genuine blocked_paths masking: a directory under a mounted --ro-bind root is overlaid with --tmpfs.
+    assert "--tmpfs" in cmd, f"expected --tmpfs mask in bwrap probe cmd: {cmd}"
+    # At least one write-block probe target must sit completely outside /tmp and workdir.
+    assert any(
+        not p.is_relative_to(tmp_alias) and not p.is_relative_to(Path("/tmp"))
+        for p in attempted_writes
+    ), f"expected a write-block target outside /tmp; got {attempted_writes}"
 
 
 
