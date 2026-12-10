@@ -193,15 +193,18 @@ def predict(params, context):
     offset = -0.3
     k = 3
     neg_k = -2
-    return (1.0 - lapse) / (1.0 + np.exp(-scale * params["beta"] * context["x"] + offset)) + k + neg_k
+    eps = 1e-8
+    neg_eps = -1e-6
+    small = 2e-6
+    return (1.0 - lapse) / (1.0 + np.exp(-scale * params["beta"] * context["x"] + offset)) + k + neg_k + eps + small
 '''
     found = find_hand_set_numbers(ast.parse(src))
+    # Integers (shapes, axes, indices, counts) and epsilons of at most 1e-6 are exempt.
     assert found == [
         (8, 0.05),
         (9, 2.0),
         (10, -0.3),
-        (11, 3),
-        (12, -2),
+        (15, 2e-6),
     ]
 
 
@@ -218,9 +221,7 @@ def predict(params, context):
     return a + b
 '''
     found = find_hand_set_numbers(ast.parse(src))
-    assert (6, 3.5) in found
-    assert (7, 7) in found
-    assert (8, 4.2) in found
+    assert found == [(6, 3.5), (8, 4.2)]  # 0 + 7 is integers only, which are exempt
 
 
 def test_find_hand_set_numbers_does_not_skip_local_variable_named_params():
@@ -265,3 +266,13 @@ def test_complexity_of_code_too_deep_to_walk_is_unknown_not_an_error():
     src = f'PARAMS = {{}}\ndef predict(params, context):\n    return {terms}\n'
     assert try_measure_complexity(src) is None
     assert try_measure_complexity(SIMPLE_MODEL) == measure_complexity(SIMPLE_MODEL)
+
+
+def test_integer_literals_anywhere_are_not_hand_set_numbers():
+    src = '''PARAMS = {"beta": (-10.0, 10.0)}
+
+def predict(params, context):
+    x = context["x"].reshape(-1, 3).sum(axis=1)
+    return 1.0 / (1.0 + 10 ** (-params["beta"] * x / 4))
+'''
+    assert find_hand_set_numbers(ast.parse(src)) == []

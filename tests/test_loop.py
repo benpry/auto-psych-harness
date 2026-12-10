@@ -834,6 +834,9 @@ TASK = WithMagicSeed()
 
     lines = ledger_by_call(gated_cfg)
     assert lines["seed__offset"]["outcome"] == "admitted"
+    # The proposer and repair prompts state the gate, so the first call is not wasted on it.
+    for call_dir in ("round_001/slot_0", "round_001/slot_0/repair"):
+        assert "hand-set numbers" in (gated_cfg.run_dir / "rounds" / call_dir / "prompt.md").read_text()
     for call_id in ("round_001/slot_0", "round_001/slot_0/repair"):
         assert lines[call_id]["outcome"] == "rejected"
         assert "hand-set numeric literals" in lines[call_id]["reason"]
@@ -855,6 +858,8 @@ def test_a_300_term_expression_is_gated_and_ranked_not_a_harness_crash(cfg, tmp_
         run_cfg = replace(cfg, run_dir=tmp_path / f"run_{gated}", rounds=1, slots=1, no_hand_set_numbers=gated)
         run(run_cfg, backend=StubAgentBackend({"round_001/slot_0": long_model}))
         assert ledger_by_call(run_cfg)["round_001/slot_0"]["outcome"] == "admitted"
+        prompt = (run_cfg.run_dir / "rounds/round_001/slot_0/prompt.md").read_text()
+        assert ("hand-set numbers" in prompt) == gated
         assert not list(run_cfg.run_dir.rglob("evaluating.json"))
 
 
