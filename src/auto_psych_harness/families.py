@@ -524,6 +524,101 @@ class SequentialAction:
         return out
 
 
+class SequentialStep:
+    """One action of a sequential task among its step's candidate actions,
+    scored with a fixed lapse ``lapse`` whose denominator the response carries
+    (think-aloud's objective; used with the ``sequential_step`` contract).
+
+    Sizes come from ``context["n_options"]``, the number of candidate actions
+    the task lists for each step. A prediction gives each candidate's
+    probability; a step's probabilities sum to 1, or to 0 when the model
+    predicts nothing more there. A response is a pair ``(index, n_lapse)``:
+    the observed action's index among the candidates (``index == size`` for
+    an action outside them, to which a model gives 0), and how many actions
+    the lapse spreads over for it, which the task computes from the data. The
+    log-probability is ``log((1 - lapse) * p[index] + lapse / n_lapse)``. A
+    response depends on the observed action, so the task's context never
+    holds it; the harness scores it."""
+
+    name = "sequential_step"
+    is_discrete: bool = True
+    nuisance_params: tuple[str, ...] = ()
+    nuisance_param_bounds: Mapping[str, tuple[float, float]] = {}
+    prediction_description = (
+        "The response is the action taken at each step, among the task's candidate actions for "
+        "that step. Return each step's probability for every candidate, in the task's order; they "
+        "sum to 1, or to 0 when the model predicts nothing more at that step."
+    )
+
+    def __init__(self, lapse: float = 0.01) -> None:
+        if not (0.0 <= lapse < 1.0):
+            raise ValueError(f"lapse must lie in [0, 1); got {lapse}")
+        self.lapse = float(lapse)
+
+    def prediction_sizes(self, context: Any, n: int) -> np.ndarray:
+        return _read_sizes(context, n, size_keys=("n_options",))
+
+    def check_prediction(self, prediction: Any, sizes: np.ndarray) -> np.ndarray:
+        """The flat prediction; each step's probabilities are finite,
+        non-negative and sum to 1 (within 1e-6) or to less than 1e-12."""
+        sizes = np.asarray(sizes, dtype=int)
+        try:
+            if _is_jax_value(prediction) or (isinstance(prediction, np.ndarray) and prediction.ndim == 1):
+                flat = np.asarray(prediction, dtype=float)
+            else:
+                flat = (np.concatenate([np.asarray(p, dtype=float).ravel() for p in prediction])
+                        if len(prediction) else np.zeros(0))
+        except (TypeError, ValueError) as exc:
+            raise ContractViolation(f"a step prediction must be numeric vectors: {exc}") from None
+        if flat.shape != (int(sizes.sum()),):
+            raise ContractViolation(f"expected {int(sizes.sum())} probabilities for {len(sizes)} steps; "
+                                    f"got shape {flat.shape}")
+        if not np.all(np.isfinite(flat)) or np.any(flat < 0):
+            raise ContractViolation("step probabilities must be finite and non-negative")
+        totals = np.add.reduceat(flat, _starts(sizes)) if len(sizes) else np.zeros(0)
+        bad = ~((np.abs(totals - 1.0) <= 1e-6) | (totals < 1e-12))
+        if np.any(bad):
+            i = int(np.flatnonzero(bad)[0])
+            raise ContractViolation(f"a step's probabilities must sum to 1 or to 0; step {i} sums to {totals[i]}")
+        return flat
+
+    @staticmethod
+    def _pair(value: Any) -> tuple[int, int] | None:
+        """One response as ``(index, n_lapse)``, or ``None`` if it is not two whole numbers."""
+        try:
+            a, b = (float(v) for v in value)
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(a) and math.isfinite(b) and a.is_integer() and b.is_integer()):
+            return None
+        return int(a), int(b)
+
+    def valid_responses(self, y: np.ndarray, sizes: np.ndarray) -> np.ndarray:
+        """A pair of whole numbers: an index in ``[0, sizes[i]]`` and a lapse count of at least 1."""
+        sizes = np.asarray(sizes, dtype=int)
+        pairs = [self._pair(v) for v in y]
+        return np.array([p is not None and 0 <= p[0] <= k and p[1] >= 1 for p, k in zip(pairs, sizes)], dtype=bool)
+
+    def log_prob(self, y: np.ndarray, prediction: np.ndarray, sizes: np.ndarray,
+                 nuisance: Mapping[str, float]) -> np.ndarray:
+        sizes = np.asarray(sizes, dtype=int)
+        if len(y) != len(sizes) or not np.all(self.valid_responses(y, sizes)):
+            raise ValueError("expected one valid (index, n_lapse) pair per step")
+        arr = np.array([self._pair(v) for v in y], dtype=int).reshape(len(sizes), 2)
+        flat = np.asarray(prediction, dtype=float)
+        index, n_lapse = arr[:, 0], arr[:, 1].astype(float)
+        on_list = index < sizes
+        p = np.zeros(len(sizes))
+        p[on_list] = flat[_starts(sizes)[on_list] + index[on_list]]
+        with np.errstate(divide="ignore"):
+            return np.log((1.0 - self.lapse) * p + self.lapse / n_lapse)
+
+    def sample(self, prediction: np.ndarray, sizes: np.ndarray, rng: np.random.Generator,
+               nuisance: Mapping[str, float] | None = None) -> np.ndarray:
+        raise NotImplementedError("a sequential_step response depends on the task's state; simulate the task "
+                                  "forward with its own sampler")
+
+
 def _try_float_array(value: Any) -> np.ndarray | None:
     """Convert one trial's response (scalar, list, tuple, or ndarray) to a
     contiguous float64 ndarray, rejecting strings, bytes, None, and booleans."""
@@ -686,6 +781,7 @@ FAMILIES: dict[str, ResponseFamily] = {
     "poisson": Poisson(),
     "negative_binomial": NegativeBinomial(),
     "sequential_action": SequentialAction(),
+    "sequential_step": SequentialStep(),
     "torch_distribution": TorchDistributionFamily(),
 }
 
