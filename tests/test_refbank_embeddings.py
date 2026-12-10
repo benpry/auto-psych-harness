@@ -173,3 +173,30 @@ def test_a_run_whose_discreteness_contradicts_the_family_fails_before_writing_ru
     with pytest.raises(TaskError, match="is_discrete"):
         loop.Run(cfg, None)
     assert not (tmp_path / "run" / "run.json").exists()
+
+
+def test_a_run_too_big_for_max_dist_elements_fails_when_it_opens(tmp_path):
+    """The 8-D fixture's largest split sets the smallest reply (one draw for
+    torch_mle): a cap of exactly that opens the run; one less is a TaskError
+    that names the option and the value needed, before run.json is written."""
+    from auto_psych_harness.errors import TaskError
+
+    def config(name, cap=None):
+        contract = {"name": "torch_distribution", "is_discrete": False, "min_scale": 0.05}
+        if cap is not None:
+            contract["max_dist_elements"] = cap
+        cfg_file = tmp_path / f"{name}.yaml"
+        cfg_file.write_text(yaml.safe_dump({
+            "schema_version": 1, "label": "exploratory", "run_dir": str(tmp_path / name), "task": str(TASK_FILE),
+            "contract": contract, "fitter": {"name": "torch_mle", "n_starts": 1},
+            "agent": {"backend": "stub", "options": {"proposals": {}}}, "rounds": 1, "slots": 1,
+        }), encoding="utf-8")
+        return load_config(cfg_file)
+
+    opened = loop.Run(config("default"), None)
+    need = 8 * max(len(opened.data[s]) for s in ("visible", "hidden", "lockbox"))
+    loop.Run(config("fits", cap=need), None)
+    assert (tmp_path / "fits" / "run.json").exists()
+    with pytest.raises(TaskError, match=rf"max_dist_elements \({need - 1}\).*max_dist_elements: {need}\b"):
+        loop.Run(config("too_small", cap=need - 1), None)
+    assert not (tmp_path / "too_small" / "run.json").exists()
