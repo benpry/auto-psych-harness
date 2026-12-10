@@ -583,3 +583,25 @@ design.md now states the current design only. Background that used to sit there:
   Lowering it shows one layer enforces it; raising it shows no layer still applies the old constant.
 - **Limits on one path stack.** The worker's byte cap on a reply buffer still binds after the element
   cap is raised; document every ceiling on the path together.
+
+## 2026-12-10: RefBank example (examples/refbank)
+
+- **When a codebook and the code that writes the data disagree, trust the writer.** RefBank's
+  codebook differs from the tables `refbank-import` uploads (`validate.R`, `merge_and_export.Rmd`)
+  in five column names as well as the choices table's name (`rep_num`/`round_num`,
+  `option_set`/`image_options`, `target`/`target_image`, `choice_id`/`selected_image`,
+  `message_number`/`message_num`). Accept both, map them to one vocabulary, and raise an error
+  when a table holds both.
+- **A run config cannot pass options to a task, so each data source gets its own thin task file.**
+  `task.py` (the user's data) and `task_fixture.py` (synthetic) each import the shared class from
+  a sibling module. Sibling modules are copied as task code; a module in a subdirectory would not be.
+- **Read task-directory files lazily.** Workers import the task code but cannot read the task
+  directory, so `description_*.md` and `lenses_*.md` are read in methods, never at import.
+- **Read exported CSVs as strings.** Ids that look numeric would otherwise stop matching the
+  `;`-split option strings, or turn into floats when a column has gaps.
+- **Build game histories once per call, not with a filter per row.** Group the history by game,
+  then slice each row's prefix with `searchsorted`. A filter per row is O(N^2), and the context is
+  rebuilt at every held-out step.
+- **Pure-Python seeds can cache features by context identity.** Fitters call `predict` many times
+  on one context object. A one-slot cache holding the object (so its id cannot be reused) keeps
+  `mle` fits on 33k trials to a few seconds.
