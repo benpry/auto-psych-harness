@@ -66,13 +66,14 @@ def test_select_winner_best_picks_top_row():
 def test_select_winner_one_se_picks_fewest_params_within_k_se():
     rows = [
         RankRow("best_3p", score=-10.0, gap=0.0, gap_se=0.0, n_params=3, ast_nodes=80),
-        RankRow("within_1p", score=-10.8, gap=0.8, gap_se=1.0, n_params=1, ast_nodes=40),
-        RankRow("outside_0p", score=-12.5, gap=2.5, gap_se=1.0, n_params=0, ast_nodes=15),
+        RankRow("within_1p", score=-11.6, gap=1.6, gap_se=2.0, n_params=1, ast_nodes=40),
+        RankRow("outside_0p", score=-15.0, gap=5.0, gap_se=2.0, n_params=0, ast_nodes=15),
     ]
     assert select_winner(rows, rule="one_se", parsimony_k=1.0).entry_id == "within_1p"
-    # Tighter k excludes within_1p (gap 0.8 > 0.5 * 1.0), leaving best_3p.
+    # SEs other than 1 make the rule's SE scaling matter. Tighter k excludes within_1p
+    # (gap 1.6 > 0.5 * 2.0), leaving best_3p.
     assert select_winner(rows, rule="one_se", parsimony_k=0.5).entry_id == "best_3p"
-    # Wider k includes outside_0p (gap 2.5 <= 3.0 * 1.0).
+    # Wider k includes outside_0p (gap 5.0 <= 3.0 * 2.0).
     assert select_winner(rows, rule="one_se", parsimony_k=3.0).entry_id == "outside_0p"
 
 
