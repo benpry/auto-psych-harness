@@ -552,9 +552,9 @@ by hidden log-likelihood) and **uses the visible data only**:
    hypotheses tried in every proposer and repair prompt of the round.
 
 `critic.json` ends the stage: `ok` with the report, `failed` (the incumbent failed or predicted
-invalid values on the visible trials, the critic wrote more than `MAX_STATS` statistics, or a
-statistic file is unreadable), or `unfinished`. A failed or unfinished critique adds nothing to
-the prompts and the round goes on. **Resume:** a call whose `agent.json` exists is not made
+invalid values on the visible trials, the critic wrote more than `MAX_STATS` statistics, or its
+statistics are unreadable: a statistic file is, or the agent removed its workspace), or
+`unfinished`. A failed or unfinished critique adds nothing to the prompts and the round goes on. **Resume:** a call whose `agent.json` exists is not made
 again (its cost is charged once). The replicate job and the scoring each run model or critic
 code under an attempt marker (`replicating.json`, `evaluating.json`): interrupted once, the step
 runs again; after `MAX_ATTEMPTS` (2) the critic is given up for that round and recorded as
@@ -567,8 +567,9 @@ evaluates agent-written posterior predictive statistics against visible human da
 incumbent replicates without ever importing statistic code in the harness process:
 
 - **Statistic contract.** At most `MAX_STATS` (12) regular `stat_*.py` files per round, read once
-  with `modelfile.read_model_bytes` (no symlinks, FIFOs, or > 1 MiB files). Each defines
-  `DESCRIPTION: str`, optional `DIRECTION: str`, and `test_statistic(df: pd.DataFrame) -> float`.
+  with `modelfile.read_model_bytes` (no symlinks, FIFOs, or > 1 MiB files). An unreadable file
+  or a statistics directory that is not a directory is the critic's `ContractViolation`; bad
+  parameters or data raise `ValueError`. Each defines `DESCRIPTION: str`, optional `DIRECTION: str`, and `test_statistic(df: pd.DataFrame) -> float`.
 - **Sandboxed per-statistic workers.** `evaluate_statistics` spawns one fresh subprocess per
   `stat_*.py` wrapped with `runtime/sandbox.py`'s `wrap_worker_command` (when `sandbox=True`). Each
   worker starts its own process group, unpickles the visible data, replicates and bootstrap index

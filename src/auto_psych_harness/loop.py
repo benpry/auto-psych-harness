@@ -730,7 +730,9 @@ class Run:
     def _evaluate_critic(self, workspace: Path, human: Any, frames: list, r: int) -> CriticReport | str:
         """Score the critic's statistics (``evaluate_statistics``) on the visible data, its
         replicates and its whole-group bootstraps, each statistic in a sandboxed worker that
-        cannot read the task or run directory. A reason if a statistic file is unreadable."""
+        cannot read the task or run directory. A reason if the critic broke the statistic
+        contract (``ContractViolation``: its workspace is gone or a statistic file is
+        unreadable); any other error is the harness's and propagates."""
         try:
             return evaluate_statistics(
                 workspace, human, frames, group_column=self.task.group_column,
@@ -738,7 +740,7 @@ class Run:
                 seed=derived_seed(self.cfg.split.seed, f"critic_bootstrap_{r:03d}"),
                 sandbox=self.cfg.sandbox, blocked_paths=(self.cfg.task.parent, self.dir))
         except ContractViolation as exc:
-            return f"a statistic file is unreadable: {exc}"
+            return f"the critic's statistics are unreadable: {exc}"
 
     def _assignment(self, role: str, target: str | None, lens: str | None) -> str:
         return role_brief(role, target=target or "", lens=f"Lens: {lens}" if lens else "")
