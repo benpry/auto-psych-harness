@@ -127,6 +127,30 @@ def test_assign_splits_hash_stratified_refuses_stratum_with_fewer_than_three_gro
         assign_splits(df, "group", cfg)
 
 
+def _strata_frame(sizes: dict[str, int]) -> pd.DataFrame:
+    return pd.DataFrame([{"group": f"{stratum}_g{i:03d}", "stratum": stratum}
+                         for stratum, n in sizes.items() for i in range(n)])
+
+
+def test_assign_splits_hash_stratified_never_moves_a_group_when_groups_are_appended():
+    """RefBank data grow: appending a group to a stratum must leave every
+    existing group, lockbox groups above all, where it was."""
+    cfg = SplitConfig(strategy="hash", stratify_by="stratum")
+    previous = assign_splits(_strata_frame({"a": 5, "b": 20}), "group", cfg)
+    for n in range(6, 61):
+        current = assign_splits(_strata_frame({"a": n, "b": 20}), "group", cfg)
+        moved = {g: (s, current[g]) for g, s in previous.items() if current[g] != s}
+        assert not moved, f"appending group {n} of stratum a moved {moved}"
+        previous = current
+
+
+def test_assign_splits_hash_stratified_meets_the_fractions_on_average_over_many_small_strata():
+    df = _strata_frame({f"s{k:03d}": 4 for k in range(250)})
+    assignment = assign_splits(df, "group", SplitConfig(visible=0.8, hidden=0.1, lockbox=0.1, stratify_by="stratum"))
+    for split, target in zip(("visible", "hidden", "lockbox"), (0.8, 0.1, 0.1)):
+        assert abs(shares(assignment)[split] - target) < 0.03
+
+
 def test_assign_splits_hash_stratified_checks_column_and_group_integrity():
     df = pd.DataFrame({"group": ["g0", "g0", "g1"], "stratum": ["a", "b", "a"]})
     with pytest.raises(ValueError, match="varies"):
