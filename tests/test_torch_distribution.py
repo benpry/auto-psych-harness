@@ -26,7 +26,7 @@ from auto_psych_harness.fitting import assess
 
 
 def test_torch_distribution_contract_metadata_and_options():
-    c = get_contract("torch_distribution", min_scale=0.05)
+    c = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
     assert c.name == "torch_distribution"
     assert c.model_filename == "model.py"
     assert c.fitters == ("torch_mle",)
@@ -37,11 +37,11 @@ def test_torch_distribution_contract_metadata_and_options():
     assert "0.05" in frag and "MixtureSameFamily" in frag and "check-model" in frag
 
     # Default min_scale is None
-    assert get_contract("torch_distribution").min_scale is None
+    assert get_contract("torch_distribution", is_discrete=True).min_scale is None
 
     for bad in (0, 0.0, -0.1, float("nan"), float("inf"), True, False, "0.05"):
         with pytest.raises(ValueError, match="min_scale"):
-            get_contract("torch_distribution", min_scale=bad)
+            get_contract("torch_distribution", is_discrete=False, min_scale=bad)
     with pytest.raises(TypeError):
         get_contract("torch_distribution", unknown_opt=1)
 
@@ -77,7 +77,9 @@ def predict(params, context):
 '''
     data = ModelData({"x": np.zeros(5)}, np.zeros(5), np.array(["g"] * 5, dtype=object))
     with pytest.raises(ContractViolation, match="allowlist|exact"):
-        get_contract("torch_distribution").validate(write_model(src, "forged.py"), data, get_family("torch_distribution"))
+        get_contract("torch_distribution", is_discrete=False, min_scale=0.05).validate(
+            write_model(src, "forged.py"), data, get_family("torch_distribution")
+        )
 
 
 def test_non_allowlisted_distribution_and_non_categorical_mixture_are_rejected():
@@ -243,14 +245,16 @@ def predict(params, context):
     data = ModelData({"prev": prev_np}, y_obj, np.array(["g"] * n, dtype=object))
     fam = TorchDistributionFamily(event_shape=(d,), min_scale=0.05)
     with pytest.raises(ContractViolation, match="min_scale"):
-        get_contract("torch_distribution", min_scale=0.05).validate(write_model(spike_src, "spike.py"), data, fam)
+        get_contract("torch_distribution", is_discrete=False, min_scale=0.05).validate(write_model(spike_src, "spike.py"), data, fam)
     # Also enforced when only the family specifies min_scale
     with pytest.raises(ContractViolation, match="min_scale"):
-        get_contract("torch_distribution").validate(write_model(spike_src, "spike2.py"), data, fam)
+        get_contract("torch_distribution", is_discrete=False, allow_unbounded_density=True).validate(
+            write_model(spike_src, "spike2.py"), data, fam
+        )
 
 
 def test_family_is_discrete_parity_enforced_in_validate_and_deserialize(write_model):
-    # Generic family has is_discrete=None (allows either); explicit True/False is strictly enforced
+    # The generic family declares no discreteness (the run's contract option fixes it)
     assert get_family("torch_distribution").is_discrete is None
 
     n = 4
@@ -281,7 +285,7 @@ def predict(params, context):
     data = ModelData({"x": np.zeros(n)}, np.array([0, 1, 0, 1], dtype=float), np.array(["g"] * n, dtype=object))
     disc_fam = TorchDistributionFamily(is_discrete=True)
     with pytest.raises(ContractViolation, match="discrete"):
-        get_contract("torch_distribution").validate(write_model(norm_src, "cont_in_disc.py"), data, disc_fam)
+        get_contract("torch_distribution", is_discrete=True).validate(write_model(norm_src, "cont_in_disc.py"), data, disc_fam)
 
 
 def test_deserialize_rejects_excessive_tensor_rank_cleanly_as_contract_violation():
@@ -322,11 +326,14 @@ def predict(params, context):
     return D.Categorical(probs=probs, validate_args=False)
 '''
     data = ModelData({"x": np.zeros(4)}, np.array([0, 1, 0, 1], dtype=float), np.array(["g"] * 4, dtype=object))
-    c = get_contract("torch_distribution")
     with pytest.raises(ContractViolation):
-        c.validate(write_model(bad_norm_src, "bad_norm_nocheck.py"), data, get_family("torch_distribution"))
+        get_contract("torch_distribution", is_discrete=False, min_scale=0.05).validate(
+            write_model(bad_norm_src, "bad_norm_nocheck.py"), data, get_family("torch_distribution")
+        )
     with pytest.raises(ContractViolation):
-        c.validate(write_model(bad_cat_src, "bad_cat_nocheck.py"), data, TorchDistributionFamily(is_discrete=True))
+        get_contract("torch_distribution", is_discrete=True).validate(
+            write_model(bad_cat_src, "bad_cat_nocheck.py"), data, TorchDistributionFamily(is_discrete=True)
+        )
 
 
 def test_log_posterior_predictive_torch_rejects_event_shape_and_batch_shape_mismatch():
@@ -369,7 +376,7 @@ def predict(params, context):
     n = 8
     data = ModelData({"x": np.linspace(-1.0, 1.0, n)}, np.zeros(n, dtype=np.float64), np.array(["g"] * n, dtype=object))
     fam = TorchDistributionFamily(event_shape=())
-    c = get_contract("torch_distribution")
+    c = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
     path = write_model(inplace_src, "inplace_bwd.py")
 
     # 1. validate and check_model must raise ContractViolation (not uncaught RuntimeError)
@@ -408,7 +415,7 @@ def predict(params, context):
 '''
     data = ModelData({"x": np.zeros(4)}, np.zeros(4), np.array(["g"] * 4, dtype=object))
     with pytest.raises(ContractViolation, match="differentiable|autograd|grad"):
-        get_contract("torch_distribution").validate(
+        get_contract("torch_distribution", is_discrete=False, min_scale=0.05).validate(
             write_model(src_detached, "detached.py"), data, get_family("torch_distribution")
         )
 
@@ -438,7 +445,7 @@ def test_core_imports_work_without_torch_and_torch_ops_raise_actionable_error(mo
 
     monkeypatch.setattr(builtins, "__import__", block_torch)
     # Constructing contract and family must NOT import torch
-    c = get_contract("torch_distribution", min_scale=0.05)
+    c = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
     assert c.min_scale == 0.05
     fam = get_family("torch_distribution")
     assert fam.name == "torch_distribution"

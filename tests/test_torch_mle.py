@@ -47,7 +47,7 @@ def test_torch_mle_is_registered_and_validates_options_without_importing_torch(m
         "label": "exploratory",
         "run_dir": "runs/r",
         "task": "task.py",
-        "contract": {"name": "torch_distribution", "min_scale": 0.05},
+        "contract": {"name": "torch_distribution", "is_discrete": False, "min_scale": 0.05},
         "fitter": {"name": "torch_mle", "n_starts": 2, "maxiter": 100},
         "agent": {"backend": "stub"},
         "rounds": 1,
@@ -57,15 +57,15 @@ def test_torch_mle_is_registered_and_validates_options_without_importing_torch(m
     cfg_path.write_text(yaml.safe_dump(base))
     cfg = load_config(cfg_path)
     assert cfg.contract == "torch_distribution"
-    assert cfg.contract_options == {"min_scale": 0.05}
+    assert cfg.contract_options == {"is_discrete": False, "min_scale": 0.05}
     assert cfg.fitter.name == "torch_mle"
 
     # Invalid options rejected eagerly by load_config
     for bad_contract in (
-        {"name": "torch_distribution", "min_scale": -1},
-        {"name": "torch_distribution", "min_scale": 0.0},
-        {"name": "torch_distribution", "min_scale": True},
-        {"name": "torch_distribution", "unknown": 1},
+        {"name": "torch_distribution", "is_discrete": False, "min_scale": -1},
+        {"name": "torch_distribution", "is_discrete": False, "min_scale": 0.0},
+        {"name": "torch_distribution", "is_discrete": False, "min_scale": True},
+        {"name": "torch_distribution", "is_discrete": False, "min_scale": 0.05, "unknown": 1},
     ):
         p = tmp_path / "bad_c.yaml"
         p.write_text(yaml.safe_dump({**base, "contract": bad_contract}))
@@ -106,7 +106,7 @@ def predict(params, context):
     y = rng.normal(loc=true_w * x, scale=true_sigma)
     data = ModelData({"x": x}, _make_obj_y(y), np.array(["g"] * n, dtype=object))
     fam = TorchDistributionFamily(event_shape=(d,), min_scale=0.05)
-    contract = get_contract("torch_distribution", min_scale=0.05)
+    contract = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
     model = contract.validate(write_model(src, "ind_norm.py"), data, fam)
 
     fitter = get_fitter("torch_mle", n_starts=3)
@@ -158,7 +158,7 @@ def predict(params, context):
     )
     data = ModelData({"prev": prev, "proto": proto}, _make_obj_y(y), np.array(["g"] * n, dtype=object))
     fam = TorchDistributionFamily(event_shape=(d,), min_scale=0.05)
-    model = get_contract("torch_distribution", min_scale=0.05).validate(write_model(src, "mix.py"), data, fam)
+    model = get_contract("torch_distribution", is_discrete=False, min_scale=0.05).validate(write_model(src, "mix.py"), data, fam)
 
     # Explicit finite-difference vs PyTorch autograd gradient check
     names = list(model.param_bounds)
@@ -203,7 +203,7 @@ def predict(params, context):
     y = rng.poisson(np.exp(1.1 - 0.5 * x))
     data = ModelData({"x": x}, y, np.array(["g"] * n, dtype=object))
     fam = TorchDistributionFamily(is_discrete=True)
-    model = get_contract("torch_distribution").validate(write_model(pois_src, "pois.py"), data, fam)
+    model = get_contract("torch_distribution", is_discrete=True).validate(write_model(pois_src, "pois.py"), data, fam)
     fit = get_fitter("torch_mle", n_starts=3).fit(model, data, seed=0)
     assert fit.converged
     assert abs(fit.params["a"] - 1.1) < 0.1
@@ -219,7 +219,7 @@ PARAMS = {}
 def predict(params, context):
     return D.Poisson(torch.full((len(context["x"]),), 2.0, dtype=torch.float64))
 '''
-    m0 = get_contract("torch_distribution").validate(write_model(zero_src, "zero.py"), data, fam)
+    m0 = get_contract("torch_distribution", is_discrete=True).validate(write_model(zero_src, "zero.py"), data, fam)
     f0 = get_fitter("torch_mle").fit(m0, data, seed=0)
     assert f0.params == {} and f0.converged and np.isfinite(f0.train_loglik)
     assert f0.train_loglik == pytest.approx(float(np.sum(m0.pointwise_loglik({}, data))))
@@ -236,7 +236,9 @@ def predict(params, context):
     return D.Normal(params["mu"].expand(len(context["x"])), torch.ones(len(context["x"]), dtype=torch.float64))
 '''
     data = ModelData({"x": np.zeros(4)}, np.zeros(4), np.array(["g"] * 4, dtype=object))
-    model = get_contract("torch_distribution").validate(write_model(src, "n.py"), data, get_family("torch_distribution"))
+    model = get_contract("torch_distribution", is_discrete=False, min_scale=0.05).validate(
+        write_model(src, "n.py"), data, get_family("torch_distribution")
+    )
 
     real_import = builtins.__import__
     saved_torch = {k: v for k, v in sys.modules.items() if k == "torch" or k.startswith("torch.")}

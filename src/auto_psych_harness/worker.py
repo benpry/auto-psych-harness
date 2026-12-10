@@ -864,7 +864,7 @@ def run_job(
                     expected_batch=len(job.train),
                     expected_event_shape=expected_event_shape,
                     min_scale=eff_min_scale,
-                    expected_is_discrete=getattr(family, "is_discrete", None),
+                    expected_is_discrete=contract_obj.run_is_discrete(family),
                 )
                 train_loglik = float(np.sum(log_posterior_predictive_torch(visible_dists, y_vis)))
             except ContractViolation as exc:

@@ -734,7 +734,7 @@ def predict(params, context):
     fit_job = FitJob(
         model_path=str(write_model(good_src, "td_good.py")),
         contract="torch_distribution",
-        contract_options={"min_scale": 0.05},
+        contract_options={"is_discrete": False, "min_scale": 0.05},
         family="torch_distribution",
         fitter="torch_mle",
         fitter_options={"n_starts": 2},
@@ -761,7 +761,7 @@ def predict(params, context):
         FitJob(
             model_path=fit_job.model_path,
             contract="torch_distribution",
-            contract_options={"min_scale": 0.05},
+            contract_options={"is_discrete": False, "min_scale": 0.05},
             family="torch_distribution",
             fitter="torch_mle",
             fitter_options={"n_starts": 2},
@@ -791,7 +791,7 @@ def predict(params, context):
         FitJob(
             model_path=str(write_model(sneaky_src, "td_sneaky.py")),
             contract="torch_distribution",
-            contract_options={"min_scale": 0.05},
+            contract_options={"is_discrete": False, "min_scale": 0.05},
             family="torch_distribution",
             fitter="torch_mle",
             fitter_options={"n_starts": 1},
@@ -852,6 +852,7 @@ def predict(params, context):
         FitJob(
             model_path=str(write_model(forged_rank_src, "forged_rank.py")),
             contract="torch_distribution",
+            contract_options={"is_discrete": False, "min_scale": 0.05},
             family="torch_distribution",
             fitter="torch_mle",
             fitter_options={"n_starts": 1},
@@ -886,6 +887,7 @@ def predict(params, context):
             FitJob(
                 model_path=str(write_model(cont_src, "cont_on_disc.py")),
                 contract="torch_distribution",
+                contract_options={"is_discrete": True},
                 family="disc_td_fam:DISC",
                 fitter="torch_mle",
                 fitter_options={"n_starts": 1},
@@ -928,6 +930,7 @@ def predict(params, context):
         FitJob(
             model_path=str(write_model(exploit_src, "ev_broadcast.py")),
             contract="torch_distribution",
+            contract_options={"is_discrete": False, "min_scale": 0.05},
             family="torch_distribution",
             fitter="torch_mle",
             fitter_options={"n_starts": 1},
@@ -975,7 +978,7 @@ def predict(params, context):
         FitJob(
             model_path=str(write_model(extra_src, "extra_specs.py")),
             contract="torch_distribution",
-            contract_options={"min_scale": 0.05},
+            contract_options={"is_discrete": False, "min_scale": 0.05},
             family="torch_distribution",
             fitter="torch_mle",
             fitter_options={"n_starts": 1},

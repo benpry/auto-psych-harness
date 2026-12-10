@@ -48,7 +48,7 @@ from auto_psych_harness.contracts.predictive import (
     load_module,
 )
 from auto_psych_harness.data import ModelData
-from auto_psych_harness.errors import ContractViolation, ModelFailure
+from auto_psych_harness.errors import ContractViolation, ModelFailure, TaskError
 
 MAX_DIST_DEPTH = 8
 MAX_TENSOR_NDIM = 8
@@ -713,6 +713,7 @@ class TorchDistributionModel:
     module: types.ModuleType
     family: Any
     min_scale: float | None = None
+    is_discrete: bool | None = None  # the run's discreteness (``None``: not checked)
 
     @property
     def all_param_bounds(self) -> dict[str, tuple[float, float]]:
@@ -742,7 +743,7 @@ class TorchDistributionModel:
             expected_batch=n,
             expected_event_shape=getattr(self.family, "event_shape", None),
             min_scale=self.min_scale,
-            expected_is_discrete=getattr(self.family, "is_discrete", None),
+            expected_is_discrete=self.is_discrete,
         )
         return dist
 
@@ -784,14 +785,49 @@ class TorchDistributionModel:
 
 
 class TorchDistributionContract:
-    """Contract whose models return allowlisted ``torch.distributions.Distribution`` objects."""
+    """Contract whose models return allowlisted ``torch.distributions.Distribution`` objects.
+
+    The run config fixes the run's discreteness (``is_discrete``, required):
+    every model must return a discrete distribution, or every model a
+    continuous one, so pmf and density scores never rank in one zoo. A
+    continuous run also needs ``min_scale`` or an explicit
+    ``allow_unbounded_density: true``; both are contract options, so
+    ``run.json`` records them.
+    """
 
     name = "torch_distribution"
     model_filename = "model.py"
     fitters = ("torch_mle",)
 
-    def __init__(self, *, min_scale: float | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        is_discrete: bool | None = None,
+        min_scale: float | None = None,
+        allow_unbounded_density: bool = False,
+    ) -> None:
+        if not isinstance(is_discrete, bool):
+            raise ValueError(f"the torch_distribution contract needs is_discrete: true or false; got {is_discrete!r}")
+        if not isinstance(allow_unbounded_density, bool):
+            raise ValueError(f"allow_unbounded_density must be true or false; got {allow_unbounded_density!r}")
+        self.is_discrete = is_discrete
         self.min_scale = _validate_min_scale_arg(min_scale)
+        self.allow_unbounded_density = allow_unbounded_density
+        if allow_unbounded_density and self.min_scale is not None:
+            raise ValueError("set min_scale or allow_unbounded_density, not both")
+        if not is_discrete and self.min_scale is None and not allow_unbounded_density:
+            raise ValueError(
+                "a continuous torch_distribution run needs min_scale (or allow_unbounded_density: true)"
+            )
+
+    def run_is_discrete(self, family: Any) -> bool:
+        """The run's discreteness; ``TaskError`` if ``family`` declares the opposite."""
+        declared = getattr(family, "is_discrete", None)
+        if declared is not None and declared != self.is_discrete:
+            raise TaskError(
+                f"the run's is_discrete ({self.is_discrete}) contradicts the {family.name!r} family's ({declared})"
+            )
+        return self.is_discrete
 
     @staticmethod
     def declared_params(tree: ast.Module, filename: str) -> tuple[str, ...]:
@@ -840,14 +876,16 @@ class TorchDistributionContract:
             raise ContractViolation(f"{path.name} must define predict(params, context)")
 
         eff_min_scale = resolve_min_scale(self.min_scale, getattr(family, "min_scale", None))
-        model = TorchDistributionModel(path, docstring.strip(), bounds, module, family, min_scale=eff_min_scale)
+        expected_is_discrete = self.run_is_discrete(family)
+        model = TorchDistributionModel(
+            path, docstring.strip(), bounds, module, family, min_scale=eff_min_scale, is_discrete=expected_is_discrete
+        )
 
         y_np = _stack_y(family, data.y)
         y_tensor = torch.as_tensor(y_np, dtype=torch.float64)
         expected_event = getattr(family, "event_shape", None)
         if expected_event is None:
             expected_event = tuple(y_tensor.shape[1:])
-        expected_is_discrete = getattr(family, "is_discrete", None)
 
         rng = np.random.default_rng(0)
         draws = [{k: (lo + hi) / 2.0 for k, (lo, hi) in bounds.items()}]
@@ -926,7 +964,7 @@ class TorchDistributionContract:
             expected_batch=len(data),
             expected_event_shape=expected_event,
             min_scale=model.min_scale,
-            expected_is_discrete=getattr(family, "is_discrete", None),
+            expected_is_discrete=model.is_discrete,
         )
         rebuilt_lp = log_posterior_predictive_torch([rebuilt], y_np)
         if not bool(np.all(np.isfinite(rebuilt_lp))):

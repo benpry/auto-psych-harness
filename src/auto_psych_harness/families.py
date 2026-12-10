@@ -550,6 +550,11 @@ class TorchDistributionFamily:
     column). Tasks may use ``"torch_distribution"`` directly or expose a
     configured instance via ``module:attribute`` (e.g.
     ``TorchDistributionFamily(event_shape=(d,), min_scale=0.05)``).
+
+    The run config's ``is_discrete`` contract option fixes the run's
+    discreteness; a family's ``is_discrete``, if set, only declares it, and a
+    run that contradicts it is a ``TaskError``. ``min_scale`` here can only
+    tighten the contract's.
     """
 
     name = "torch_distribution"

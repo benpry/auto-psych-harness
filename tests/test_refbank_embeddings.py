@@ -63,7 +63,7 @@ def test_refbank_embeddings_end_to_end_sandboxed_loop_and_check_model(tmp_path):
         "label": "exploratory",
         "run_dir": str(run_dir),
         "task": str(TASK_FILE),
-        "contract": {"name": "torch_distribution", "min_scale": 0.05},
+        "contract": {"name": "torch_distribution", "is_discrete": False, "min_scale": 0.05},
         "fitter": {"name": "torch_mle", "n_starts": 2},
         "agent": {
             "backend": "stub",
