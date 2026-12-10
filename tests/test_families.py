@@ -30,6 +30,80 @@ def test_response_family_protocol_declares_description_and_nuisance_bounds():
     annotations = ResponseFamily.__annotations__
     assert "prediction_description" in annotations
     assert "nuisance_param_bounds" in annotations
+    assert "is_discrete" in annotations
+
+
+def test_existing_families_are_discrete():
+    for name in ("bernoulli", "categorical_varying", "poisson", "negative_binomial", "sequential_action"):
+        assert get_family(name).is_discrete is True
+
+
+def test_torch_distribution_family_registration_config_and_vector_responses():
+    from auto_psych_harness.families import TorchDistributionFamily
+
+    fam = get_family("torch_distribution")
+    assert isinstance(fam, TorchDistributionFamily)
+    assert fam.name == "torch_distribution"
+    assert fam.is_discrete is False
+    assert fam.nuisance_params == ()
+    assert fam.nuisance_param_bounds == {}
+    assert fam.event_shape is None
+    assert fam.min_scale is None
+
+    # Configured task-local instance
+    emb_fam = TorchDistributionFamily(event_shape=(4,), is_discrete=False, min_scale=0.05)
+    assert emb_fam.event_shape == (4,)
+    assert emb_fam.is_discrete is False
+    assert emb_fam.min_scale == 0.05
+    np.testing.assert_array_equal(emb_fam.prediction_sizes({}, 3), [1, 1, 1])
+
+    # Stack 1-D object array of lists or numpy arrays -> contiguous (n, 4) float64
+    y_lists = np.empty(3, dtype=object)
+    y_lists[0] = [1.0, 2.0, 3.0, 4.0]
+    y_lists[1] = np.array([5.0, 6.0, 7.0, 8.0], dtype=np.float32)
+    y_lists[2] = (9, 10, 11, 12)
+    stacked = emb_fam.stack_responses(y_lists)
+    assert stacked.dtype == np.float64 and stacked.shape == (3, 4) and stacked.flags["C_CONTIGUOUS"]
+    np.testing.assert_allclose(stacked[1], [5.0, 6.0, 7.0, 8.0])
+    np.testing.assert_array_equal(emb_fam.valid_responses(y_lists, np.ones(3, dtype=int)), [True, True, True])
+
+    # Scalar responses stack to 1-D float64
+    y_scalar = np.array([0.5, -1.2, 3.0])
+    assert fam.stack_responses(y_scalar).shape == (3,)
+    np.testing.assert_array_equal(fam.valid_responses(y_scalar, np.ones(3, dtype=int)), [True, True, True])
+
+    # Invalid responses (NaN, Inf, wrong length, None, string, bool)
+    y_bad = np.empty(6, dtype=object)
+    y_bad[0] = [1.0, 2.0, 3.0, 4.0]
+    y_bad[1] = [1.0, np.nan, 3.0, 4.0]
+    y_bad[2] = [1.0, 2.0, 3.0]  # wrong dim
+    y_bad[3] = None
+    y_bad[4] = "not a vector"
+    y_bad[5] = [1.0, np.inf, 3.0, 4.0]
+    np.testing.assert_array_equal(
+        emb_fam.valid_responses(y_bad, np.ones(6, dtype=int)),
+        [True, False, False, False, False, False],
+    )
+
+    # Unconfigured family still detects inconsistent shapes across trials
+    y_mixed = np.empty(2, dtype=object)
+    y_mixed[0] = [1.0, 2.0]
+    y_mixed[1] = [1.0, 2.0, 3.0]
+    np.testing.assert_array_equal(fam.valid_responses(y_mixed, np.ones(2, dtype=int)), [True, False])
+
+    # Invalid constructor arguments
+    with pytest.raises(ValueError, match="min_scale"):
+        TorchDistributionFamily(min_scale=0.0)
+    with pytest.raises(ValueError, match="min_scale"):
+        TorchDistributionFamily(min_scale=-0.1)
+    with pytest.raises(ValueError, match="min_scale"):
+        TorchDistributionFamily(min_scale=True)
+    with pytest.raises(ValueError, match="event_shape"):
+        TorchDistributionFamily(event_shape=(0,))
+    with pytest.raises(ValueError, match="event_shape"):
+        TorchDistributionFamily(event_shape=(True,))
+    with pytest.raises(ValueError, match="is_discrete"):
+        TorchDistributionFamily(is_discrete="no")  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(

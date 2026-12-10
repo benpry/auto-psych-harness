@@ -69,6 +69,15 @@ def test_assess_trusts_only_converged_finite_fits():
     assert assess(-10.0, False, "did not converge", ok) == (False, "did not converge", "did not converge")
 
 
+def test_assess_allows_positive_log_density_for_continuous_families():
+    pos = np.array([1.5, 3.2, -0.4])
+    assert not assess(5.0, True, "", pos, is_discrete=True)[0]
+    assert assess(5.0, True, "", pos, is_discrete=False) == (True, "", "")
+    assert not assess(float("inf"), True, "", pos, is_discrete=False)[0]
+    assert not assess(5.0, True, "", np.array([1.5, np.nan]), is_discrete=False)[0]
+    assert not assess(5.0, False, "stalled", pos, is_discrete=False)[0]
+
+
 def test_fit_results_round_trip_through_json():
     fit = FitResult(params={"beta": 1.5}, draws={"beta": [1.4, 1.6]}, train_loglik=-3.0, heldout_pointwise=np.array([-0.1, -0.2]),
                     heldout_groups=np.array(["a", "b"], dtype=object), converged=True, trusted=True, reason="",
