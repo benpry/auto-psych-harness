@@ -138,19 +138,22 @@ def _existing_run(run_dir: Path | None, config: Path | None) -> Path | None:
 
 
 def _summary(target: Path) -> dict:
-    """What ``status`` and ``report`` show, read from the run directory only."""
+    """What ``status`` and ``report`` show, read from the run directory only. A run from
+    before selection rules existed has none in its config: it selected with ``best``."""
     manifest = read_json(target / "run.json")
     zoo = Zoo(target / "zoo")
     fits, complexities = zoo.fits(), zoo.complexities()
     ranking = rank(fits, complexities) if fits else []
     cfg = manifest["config"]
     final = target / "final"
+    rule = cfg.get("selection_rule", "best")
     return {
         "manifest": manifest,
         "rounds": f"{len(list((target / 'rounds').glob('round_*/round_complete.json')))}/{cfg['rounds']}",
         "ranking": ranking,
         "complexities": complexities,
-        "leader": (select_winner(ranking, rule=cfg["selection_rule"], parsimony_k=cfg["parsimony_k"]).entry_id
+        "rule": rule,
+        "leader": (select_winner(ranking, rule=rule, parsimony_k=cfg.get("parsimony_k", 1.0)).entry_id
                    if ranking else None),
         "lockbox": read_json(final / "lockbox.json") if (final / "lockbox.json").exists() else None,
         "spend": SpendTracker(target).summary(),
@@ -173,7 +176,7 @@ def status(run_dir: Path | None = None, config: Path | None = None) -> int:
     m, spend = s["manifest"], s["spend"]
     print(f"run: {target} ({m['label']}; task {m['task']})")
     print(f"rounds complete: {s['rounds']}")
-    print(f"zoo: {len(s['ranking'])} entries; leader: {s['leader']} ({m['config']['selection_rule']} rule)")
+    print(f"zoo: {len(s['ranking'])} entries; leader: {s['leader']} ({s['rule']} rule)")
     print(f"spend: ${spend['total_cost_usd']:.4f} over {spend['n_calls']} calls "
           f"(budget: {m['config']['budget_usd']})")
     print(f"lockbox scored: {'yes' if s['lockbox'] is not None else 'no'}")
@@ -203,7 +206,7 @@ def report(run_dir: Path | None = None, config: Path | None = None) -> int:
         f"- Code commit: `{m['code_commit']}`; config hash: `{m['config_hash']}`",
         f"- Split sizes (groups): {m['split_sizes']}",
         f"- Rounds complete: {s['rounds']}",
-        f"- Leader ({m['config']['selection_rule']} rule): `{s['leader']}`", "",
+        f"- Leader ({s['rule']} rule): `{s['leader']}`", "",
         "## Zoo (hidden split)", "",
         "| entry | score | gap | gap SE | n_params | ast_nodes | hand_set_numbers |",
         "|---|---:|---:|---:|---:|---:|---:|",
