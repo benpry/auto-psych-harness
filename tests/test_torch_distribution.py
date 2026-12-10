@@ -721,3 +721,99 @@ def test_prompt_states_the_runs_discreteness_and_min_scale():
     assert "This run is discrete" in discrete and "continuous" not in discrete.split("This run is discrete")[1].split("\n\n")[0]
     unbounded = get_contract("torch_distribution", is_discrete=False, allow_unbounded_density=True).prompt_fragment(generic)
     assert "This run is continuous" in unbounded and "no minimum scale" in unbounded
+
+
+# -- max_dist_elements: the element cap as a contract option ----------------
+
+
+def test_max_dist_elements_is_a_validated_contract_option():
+    assert get_contract("torch_distribution", is_discrete=True).max_dist_elements == 2**22
+    assert get_contract("torch_distribution", is_discrete=True, max_dist_elements=2**24).max_dist_elements == 2**24
+    for bad in (0, -1, True, False, 1.5, float(2**23), "4194304", None):
+        with pytest.raises(ValueError, match="max_dist_elements must be a positive integer"):
+            get_contract("torch_distribution", is_discrete=True, max_dist_elements=bad)
+
+
+_EMBEDDING_SRC = '''"""Isotropic Normal embeddings around mu."""
+import torch
+import torch.distributions as D
+
+PARAMS = {"mu": (-1.0, 1.0)}
+
+def predict(params, context):
+    n = len(context["x"])
+    loc = params["mu"].expand(n, 8)
+    return D.Independent(D.Normal(loc, torch.ones(n, 8, dtype=torch.float64)), 1)
+'''
+
+
+def _embedding_data(n: int = 10) -> ModelData:
+    return ModelData({"x": np.zeros(n)}, np.zeros((n, 8)), np.array(["g"] * n, dtype=object))
+
+
+def test_validate_caps_a_reply_at_the_contracts_max_dist_elements(write_model):
+    """Ten trials of 8-D responses span 80 elements: a cap of 80 admits them, 79 does not."""
+    path, data, fam = write_model(_EMBEDDING_SRC, "emb.py"), _embedding_data(), TorchDistributionFamily(event_shape=(8,))
+    get_contract("torch_distribution", is_discrete=False, min_scale=0.05, max_dist_elements=80).validate(path, data, fam)
+    with pytest.raises(ContractViolation, match="more than 79 elements"):
+        get_contract("torch_distribution", is_discrete=False, min_scale=0.05, max_dist_elements=79).validate(
+            path, data, fam)
+
+
+def test_check_model_deserializes_under_the_contracts_max_dist_elements(write_model, monkeypatch):
+    import auto_psych_harness.contracts.torch_distribution as td
+    from auto_psych_harness.fitting import get_fitter
+
+    caps = []
+    real = td.deserialize_distributions
+
+    def spy(*args, **kwargs):
+        caps.append(kwargs.get("max_elements"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(td, "deserialize_distributions", spy)
+    contract = get_contract("torch_distribution", is_discrete=False, min_scale=0.05, max_dist_elements=80)
+    contract.check_model(write_model(_EMBEDDING_SRC, "emb.py"), _embedding_data(),
+                         TorchDistributionFamily(event_shape=(8,)), get_fitter("torch_mle", n_starts=1))
+    assert caps and set(caps) == {80}
+
+
+def _splits(n_visible: int, n_hidden: int, n_lockbox: int, event: tuple[int, ...] = ()) -> dict[str, ModelData]:
+    def part(n):
+        return ModelData(None, np.zeros((n, *event)), np.array(["g"] * n, dtype=object))
+    return {"visible": part(n_visible), "hidden": part(n_hidden), "lockbox": part(n_lockbox)}
+
+
+@pytest.mark.parametrize("family, data, n_draws, need", [
+    # 768-D embeddings: 2**22 // 768 = 5461 visible trials fit, 5462 do not.
+    (TorchDistributionFamily(event_shape=(768,)), _splits(5462, 10, 10), 1, 5462 * 768),
+    # Phase 2 predicts one split per job; the hidden split is the largest here.
+    (TorchDistributionFamily(event_shape=(768,)), _splits(10, 6000, 10), 1, 6000 * 768),
+    (TorchDistributionFamily(event_shape=(768,)), _splits(10, 10, 5462), 1, 5462 * 768),
+    # Every draw is one spec, so the draws multiply the footprint.
+    (TorchDistributionFamily(), _splits(2**21 + 1, 10, 10), 2, 2 * (2**21 + 1)),
+    # Without a declared event_shape, the responses' shape sets it.
+    (TorchDistributionFamily(), _splits(10, 10, 2**18 + 1, event=(4, 4)), 1, 16 * (2**18 + 1)),
+])
+def test_a_run_whose_smallest_reply_exceeds_max_dist_elements_is_a_task_error(family, data, n_draws, need):
+    from auto_psych_harness.errors import TaskError
+
+    contract = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
+    with pytest.raises(TaskError, match=rf"max_dist_elements: {need}\b"):
+        contract.check_dist_elements(family, data, n_draws)
+    get_contract("torch_distribution", is_discrete=False, min_scale=0.05,
+                 max_dist_elements=need).check_dist_elements(family, data, n_draws)
+
+
+def test_the_max_dist_elements_hint_adds_to_the_runs_options_rather_than_replacing_them():
+    """A hint spelled as a whole ``contract:`` mapping drops ``is_discrete`` and
+    ``min_scale``, which a torch run must state, so pasting it fails validation."""
+    from auto_psych_harness.errors import TaskError
+
+    contract = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
+    data = _splits(5462, 10, 10)
+    with pytest.raises(TaskError) as info:
+        contract.check_dist_elements(TorchDistributionFamily(event_shape=(768,)), data, 1)
+    message = str(info.value)
+    assert "{name: torch_distribution" not in message
+    assert f"add max_dist_elements: {5462 * 768} (or more) to the run's contract options" in message

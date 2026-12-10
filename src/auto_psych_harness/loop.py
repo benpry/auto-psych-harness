@@ -256,6 +256,8 @@ class Run:
                                      rows[s][self.task.group_column].astype(str).to_numpy(dtype=object))
                         for s in self.steps}}
         self._check_responses(rows)
+        if hasattr(self.contract, "check_dist_elements"):  # torch_distribution: TaskError if no reply could fit
+            self.contract.check_dist_elements(self.family, self.data, self.predictive_draws)
         manifest_path = self.dir / "run.json"
         current_commit = code_commit()
         if manifest_path.exists():

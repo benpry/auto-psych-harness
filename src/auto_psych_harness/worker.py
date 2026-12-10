@@ -503,15 +503,15 @@ def _held_out_distributions(
     expected_event_shape: tuple[int, ...],
     expected_is_discrete: bool,
     min_scale: float | None,
+    max_elements: int,
 ) -> dict[str, list[tuple[np.ndarray, list[Any]]]] | str:
     """Phase 2 for ``torch_distribution``: reveal steps one at a time,
     deserialize and validate each step's allowlisted distributions (exactly
     one spec per draw, shapes, ``min_scale``, discrete/continuous
     consistency) in the harness before revealing the next step. The
-    distributions of all steps together may span at most
-    ``MAX_DIST_ELEMENTS`` broadcast elements."""
+    distributions of all steps together may span at most ``max_elements``
+    (the contract's ``max_dist_elements``) broadcast elements."""
     from auto_psych_harness.contracts.torch_distribution import (
-        MAX_DIST_ELEMENTS,
         deserialize_distributions,
         spec_elements,
     )
@@ -556,7 +556,7 @@ def _held_out_distributions(
                     expected_event_shape=expected_event,
                     min_scale=min_scale,
                     expected_is_discrete=expected_is_discrete,
-                    max_elements=MAX_DIST_ELEMENTS - kept_elements,
+                    max_elements=max_elements - kept_elements,
                 )
             except ContractViolation as exc:
                 return f"phase 2, {split} step {t}: {exc}"
@@ -874,6 +874,7 @@ def run_job(
                     expected_event_shape=expected_event_shape,
                     min_scale=eff_min_scale,
                     expected_is_discrete=contract_obj.run_is_discrete(family),
+                    max_elements=contract_obj.max_dist_elements,
                 )
                 train_loglik = float(np.sum(log_posterior_predictive_torch(visible_dists, y_vis)))
             except ContractViolation as exc:
@@ -889,6 +890,7 @@ def run_job(
                 expected_event_shape=expected_event_shape,
                 expected_is_discrete=is_discrete,
                 min_scale=eff_min_scale,
+                max_elements=contract_obj.max_dist_elements,
             )
             if isinstance(held_out_dists, str):
                 return _failure(HELD_OUT_FAILURE, held_out_dists, "HeldOutFailure")

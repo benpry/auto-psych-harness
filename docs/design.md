@@ -232,9 +232,10 @@ file return a `torch.distributions.Distribution` from `predict(params, context)`
 maps each name in `PARAMS` to a scalar `float64` PyTorch tensor. Its options, all recorded in
 `run.json`: `is_discrete` (required) fixes the run's discreteness, so every model returns a pmf
 or every model a density and the two never rank in one zoo; a continuous run also needs
-`min_scale: float > 0` or an explicit `allow_unbounded_density: true`. A task family that
-declares the opposite `is_discrete` is a `TaskError` when the run opens, before `run.json` is
-written. The agent prompt states the run's discreteness and its `min_scale`.
+`min_scale: float > 0` or an explicit `allow_unbounded_density: true`; `max_dist_elements`
+(a positive integer, default 2^22) caps the broadcast size of one reply (below). A task family
+that declares the opposite `is_discrete` is a `TaskError` when the run opens, before `run.json`
+is written. The agent prompt states the run's discreteness and its `min_scale`.
 
 Only exact allowlisted classes (`type(dist) is cls`, never `isinstance`, so custom subclasses
 cannot forge `.log_prob()`) are accepted: `Normal`, `Categorical`, `Poisson`, `NegativeBinomial`,
@@ -250,14 +251,35 @@ Distributions cross the worker boundary as a compact JSON schema tree (nesting d
 rank ≤ 8) plus one contiguous little-endian `float64` buffer (zero pickle). Before constructing
 anything, the harness computes every spec's batch and event shapes from its tensor shapes as
 PyTorch would broadcast them, rejects any mismatch with the expected shapes, and caps the
-broadcast size of one reply's distributions at `MAX_DIST_ELEMENTS` (2^22; phase 2 caps all its
-steps together, since it keeps them until scoring), so a small payload
-cannot exhaust harness memory. It then reconstructs genuine PyTorch distributions with
+broadcast size of one reply's distributions at the contract's `max_dist_elements` (default
+`MAX_DIST_ELEMENTS`, 2^22; phase 2 caps all its steps together, since it keeps them until
+scoring), so a small payload cannot exhaust harness memory. `validate`, `check_model` and both
+worker phases apply the same cap. It then reconstructs genuine PyTorch distributions with
 `validate_args=True`, enforces `min_scale` on every `Normal` scale (the larger of the contract's
 and the family's), enforces the run's `is_discrete`, and evaluates `dist.log_prob(y)` itself.
 `validate` and `check_model` round-trip through the same `validate_args=True` wire
 serializer/reconstructor and verify finite `log_prob` and finite autograd gradients at the
 midpoint and random draws.
+
+*Sizing `max_dist_elements`.* No allowlisted distribution with batch shape `(n,)` and event
+shape `E` spans fewer than `n × prod(E)` elements, and a reply holds one distribution per
+predictive draw (S, 1 for `torch_mle`). So the smallest reply spans `S × n × prod(E)`, with `n`
+the visible trials for phase 1 and a held-out split's trials for phase 2 (each phase-2 job
+predicts one split, the hidden or the lockbox). When the run opens, `check_dist_elements` takes
+the largest of these and, if it exceeds the cap, raises a `TaskError` that names the value to
+set, before `run.json` is written; otherwise every model, seeds included, would be rejected one
+by one. The default fits about 5,400 trials of 768-dimensional embeddings (2^22 / 768 ≈ 5,461).
+Each element is a `float64` (8 bytes), so a cap of N costs about 8N bytes per broadcast
+parameter tensor (32 MiB at 2^22; a `Normal` has two), and `log_prob`'s temporaries are a few
+times that (2^25 elements once peaked near 1.3 GB, about 40 bytes per element). For example,
+20,000 trials of 768-dimensional embeddings need `max_dist_elements: 15360000`: about 117 MiB
+per tensor and, at 40 bytes per element, about 0.6 GB at peak. The worker's byte cap on a
+reply's buffer (`dist_binary_cap`: at least 64 MiB, 4,096 floats per trial, at most 512 MiB)
+still applies to the phase-1 reply and to each phase-2 step, whatever the cap. With full-size
+`loc` and `scale`, a 768-dimensional `Normal` reply tops out near 43,690 / S trials for S draws
+(about 43,000 for an MLE fitter, about 218 at S = 200); a shared, broadcast `scale` doubles
+that. The run-open check does not cover this byte cap: broadcasting lets a reply's buffer be
+far smaller than its elements, so no useful lower bound exists.
 
 *Open issue (embeddings):* continuous models of RefBank message embeddings are wanted, but exact
 repeats break their scores. In the `refbank_embeddings` fixture 65% of trials repeat an earlier
@@ -346,6 +368,8 @@ run_dir: runs/toy           # relative paths resolve against the config file's d
 task: task.py               # a Python file that defines TASK
 contract: predictive        # or {name: predictive, ...options}, e.g.
                             # {name: torch_distribution, is_discrete: false, min_scale: 0.05}
+                            # torch_distribution also takes max_dist_elements (default 4194304 = 2^22):
+                            # the broadcast elements one reply may span, 8 bytes each (see the contract)
 fitter: {name: mle, n_starts: 4}   # other keys are the fitter's options (validated eagerly)
 agent: {backend: stub, model: null, timeout_s: 1800, options: {proposals: {...}}}
 rounds: 2
@@ -485,7 +509,7 @@ shown as `-`, and never rejects the model. A rejection's `reason` reaches agents
 |---|---|---|
 | Model failure | anything after the handshake: an exception, the worker dying, the time limit, a reply over the cap or of the wrong shape, a forged `error`, any phase-2 failure; an unreadable model file; invalid held-out predictions; an untrusted fit; a duplicate; no file; an unfinished evaluation | the candidate is rejected |
 | Infrastructure failure | a worker that fails before `ready` (task code that cannot load included); every seed failing with the same exception type; an agent `limit` or `error` | `InfrastructureError`; the round is not recorded and reruns on resume |
-| Task error | responses invalid for their family and context; data-dependent split errors (missing/varying column, unassigned or unmatched values, empty split) | `TaskError` when the run opens |
+| Task error | responses invalid for their family and context; data-dependent split errors (missing/varying column, unassigned or unmatched values, empty split); a `torch_distribution` run whose smallest reply exceeds `max_dist_elements` | `TaskError` when the run opens |
 
 Seeds pass the same gates as candidates (model file, contract, trusted fit, duplicate) except
 the hand-set-numbers gate, which applies only to agents' candidates and repairs: seeds are

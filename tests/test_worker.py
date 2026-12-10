@@ -1081,3 +1081,96 @@ def predict(params, context):
     )
     assert res["status"] == "model_failure" and res["reason"] == HELD_OUT_FAILURE, res
     assert "elements" in res["detail"]
+
+
+_SKIP_CHILD_ELEMENT_CAP = '''
+import auto_psych_harness.contracts.torch_distribution as td
+
+_real_deserialize = td.deserialize_distributions
+td.deserialize_distributions = lambda specs, raw, **kwargs: _real_deserialize(
+    specs, raw, **{**kwargs, "max_elements": 2**62})
+'''
+
+
+def _normal_job(write_model, name, cap, n_vis, hid_steps, preamble=""):
+    """A torch_distribution job whose model predicts a scalar Normal per trial,
+    under ``max_dist_elements=cap``."""
+    src = f'''"""A Normal per trial."""
+import torch
+import torch.distributions as D
+{preamble}
+PARAMS = {{"mu": (-1.0, 1.0)}}
+
+def predict(params, context):
+    n = len(context["x"])
+    return D.Normal(params["mu"].expand(n), torch.ones(n, dtype=torch.float64))
+'''
+    vis = ModelData({"x": np.zeros(n_vis)}, np.zeros(n_vis), np.array([f"g{i % 4}" for i in range(n_vis)], dtype=object))
+    return FitJob(
+        model_path=str(write_model(src, name)),
+        contract="torch_distribution",
+        contract_options={"is_discrete": False, "min_scale": 0.05, "max_dist_elements": cap},
+        family="torch_distribution",
+        fitter="torch_mle",
+        fitter_options={"n_starts": 1},
+        seed=0,
+        train=vis,
+        predict={"hidden": hid_steps},
+    )
+
+
+@pytest.mark.parametrize("cap", [19, 20])
+def test_max_dist_elements_sets_the_harness_cap_on_the_visible_reply(write_model, cap):
+    """The model lifts the child's cap, so the harness's phase-1 check decides:
+    20 visible trials fit a cap of 20, not 19."""
+    hid = [Step({"x": np.zeros(6)}, 6, np.arange(6))]
+    res = run_job(_normal_job(write_model, f"vis_{cap}.py", cap, 20, hid, _SKIP_CHILD_ELEMENT_CAP), sandbox=True)
+    if cap == 20:
+        assert res["status"] == "ok", res
+    else:
+        assert res["status"] == "model_failure", res
+        assert res["reason"].startswith("its predictions for the visible trials are invalid"), res
+        assert "more than 19 elements" in res["detail"]
+
+
+@pytest.mark.parametrize("cap", [17, 18])
+def test_max_dist_elements_sets_the_phase2_cap_on_all_steps_together(write_model, cap):
+    """Three held-out steps of six trials keep 18 elements: they fit a cap of 18, not 17."""
+    hid = [Step({"x": np.zeros(6)}, 6, np.arange(t * 6, (t + 1) * 6)) for t in range(3)]
+    res = run_job(_normal_job(write_model, f"hid_{cap}.py", cap, 4, hid), sandbox=True)
+    if cap == 18:
+        assert res["status"] == "ok", res
+    else:
+        assert res["status"] == "model_failure" and res["reason"] == HELD_OUT_FAILURE, res
+        # The third step is refused: the first two kept 12 of the 17 elements.
+        assert "hidden step 2: the distributions broadcast to more than 5 elements" in res["detail"]
+
+
+def test_a_max_dist_elements_above_the_default_admits_a_reply_past_2_to_the_22(write_model):
+    """Every cap on the path (the child's validate and fit, the harness's phase 1
+    and phase 2) takes the option: one visible reply and one held-out reply each
+    span 4096 * 1025 > 2**22 elements (many trials, so the byte cap allows them)."""
+    n, d = 4096, 1025
+    src = f'''"""Isotropic Normal over wide responses."""
+import torch
+import torch.distributions as D
+
+PARAMS = {{"mu": (-1.0, 1.0)}}
+
+def predict(params, context):
+    n = len(context["x"])
+    return D.Independent(D.Normal(params["mu"].expand(n, {d}), torch.ones(n, {d}, dtype=torch.float64)), 1)
+'''
+    vis = ModelData({"x": np.zeros(n)}, np.zeros((n, d)), np.array([f"g{i % 4}" for i in range(n)], dtype=object))
+    res = run_job(FitJob(
+        model_path=str(write_model(src, "wide.py")),
+        contract="torch_distribution",
+        contract_options={"is_discrete": False, "min_scale": 0.05, "max_dist_elements": n * d},
+        family="torch_distribution",
+        fitter="torch_mle",
+        fitter_options={"n_starts": 1},
+        seed=0,
+        train=vis,
+        predict={"hidden": [Step({"x": np.zeros(n)}, n, np.arange(n))]},
+    ), sandbox=True)
+    assert res["status"] == "ok", res

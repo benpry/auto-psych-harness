@@ -513,3 +513,28 @@ def test_the_critic_needs_the_predictive_contract(tmp_path):
         pytest.skip("torch is not installed")
     with pytest.raises(ValueError, match="critic.*predictive"):
         load_config(write(tmp_path, **raw))
+
+
+@pytest.mark.parametrize("value", [0, -5, True, 2.5, "big"])
+def test_a_bad_max_dist_elements_is_refused_when_the_config_loads(tmp_path, value):
+    contract = {"name": "torch_distribution", "is_discrete": True, "max_dist_elements": value}
+    with pytest.raises(ValueError, match="invalid options for contract.*max_dist_elements must be a positive integer"):
+        load_config(write(tmp_path, contract=contract, fitter={"name": "torch_mle"}))
+
+
+def test_a_refbank_embeddings_config_preserves_its_config_hash(tmp_path):
+    """Pinned before max_dist_elements existed: a config that leaves the
+    option at its default keeps its hash."""
+    raw = {
+        "schema_version": 1, "label": "exploratory", "run_dir": "run_refbank_emb", "task": "task.py",
+        "contract": {"name": "torch_distribution", "is_discrete": False, "min_scale": 0.05},
+        "fitter": {"name": "torch_mle", "n_starts": 2},
+        "agent": {"backend": "stub", "options": {"proposals": {"round_001/slot_0": "proposals/mixture_history.py"}}},
+        "rounds": 1, "slots": 3,
+        "split": {"strategy": "hash", "stratify_by": "corpus", "visible": 0.6, "hidden": 0.2, "lockbox": 0.2,
+                  "seed": 1, "lockbox_seed": 0},
+        "sandbox": True,
+    }
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    assert load_config(path).config_hash == "7bfffdcc84d36b21e490232d72b539d1e8002a6e91cea6d295243ec62934d498"
