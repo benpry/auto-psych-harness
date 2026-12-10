@@ -41,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -876,7 +877,16 @@ def remove_private_home(agent_dir: Path) -> None:
 
 
 def check_sandbox() -> SandboxCheck:
-    """Probe the current host's OS sandbox (read block, write block, network block)."""
+    """Probe the current host's OS sandbox (read block, write block, network block).
+
+    The probe worker gets a readable directory (``ro_dir``) holding a file it must read and a
+    blocked subdirectory it must not, so ``blocked_paths`` masking inside a readable path is
+    exercised (``--tmpfs`` over ``--ro-bind`` on Linux, ``deny`` after ``allow`` on macOS). It
+    must also fail to read an unlisted file, to write into ``ro_dir`` or the venv
+    (``sys.prefix``, which it can read), and to connect out. No write target is an unlisted path
+    under ``/tmp``: on Linux ``bwrap`` binds ``workdir`` over ``/tmp``, so such a path is writable
+    there (the write lands in ``workdir``) and would fail the probe falsely.
+    """
     if sys.platform == "linux":
         mechanism = "bwrap"
         if not shutil.which("bwrap"):
@@ -891,26 +901,36 @@ def check_sandbox() -> SandboxCheck:
     with tempfile.TemporaryDirectory(prefix="aph-sandbox-probe-") as tmp:
         root = Path(tmp)
         workdir = root / "work"
-        secret_dir = root / "secret"
+        ro_dir = root / "ro"
+        secret_dir = ro_dir / "secret"
         workdir.mkdir()
-        secret_dir.mkdir()
+        secret_dir.mkdir(parents=True)
+        visible = ro_dir / "visible.txt"
+        visible.write_text("VISIBLE", encoding="utf-8")
         secret = secret_dir / "hidden.txt"
         secret.write_text("SECRET", encoding="utf-8")
-        outside = root / "outside.txt"
+        unlisted = root / "unlisted.txt"
+        unlisted.write_text("UNLISTED", encoding="utf-8")
+        # The venv: readable by workers, writable on the host, outside /tmp, and worth tampering with.
+        venv_file = Path(sys.prefix) / f".aph-sandbox-probe-{uuid.uuid4().hex}"
         probe = (
             "import socket\n"
             "from pathlib import Path\n"
             f"Path({str(workdir / 'ok')!r}).write_text('ok')\n"
-            "try:\n"
-            f"    Path({str(secret)!r}).read_text()\n"
-            "    raise SystemExit('read-not-blocked')\n"
-            "except OSError:\n"
-            "    pass\n"
-            "try:\n"
-            f"    Path({str(outside)!r}).write_text('no')\n"
-            "    raise SystemExit('write-not-blocked')\n"
-            "except OSError:\n"
-            "    pass\n"
+            f"if Path({str(visible)!r}).read_text() != 'VISIBLE':\n"
+            "    raise SystemExit('ro-not-readable')\n"
+            f"for blocked in ({str(secret)!r}, {str(unlisted)!r}):\n"
+            "    try:\n"
+            "        Path(blocked).read_text()\n"
+            "        raise SystemExit('read-not-blocked')\n"
+            "    except OSError:\n"
+            "        pass\n"
+            f"for target in ({str(ro_dir / 'outside.txt')!r}, {str(venv_file)!r}):\n"
+            "    try:\n"
+            "        Path(target).write_text('no')\n"
+            "        raise SystemExit('write-not-blocked')\n"
+            "    except OSError:\n"
+            "        pass\n"
             "try:\n"
             "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
             "    s.settimeout(2)\n"
@@ -924,12 +944,15 @@ def check_sandbox() -> SandboxCheck:
             cmd, env = wrap_worker_command(
                 [sys.executable, "-c", probe],
                 workdir=workdir,
+                readable_paths=[ro_dir],
                 blocked_paths=[secret_dir],
                 env=os.environ,
             )
             res = subprocess.run(cmd, env=env, cwd=workdir, capture_output=True, text=True, timeout=30)
         except Exception as exc:  # noqa: BLE001
             return SandboxCheck(sys.platform, mechanism, False, f"probe error: {exc}")
+        finally:
+            venv_file.unlink(missing_ok=True)  # only there if the sandbox let the probe write it
         if res.returncode != 0 or "SANDBOX-OK" not in res.stdout:
             return SandboxCheck(
                 sys.platform,
