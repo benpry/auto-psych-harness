@@ -1,4 +1,4 @@
-"""RefBank listener choice: which option a matcher selects, given the messages.
+"""RefBank tasks: listener choice, and the describer's message length.
 
 ``ListenerTask(data_dir)`` reads a local RefBank export with
 ``refbank_data.load_listener_trials``: one row per listener choice, grouped
@@ -15,9 +15,18 @@ The context (:meth:`ListenerTask.context`) is a dict of per-trial lists:
 game's earlier trials, oldest first, each ``{"trial_num", "rep_num",
 "target", "messages", "choices": [{"player_id", "choice_id"}, ...]}``.
 
+``MessageLengthTask(data_dir)`` reads ``refbank_data.load_message_lengths``:
+one row per trial, grouped by ``game_id`` and ordered by ``trial_num``. The
+response is ``message_length``, the describer's word count
+(``negative_binomial``). Its context holds no text: ``game_id``,
+``trial_num``, ``rep_num``, ``n_options`` (the option set's size),
+``target``, and ``history``, the game's earlier trials, each
+``{"trial_num", "rep_num", "target", "message_length"}``.
+
 This file and ``refbank_data.py`` are task code, copied for agents to read;
-neither reads data on import. ``description.md`` and ``lenses.md`` are read
-when asked for, in the harness process only.
+neither reads data on import. Each task's ``description_<kind>.md`` and
+``lenses_<kind>.md`` are read when asked for, in the harness process only,
+and its seeds sit in ``seeds/<kind>/<contract>/``.
 """
 
 from __future__ import annotations
@@ -28,7 +37,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from refbank_data import load_listener_trials
+from refbank_data import load_listener_trials, load_message_lengths
 
 HERE = Path(__file__).resolve().parent
 
@@ -66,20 +75,38 @@ def _lenses(path: Path) -> tuple[str, ...]:
     return tuple(lenses)
 
 
-class ListenerTask:
-    name = "refbank_listener"
+class _RefBankTask:
+    """What the RefBank tasks share: a data folder, and files named by ``kind``."""
+
     group_column = "game_id"
-    response_column = "choice_index"
-    response_derived_columns = ("choice_id", "correct")
     order_column = "trial_num"
-    family = "categorical_varying"
+    kind = ""
 
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = Path(data_dir)
 
     @property
     def lenses(self) -> tuple[str, ...]:
-        return _lenses(HERE / "lenses.md")
+        return _lenses(HERE / f"lenses_{self.kind}.md")
+
+    def description(self) -> str:
+        return (HERE / f"description_{self.kind}.md").read_text(encoding="utf-8")
+
+    def seed_models(self, contract: str) -> dict[str, Path]:
+        folder = HERE / "seeds" / self.kind / contract
+        return {p.stem: p for p in sorted(folder.glob("*.py"))} if folder.is_dir() else {}
+
+    def simulate(self, model: Any, params: Any, rng: np.random.Generator) -> pd.DataFrame:
+        """Not yet: the harness does not call it (recovery studies are planned)."""
+        raise NotImplementedError(f"simulate is not implemented for {self.name}")
+
+
+class ListenerTask(_RefBankTask):
+    name = "refbank_listener"
+    kind = "listener"
+    response_column = "choice_index"
+    response_derived_columns = ("choice_id", "correct")
+    family = "categorical_varying"
 
     def load_data(self) -> pd.DataFrame:
         return load_listener_trials(self.data_dir)
@@ -101,13 +128,32 @@ class ListenerTask:
             "history": earlier,
         }
 
-    def description(self) -> str:
-        return (HERE / "description.md").read_text(encoding="utf-8")
 
-    def seed_models(self, contract: str) -> dict[str, Path]:
-        folder = HERE / "seeds" / contract
-        return {p.stem: p for p in sorted(folder.glob("*.py"))} if folder.is_dir() else {}
+class MessageLengthTask(_RefBankTask):
+    name = "refbank_message_length"
+    kind = "length"
+    response_column = "message_length"
+    response_derived_columns = ()
+    family = "negative_binomial"
 
-    def simulate(self, model: Any, params: Any, rng: np.random.Generator) -> pd.DataFrame:
-        """Not yet: the harness does not call it (recovery studies are planned)."""
-        raise NotImplementedError("simulate is not implemented for the RefBank listener task")
+    def load_data(self) -> pd.DataFrame:
+        return load_message_lengths(self.data_dir)
+
+    def context(self, rows: pd.DataFrame, history: pd.DataFrame) -> dict[str, Any]:
+        games: dict[str, tuple[np.ndarray, list[dict[str, Any]]]] = {}
+        for game, past in history.sort_values(["game_id", "trial_num"], kind="stable").groupby("game_id", sort=False):
+            games[str(game)] = (past["trial_num"].to_numpy(int), [
+                {"trial_num": int(t), "rep_num": int(r), "target": str(g), "message_length": int(n)}
+                for t, r, g, n in zip(past["trial_num"], past["rep_num"], past["target"], past["message_length"])])
+        earlier = []
+        for game, num in zip(rows["game_id"].astype(str), rows["trial_num"]):
+            nums, records = games.get(game, (np.zeros(0), []))
+            earlier.append(records[:int(np.searchsorted(nums, num, side="left"))])
+        return {
+            "game_id": rows["game_id"].astype(str).tolist(),
+            "trial_num": rows["trial_num"].to_numpy(int),
+            "rep_num": rows["rep_num"].to_numpy(int),
+            "n_options": rows["option_set"].map(len).to_numpy(int),
+            "target": rows["target"].astype(str).tolist(),
+            "history": earlier,
+        }

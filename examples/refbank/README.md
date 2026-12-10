@@ -4,7 +4,8 @@ This example runs the harness on [RefBank](https://refbank.github.io/). The task
 image a matcher selects, given the describer's free-text messages, the repetition number and
 the game's earlier trials. The task is a probability vector over each trial's options
 (`categorical_varying`). Games are the grouping unit: the harness splits whole games into
-visible, hidden and lockbox, so no game spans two splits.
+visible, hidden and lockbox, so no game spans two splits. A second task predicts the
+describer's message length, a word count (`negative_binomial`).
 
 No RefBank data ship with this repository. You download the tables yourself, with your own
 Redivis access. A synthetic fixture with the same schema (`task/fixture/`) lets you try
@@ -14,16 +15,17 @@ everything first.
 
 ```
 examples/refbank/
-  config.yaml            your data (task/data/), seeds only, stub agent (edit for a real search)
-  config_fixture.yaml    the synthetic fixture, with two stub proposals
+  config.yaml            listener choice on your data (task/data/), seeds only, stub agent
+  config_fixture.yaml    listener choice on the synthetic fixture, with two stub proposals
+  config_length.yaml, config_length_fixture.yaml   the same for message length (seeds only)
   data_gen/make_fixture.py   makes task/fixture/ (outside the task directory, never shown to agents)
   proposals/             the stub proposals used by config_fixture.yaml
   task/                  the task directory (blocked from agents and model workers)
     refbank_data.py      the loader of a local export (task code: agents can read it)
-    refbank_task.py      the listener task (task code)
-    task.py              TASK on task/data/
-    task_fixture.py      TASK on task/fixture/
-    description.md, lenses.md, seeds/predictive/
+    refbank_task.py      the listener and message-length tasks (task code)
+    task.py, task_fixture.py                 listener TASK on task/data/ or task/fixture/
+    task_length.py, task_length_fixture.py   message-length TASK on task/data/ or task/fixture/
+    description_<kind>.md, lenses_<kind>.md, seeds/<kind>/predictive/   (kind: listener, length)
     fixture/             synthetic trials.csv, selections.csv, messages.csv
     data/                your export goes here (gitignored)
 ```
@@ -32,7 +34,7 @@ examples/refbank/
 
 RefBank lives in the Redivis organization `datapages`, in the dataset `refbank`. You need a
 Redivis account with access to it. The loader reads three tables: `trials`, `selections` and
-`messages`. Never commit them.
+`messages` (the message-length task needs only `trials` and `messages`). Never commit them.
 
 **Licence.** The RefBank data are released under CC BY-NC: attribution required,
 non-commercial use only. Check the terms on the Redivis dataset page and cite the datasets you
@@ -90,16 +92,19 @@ The loader needs these columns:
 - `trials`: `trial_id`, `game_id`, `trial_num`, `round_num`, `image_options`, `target_image`,
   and optionally `exclude`;
 - `selections`: `trial_id`, `player_id`, `selected_image`;
-- `messages`: `trial_id`, `role`, `text`, `message_num`.
+- `messages`: `trial_id`, `role`, `text`, `message_num`, and optionally `message_irrelevant`.
 
 It ignores other columns. A missing table or column, a repeated `trial_id`, or a choice
 outside its trial's options stops it with an error that names the file. It never downloads
 anything and needs no token.
 
-**What the loader keeps.** It returns one row per listener choice. It drops choices of excluded
-trials (`exclude` true) and choices recorded as `timed_out` or `unk` (an unrecorded wrong
-choice). Its trial table uses the codebook's names: `rep_num`, `option_set`, `target`,
-`choice_id`. The models' context is described in `task/description.md`.
+**What the loader keeps.** For the listener task it returns one row per listener choice. It
+drops choices of excluded trials (`exclude` true) and choices recorded as `timed_out` or `unk`
+(an unrecorded wrong choice). For the message-length task it returns one row per trial: the
+number of whitespace-separated words in the describer's messages, leaving out those marked
+`message_irrelevant`. It drops excluded trials and trials with no such message. Its tables use
+the codebook's names: `rep_num`, `option_set`, `target`, `choice_id`. Each task's context is
+described in `task/description_<kind>.md`.
 
 ## 3. Check, then run
 
@@ -112,6 +117,7 @@ uv run auto-psych-harness report --config examples/refbank/config_fixture.yaml
 # your data
 uv run auto-psych-harness check --config examples/refbank/config.yaml
 uv run auto-psych-harness run --config examples/refbank/config.yaml              # seeds only; writes runs/listener
+# message length: config_length_fixture.yaml and config_length.yaml, the same way
 ```
 
 `check` loads the data, checks the splits and fits every seed in the sandbox. It writes
@@ -124,7 +130,7 @@ unless you opt in (`allow_agent_network_on_macos`).
 
 ## Seeds
 
-All three seeds are in `task/seeds/predictive/`, with their sources cited in their docstrings.
+The seeds cite their sources in their docstrings. Listener choice (`task/seeds/listener/predictive/`):
 
 - `chance`: uniform over the options. No parameters.
 - `accuracy_by_rep`: the target's log-odds grow linearly in `log(rep_num)`, and the remaining
@@ -133,6 +139,12 @@ All three seeds are in `task/seeds/predictive/`, with their sources cited in the
 - `lexical_entrainment`: options whose earlier descriptions in the game share content words with
   the current description get more weight. It does not read the target. Based on conceptual
   pacts (Brennan & Clark 1996).
+
+Message length (`task/seeds/length/predictive/`):
+
+- `constant_length`: one expected word count for every trial.
+- `rep_decay`: the expected count is a power law of `rep_num`, so descriptions shorten across
+  repetitions (Krauss & Weinheimer 1964; Clark & Wilkes-Gibbs 1986; Hawkins, Frank & Goodman 2020).
 
 ## Known limits
 

@@ -19,16 +19,17 @@ error.
   joined by ``;``, or a list), ``target_image`` (codebook ``target``), and
   optionally ``exclude``;
 - ``messages``: ``trial_id``, ``role`` (``describer`` or ``matcher``),
-  ``text``, ``message_num`` (codebook ``message_number``).
+  ``text``, ``message_num`` (codebook ``message_number``), and optionally
+  ``message_irrelevant``.
 
 Each table is read from ``<name>.csv`` or ``<name>.parquet`` (Parquet needs
-``pyarrow``). Other columns are ignored. Missing tables or columns, a
+``pyarrow``: ``uv sync --extra parquet``). Other columns are ignored. Missing tables or columns, a
 duplicated ``trial_id``, or a choice outside its trial's option set raise
 :class:`RefBankDataError` naming the file and what is wrong.
 
 The trial table this module returns uses the codebook's vocabulary
 (``rep_num``, ``option_set``, ``target``, ``choice_id``); see
-:func:`load_listener_trials`.
+:func:`load_listener_trials` and :func:`load_message_lengths`.
 """
 
 from __future__ import annotations
@@ -83,7 +84,11 @@ def read_table(data_dir: Path, table: str) -> pd.DataFrame:
     if path.suffix == ".csv":
         df = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
     else:
-        df = pd.read_parquet(path)
+        try:
+            df = pd.read_parquet(path)
+        except ImportError as exc:
+            raise RefBankDataError(f"reading {path} needs pyarrow: run `uv sync --extra parquet`, "
+                                   f"or export CSV instead") from exc
     for codebook, export in CODEBOOK_NAMES[table].items():
         if codebook in df.columns and export in df.columns:
             raise RefBankDataError(f"{path} has both {codebook!r} (codebook name) and {export!r} (export name); "
@@ -107,6 +112,34 @@ def _is_true(column: pd.Series) -> pd.Series:
     return column.astype(str).str.strip().str.lower().isin(["true", "t", "1"])
 
 
+def _export_dir(data_dir: Path) -> Path:
+    data_dir = Path(data_dir)
+    if not data_dir.is_dir():
+        raise RefBankDataError(f"no RefBank export at {data_dir}: download the tables from Redivis with your "
+                               f"own token and put them there (see examples/refbank/README.md)")
+    return data_dir
+
+
+def _trials(data_dir: Path) -> pd.DataFrame:
+    """The trials table without excluded trials, ``trial_id`` as strings, checked for repeats."""
+    trials = read_table(data_dir, "trials")
+    trials["trial_id"] = trials["trial_id"].astype(str)
+    duplicated = trials["trial_id"][trials["trial_id"].duplicated()]
+    if len(duplicated):
+        raise RefBankDataError(f"the trials table repeats trial_id {sorted(set(duplicated))[:5]}")
+    if "exclude" in trials.columns:
+        trials = trials[~_is_true(trials["exclude"])]
+    return trials
+
+
+def _messages(data_dir: Path) -> pd.DataFrame:
+    """The messages with text, in ``message_num`` order within each trial."""
+    messages = read_table(data_dir, "messages")
+    messages["trial_id"] = messages["trial_id"].astype(str)
+    messages = messages.dropna(subset=["text"]).assign(message_num=lambda m: m["message_num"].astype(float))
+    return messages.sort_values(["trial_id", "message_num"], kind="stable")
+
+
 def load_listener_trials(data_dir: Path) -> pd.DataFrame:
     """One row per listener choice, for the listener task.
 
@@ -122,24 +155,10 @@ def load_listener_trials(data_dir: Path) -> pd.DataFrame:
     ``choice_index`` (its 0-based index in ``option_set``); ``correct``.
     Sorted by game, trial number and player.
     """
-    data_dir = Path(data_dir)
-    if not data_dir.is_dir():
-        raise RefBankDataError(f"no RefBank export at {data_dir}: download the tables from Redivis with your "
-                               f"own token and put them there (see examples/refbank/README.md)")
-    trials = read_table(data_dir, "trials")
+    data_dir = _export_dir(data_dir)
+    trials, messages = _trials(data_dir), _messages(data_dir)
     selections = read_table(data_dir, "selections")
-    messages = read_table(data_dir, "messages")
-
-    for df in (trials, selections, messages):
-        df["trial_id"] = df["trial_id"].astype(str)
-    duplicated = trials["trial_id"][trials["trial_id"].duplicated()]
-    if len(duplicated):
-        raise RefBankDataError(f"the trials table repeats trial_id {sorted(set(duplicated))[:5]}")
-    if "exclude" in trials.columns:
-        trials = trials[~_is_true(trials["exclude"])]
-
-    messages = messages.dropna(subset=["text"]).assign(message_num=lambda m: m["message_num"].astype(float))
-    messages = messages.sort_values(["trial_id", "message_num"], kind="stable")
+    selections["trial_id"] = selections["trial_id"].astype(str)
     by_trial = {t: [{"role": str(r), "text": str(x)} for r, x in zip(g["role"], g["text"])]
                 for t, g in messages.groupby("trial_id", sort=False)}
 
@@ -167,3 +186,35 @@ def load_listener_trials(data_dir: Path) -> pd.DataFrame:
     })
     out["correct"] = out["choice_id"] == out["target"]
     return out.sort_values(["game_id", "trial_num", "player_id"], kind="stable").reset_index(drop=True)
+
+
+def load_message_lengths(data_dir: Path) -> pd.DataFrame:
+    """One row per trial, for the message-length task; needs no choices table.
+
+    ``message_length`` is the number of whitespace-separated words in the
+    trial's describer messages, leaving out those marked
+    ``message_irrelevant`` (when the column exists), as ``refbankr``'s
+    word counts do. Drops excluded trials and trials with no such message
+    (no transcript to count).
+
+    Columns: ``game_id``, ``trial_id`` (strings); ``trial_num``, ``rep_num``
+    (ints); ``option_set`` (list of image ids); ``target``;
+    ``message_length``. Sorted by game and trial number.
+    """
+    data_dir = _export_dir(data_dir)
+    trials, messages = _trials(data_dir), _messages(data_dir)
+    describer = messages["role"].astype(str).eq("describer")
+    if "message_irrelevant" in messages.columns:
+        describer &= ~_is_true(messages["message_irrelevant"])
+    words = messages[describer].groupby("trial_id")["text"].apply(lambda t: sum(len(str(x).split()) for x in t))
+    trials = trials[trials["trial_id"].isin(words.index)]
+    out = pd.DataFrame({
+        "game_id": trials["game_id"].astype(str),
+        "trial_id": trials["trial_id"],
+        "trial_num": trials["trial_num"].astype(float).astype(int),
+        "rep_num": trials["round_num"].astype(float).astype(int),
+        "option_set": [_option_list(v) for v in trials["image_options"]],
+        "target": trials["target_image"].astype(str),
+        "message_length": words.loc[trials["trial_id"]].to_numpy(int),
+    })
+    return out.sort_values(["game_id", "trial_num"], kind="stable").reset_index(drop=True)

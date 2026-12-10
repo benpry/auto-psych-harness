@@ -639,7 +639,7 @@ modeled response, with `game_id` groups and trial order within a game; each cont
 game's earlier trials. `refbank_listener` predicts the index of `choice_id` in `option_set`
 (`categorical_varying`, one row per listener choice; `choice_id` and `correct` are
 response-derived; `timed_out` and `unk` choices and excluded trials are dropped in
-`load_data`). *Planned:* `refbank_message_length` predicts message length (`poisson` or
-`negative_binomial`) without the current trial's message or choice.
+`load_data`). `refbank_message_length` predicts the describer's word count per trial
+(`negative_binomial`) without the current trial's messages or choices.
 `tests/tasks/refbank_mini` is an older synthetic stand-in. `tests/tasks/refbank_embeddings` is
 a Hawkins-2020-style utterance-embedding stand-in for the `torch_distribution` contract.
