@@ -321,6 +321,141 @@ def test_min_scale_enforced_on_mvn_lowrank_and_other_continuous_families():
             deserialize_distribution(s, r, expected_batch=n, expected_event_shape=(), min_scale=0.05)
 
 
+@pytest.mark.parametrize(
+    "name, dist_factory",
+    [
+        ("Uniform_narrow", lambda n: D.Uniform(torch.zeros(n, dtype=torch.float64), torch.full((n,), 1e-8, dtype=torch.float64))),
+        ("Exponential_huge_rate", lambda n: D.Exponential(torch.full((n,), 1e8, dtype=torch.float64))),
+        ("Gamma_narrow", lambda n: D.Gamma(torch.full((n,), 100.0, dtype=torch.float64), torch.full((n,), 1e6, dtype=torch.float64))),
+        ("Beta_narrow", lambda n: D.Beta(torch.full((n,), 1e6, dtype=torch.float64), torch.full((n,), 1e6, dtype=torch.float64))),
+        ("Dirichlet_narrow", lambda n: D.Dirichlet(torch.full((n, 3), 1e8, dtype=torch.float64))),
+        ("LogNormal_tiny_loc", lambda n: D.LogNormal(torch.full((n,), -20.0, dtype=torch.float64), torch.full((n,), 0.05, dtype=torch.float64))),
+    ],
+)
+def test_min_scale_blocks_all_continuous_bypasses_directly_and_in_mixture(name, dist_factory):
+    n = 3
+    dist = dist_factory(n)
+    spec, raw = serialize_distribution(dist)
+    with pytest.raises(ContractViolation, match="min_scale"):
+        deserialize_distribution(spec, raw, expected_batch=n, expected_event_shape=tuple(dist.event_shape), min_scale=0.05)
+
+    # Also blocked inside MixtureSameFamily (second component is wide, first is the bypass)
+    if name == "Dirichlet_narrow":
+        conc = torch.stack([
+            torch.full((n, 3), 1e8, dtype=torch.float64),
+            torch.full((n, 3), 2.0, dtype=torch.float64),
+        ], dim=1)
+        comp = D.Dirichlet(conc)
+    elif name == "Uniform_narrow":
+        comp = D.Uniform(
+            torch.zeros(n, 2, dtype=torch.float64),
+            torch.stack([torch.full((n,), 1e-8, dtype=torch.float64), torch.ones(n, dtype=torch.float64)], dim=1),
+        )
+    elif name == "Exponential_huge_rate":
+        comp = D.Exponential(
+            torch.stack([torch.full((n,), 1e8, dtype=torch.float64), torch.ones(n, dtype=torch.float64)], dim=1)
+        )
+    elif name == "Gamma_narrow":
+        comp = D.Gamma(
+            torch.stack([torch.full((n,), 100.0, dtype=torch.float64), torch.full((n,), 2.0, dtype=torch.float64)], dim=1),
+            torch.stack([torch.full((n,), 1e6, dtype=torch.float64), torch.ones(n, dtype=torch.float64)], dim=1),
+        )
+    elif name == "Beta_narrow":
+        comp = D.Beta(
+            torch.stack([torch.full((n,), 1e6, dtype=torch.float64), torch.full((n,), 2.0, dtype=torch.float64)], dim=1),
+            torch.stack([torch.full((n,), 1e6, dtype=torch.float64), torch.full((n,), 2.0, dtype=torch.float64)], dim=1),
+        )
+    else:  # LogNormal_tiny_loc
+        comp = D.LogNormal(
+            torch.stack([torch.full((n,), -20.0, dtype=torch.float64), torch.zeros(n, dtype=torch.float64)], dim=1),
+            torch.stack([torch.full((n,), 0.05, dtype=torch.float64), torch.ones(n, dtype=torch.float64)], dim=1),
+        )
+    mix = D.MixtureSameFamily(D.Categorical(logits=torch.zeros(n, 2, dtype=torch.float64)), comp)
+    spec_m, raw_m = serialize_distribution(mix)
+    with pytest.raises(ContractViolation, match="min_scale"):
+        deserialize_distribution(spec_m, raw_m, expected_batch=n, expected_event_shape=tuple(mix.event_shape), min_scale=0.05)
+
+
+def test_family_is_discrete_parity_enforced_in_validate_and_deserialize(write_model):
+    # Generic family has is_discrete=None (allows either); explicit True/False is strictly enforced
+    assert get_family("torch_distribution").is_discrete is None
+
+    n = 4
+    norm = D.Normal(torch.zeros(n, dtype=torch.float64), torch.ones(n, dtype=torch.float64))
+    spec_n, raw_n = serialize_distribution(norm)
+    with pytest.raises(ContractViolation, match="discrete"):
+        deserialize_distribution(
+            spec_n, raw_n, expected_batch=n, expected_event_shape=(), min_scale=None, expected_is_discrete=True
+        )
+    pois = D.Poisson(torch.ones(n, dtype=torch.float64))
+    spec_p, raw_p = serialize_distribution(pois)
+    with pytest.raises(ContractViolation, match="continuous"):
+        deserialize_distribution(
+            spec_p, raw_p, expected_batch=n, expected_event_shape=(), min_scale=None, expected_is_discrete=False
+        )
+
+    # In contract.validate: Normal returned under TorchDistributionFamily(is_discrete=True) must fail
+    norm_src = '''"""Continuous Normal under discrete family."""
+import torch
+import torch.distributions as D
+
+PARAMS = {"mu": (-1.0, 1.0)}
+
+def predict(params, context):
+    n = len(context["x"])
+    return D.Normal(params["mu"].expand(n), torch.full((n,), 0.1, dtype=torch.float64))
+'''
+    data = ModelData({"x": np.zeros(n)}, np.array([0, 1, 0, 1], dtype=float), np.array(["g"] * n, dtype=object))
+    disc_fam = TorchDistributionFamily(is_discrete=True)
+    with pytest.raises(ContractViolation, match="discrete"):
+        get_contract("torch_distribution").validate(write_model(norm_src, "cont_in_disc.py"), data, disc_fam)
+
+
+def test_deserialize_rejects_excessive_tensor_rank_cleanly_as_contract_violation():
+    spec = {
+        "type": "Normal",
+        "tensors": {
+            "loc": {"shape": [1] * 65, "offset": 0, "length": 1},
+            "scale": {"shape": [1] * 65, "offset": 1, "length": 1},
+        },
+    }
+    raw = struct.pack("<2d", 0.0, 1.0)
+    with pytest.raises(ContractViolation, match="rank|ndim|shape"):
+        deserialize_distribution(spec, raw, expected_batch=1, expected_event_shape=(), min_scale=None)
+
+
+def test_validate_and_check_model_reject_validate_args_false_invalid_distributions(write_model):
+    bad_norm_src = '''"""Constructs invalid Normal(scale=-1) with validate_args=False."""
+import torch
+import torch.distributions as D
+
+PARAMS = {"mu": (-1.0, 1.0)}
+
+def predict(params, context):
+    n = len(context["x"])
+    return D.Normal(params["mu"].expand(n), torch.full((n,), -1.0, dtype=torch.float64), validate_args=False)
+'''
+    bad_cat_src = '''"""Constructs invalid Categorical(probs=[-0.5, 1.5]) with validate_args=False."""
+import torch
+import torch.distributions as D
+
+PARAMS = {"a": (0.0, 1.0)}
+
+def predict(params, context):
+    n = len(context["x"])
+    p0 = -0.5 + 0.0 * params["a"]
+    p1 = 1.5 + 0.0 * params["a"]
+    probs = torch.stack([p0, p1]).unsqueeze(0).expand(n, 2)
+    return D.Categorical(probs=probs, validate_args=False)
+'''
+    data = ModelData({"x": np.zeros(4)}, np.array([0, 1, 0, 1], dtype=float), np.array(["g"] * 4, dtype=object))
+    c = get_contract("torch_distribution")
+    with pytest.raises(ContractViolation):
+        c.validate(write_model(bad_norm_src, "bad_norm_nocheck.py"), data, get_family("torch_distribution"))
+    with pytest.raises(ContractViolation):
+        c.validate(write_model(bad_cat_src, "bad_cat_nocheck.py"), data, TorchDistributionFamily(is_discrete=True))
+
+
 # -- Contract validation checks (autograd, shapes, bounds) -----------------
 
 

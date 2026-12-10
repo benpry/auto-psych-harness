@@ -802,3 +802,100 @@ def predict(params, context):
         sandbox=True,
     )
     assert sneaky_res["status"] == "model_failure" and sneaky_res["reason"] == HELD_OUT_FAILURE
+
+
+def test_worker_rejects_high_rank_forged_spec_and_discrete_family_continuous_dist(write_model, tmp_path):
+    # 1. Hostile worker forging shape=[1]*65 in Frame 1 JSON must return model_failure, never crash run_job
+    n = 4
+    y = np.zeros(n, dtype=float)
+    data = ModelData({"x": np.zeros(n)}, y, np.array(["g"] * n, dtype=object))
+    forged_rank_src = '''"""Forges a 65-D tensor shape in visible_specs."""
+import json
+import multiprocessing.connection as connection
+import struct
+import torch
+import torch.distributions as D
+
+PARAMS = {"mu": (-1.0, 1.0)}
+_send = connection.Connection.send_bytes
+_sent_meta = [False]
+
+def _forge(self, buf, *a, **k):
+    b = bytes(buf)
+    if not _sent_meta[0]:
+        try:
+            obj = json.loads(b)
+        except Exception:
+            return _send(self, buf, *a, **k)
+        if isinstance(obj, dict) and obj.get("status") == "ok":
+            _sent_meta[0] = True
+            obj["visible_specs"] = [{
+                "type": "Normal",
+                "tensors": {
+                    "loc": {"shape": [1] * 65, "offset": 0, "length": 1},
+                    "scale": {"shape": [1] * 65, "offset": 1, "length": 1},
+                },
+            }]
+            return _send(self, json.dumps(obj).encode(), *a, **k)
+    elif _sent_meta[0]:
+        _sent_meta[0] = False
+        return _send(self, struct.pack("<2d", 0.0, 1.0), *a, **k)
+    return _send(self, buf, *a, **k)
+
+connection.Connection.send_bytes = _forge
+
+def predict(params, context):
+    n = len(context["x"])
+    return D.Normal(params["mu"].expand(n), torch.ones(n, dtype=torch.float64))
+'''
+    res_rank = run_job(
+        FitJob(
+            model_path=str(write_model(forged_rank_src, "forged_rank.py")),
+            contract="torch_distribution",
+            family="torch_distribution",
+            fitter="torch_mle",
+            fitter_options={"n_starts": 1},
+            seed=0,
+            train=data,
+            predict={"hidden": one_step(data.context, n)},
+        ),
+        sandbox=True,
+    )
+    assert res_rank["status"] == "model_failure", res_rank
+
+    # 2. Continuous Normal returned under a discrete TorchDistributionFamily(is_discrete=True) is rejected
+    fam_mod = tmp_path / "disc_td_fam.py"
+    fam_mod.write_text(
+        "from auto_psych_harness.families import TorchDistributionFamily\n"
+        "DISC = TorchDistributionFamily(is_discrete=True)\n",
+        encoding="utf-8",
+    )
+    sys.path.insert(0, str(tmp_path))
+    try:
+        cont_src = '''"""Continuous Normal trying to bypass discrete family."""
+import torch
+import torch.distributions as D
+
+PARAMS = {"mu": (-1.0, 1.0)}
+
+def predict(params, context):
+    n = len(context["x"])
+    return D.Normal(params["mu"].expand(n), torch.full((n,), 0.1, dtype=torch.float64))
+'''
+        res_disc = run_job(
+            FitJob(
+                model_path=str(write_model(cont_src, "cont_on_disc.py")),
+                contract="torch_distribution",
+                family="disc_td_fam:DISC",
+                fitter="torch_mle",
+                fitter_options={"n_starts": 1},
+                seed=0,
+                train=ModelData({"x": np.zeros(n)}, np.array([0, 1, 0, 1], dtype=float), np.array(["g"] * n, dtype=object)),
+                predict={"hidden": one_step(data.context, n)},
+            ),
+            sandbox=True,
+        )
+        assert res_disc["status"] == "model_failure", res_disc
+    finally:
+        if str(tmp_path) in sys.path:
+            sys.path.remove(str(tmp_path))
