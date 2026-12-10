@@ -317,6 +317,8 @@ class Fitter(Protocol):               # runs in the model worker
   gradients, a non-finite objective counted as 1e10; the best start must converge. S = 1.
 - `jax_mle` (optional `jax` extra): the same with exact gradients from
   `jax.jit(jax.value_and_grad(...))` under scoped `jax.enable_x64()`. S = 1.
+- `jax_mle` and `numpyro_nuts` also run `predict` under `jax.enable_x64()`, so a `jax.numpy`
+  model's predictions in the worker are float64 (in float32, P(y = 1) = 1 − 1e-9 rounds to 1).
 - `torch_mle` (optional `torch` extra): the same for `torch_distribution` models with exact
   PyTorch `float64` autograd gradients through `-model.pointwise_loglik_torch(params, train).sum()`.
   S = 1.

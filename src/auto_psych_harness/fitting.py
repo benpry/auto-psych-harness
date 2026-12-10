@@ -228,7 +228,9 @@ class JaxMLEFitter:
     """Maximum likelihood by L-BFGS-B with exact JAX automatic differentiation
     (``jax.value_and_grad`` compiled with ``jax.jit`` under float64) from
     ``n_starts`` uniform starts within the bounds. Optimizes both model
-    parameters and any family nuisance parameters. One draw: the estimate."""
+    parameters and any family nuisance parameters. One draw: the estimate.
+    ``predict`` runs under float64 too, so a ``jax.numpy`` model's predictions
+    are float64 wherever the worker makes them."""
 
     name = "jax_mle"
     predictive_draws = 1
@@ -275,7 +277,9 @@ class JaxMLEFitter:
         return Fit(params, train_ll, bool(best.success), note)
 
     def predict(self, model: Any, params: Mapping[str, float], context: Any, n: int) -> Any:
-        return model.predict(params, context, n)
+        jax, _ = _require_jax(self.name)
+        with jax.enable_x64():  # a jax.numpy model would otherwise predict in float32
+            return model.predict(params, context, n)
 
 
 class TorchMLEFitter:
@@ -455,7 +459,8 @@ class NumPyroNUTSFitter:
     thinned evenly across all chains (default ``DEFAULT_PREDICTIVE_DRAWS`` or
     ``num_samples * num_chains`` if fewer; never more than that),
     at which the worker predicts. ``predict`` evaluates at the parameters it
-    is given.
+    is given, under float64 (``jax.enable_x64``), so a ``jax.numpy`` model's
+    predictions are not rounded to float32.
     """
 
     name = "numpyro_nuts"
@@ -550,7 +555,9 @@ class NumPyroNUTSFitter:
                    draws={k: [float(x) for x in v[keep]] for k, v in flat.items()})
 
     def predict(self, model: Any, params: Mapping[str, float], context: Any, n: int) -> Any:
-        return model.predict(params, context, n)
+        jax, _ = _require_jax(self.name)
+        with jax.enable_x64():  # a jax.numpy model would otherwise predict in float32
+            return model.predict(params, context, n)
 
 
 def assess(train_loglik: float, converged: bool, note: str,
