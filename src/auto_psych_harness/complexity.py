@@ -4,16 +4,11 @@ Complexity is measured on the parsed AST after stripping module, class, and
 function docstrings (Python's parser already strips comments), so explanatory
 prose never inflates code size.
 
-Allowlist for :func:`find_hand_set_numbers` (numeric ``int``/``float`` literals,
-excluding ``bool``, outside the top-level ``PARAMS`` assignment):
-
-- Exact typed benign constants: ``0``, ``1``, ``-1``, ``2`` (``int``) and
-  ``0.0``, ``1.0``, ``-1.0`` (``float``). Matching on ``(type(v), v)`` keeps
-  ``2.0`` distinct from integer ``2`` (e.g., ``x ** 2`` vs ``2.0 * x``).
-- Structural integer literals (plain or unary ``+``/``-`` ``int``, not ``bool``)
-  appearing directly as a subscript index, a slice bound/step, an element of a
-  subscript index tuple (e.g., ``arr[:, 4]``), or a direct argument to
-  ``range(...)``.
+A hand-set number (:func:`find_hand_set_numbers`) is a ``float`` literal outside the
+top-level ``PARAMS`` assignment, signed if written with unary ``-``, other than
+``0.0``, ``1.0``, ``-1.0`` and epsilons of at most ``1e-6`` in size. Integer
+literals are exempt: shapes, axes, indices and counts are legitimate. The gate is a
+heuristic, not a proof: ``1 / 2``, ``float("0.3")`` or ``math.pi`` evade it.
 """
 
 from __future__ import annotations
@@ -27,16 +22,8 @@ from typing import Any
 
 from auto_psych_harness.errors import ContractViolation
 
-# Typed benign numeric literals: (type, value) pairs so float 2.0 != int 2.
-BENIGN_TYPED_LITERALS: frozenset[tuple[type, int | float]] = frozenset({
-    (int, 0),
-    (int, 1),
-    (int, -1),
-    (int, 2),
-    (float, 0.0),
-    (float, 1.0),
-    (float, -1.0),
-})
+BENIGN_FLOATS = (0.0, 1.0, -1.0)
+EPSILON_MAX = 1e-6  # a float literal this small (in absolute value) is a numerical epsilon
 
 
 @dataclass(frozen=True)
@@ -168,25 +155,6 @@ def _halstead_volume(tree: ast.Module) -> float:
     return float(total * math.log2(vocab))
 
 
-def _is_numeric_literal(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, float))
-
-
-def _direct_int_literal(node: ast.AST) -> int | None:
-    """Extract an integer literal (including unary ``+``/``-``), or ``None``."""
-    if isinstance(node, ast.Constant) and not isinstance(node.value, bool) and isinstance(node.value, int):
-        return node.value
-    if (
-        isinstance(node, ast.UnaryOp)
-        and isinstance(node.op, (ast.USub, ast.UAdd))
-        and isinstance(node.operand, ast.Constant)
-        and not isinstance(node.operand.value, bool)
-        and isinstance(node.operand.value, int)
-    ):
-        return -node.operand.value if isinstance(node.op, ast.USub) else node.operand.value
-    return None
-
-
 def _is_top_level_params_assign(stmt: ast.stmt) -> bool:
     if isinstance(stmt, ast.Assign):
         return any(isinstance(t, ast.Name) and t.id == "PARAMS" for t in stmt.targets)
@@ -210,46 +178,26 @@ def _declared_params_count(tree: ast.Module) -> int:
     return 0
 
 
-def find_hand_set_numbers(tree: ast.Module) -> list[tuple[int, float | int]]:
-    """Return ``(lineno, value)`` for every non-benign numeric literal outside
-    top-level ``PARAMS``, in source order. See the module docstring for the exact
-    allowlist. The walk is iterative, so no expression is too long for it."""
-    found: list[tuple[int, float | int]] = []
-
-    def record(lineno: int, value: int | float) -> None:
-        if (type(value), value) not in BENIGN_TYPED_LITERALS:
-            found.append((lineno, value))
-
-    # (node, index): ``index`` marks a subscript slice or a range() argument, where a
-    # direct integer literal is structural and allowed.
-    stack: list[tuple[ast.AST, bool]] = [
-        (stmt, False) for stmt in reversed(tree.body) if not _is_top_level_params_assign(stmt)]
+def find_hand_set_numbers(tree: ast.Module) -> list[tuple[int, float]]:
+    """Return ``(lineno, value)`` for every hand-set number (see the module docstring)
+    outside top-level ``PARAMS``, in source order. The walk is iterative, so no
+    expression is too long for it."""
+    found: list[tuple[int, float]] = []
+    stack: list[ast.AST] = [stmt for stmt in reversed(tree.body) if not _is_top_level_params_assign(stmt)]
     while stack:
-        node, index = stack.pop()
-        children: list[tuple[ast.AST, bool]]
-        if index and _direct_int_literal(node) is not None:
-            continue
-        if index and isinstance(node, ast.Slice):
-            children = [(part, True) for part in (node.lower, node.upper, node.step) if part is not None]
-        elif index and isinstance(node, ast.Tuple):
-            children = [(elt, True) for elt in node.elts]
-        elif isinstance(node, ast.Subscript):
-            children = [(node.value, False), (node.slice, True)]
-        elif isinstance(node, ast.Call):
-            is_range = isinstance(node.func, ast.Name) and node.func.id == "range"
-            children = [(node.func, False), *((arg, is_range) for arg in node.args),
-                        *((kw, False) for kw in node.keywords)]
-        elif (isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd))
-              and isinstance(node.operand, ast.Constant) and _is_numeric_literal(node.operand.value)):
-            record(node.lineno, -node.operand.value if isinstance(node.op, ast.USub) else +node.operand.value)
-            continue
+        node = stack.pop()
+        if (isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd))
+                and isinstance(node.operand, ast.Constant)):
+            value, lineno = node.operand.value, node.lineno
+            if isinstance(node.op, ast.USub) and isinstance(value, float):
+                value = -value
         elif isinstance(node, ast.Constant):
-            if _is_numeric_literal(node.value):
-                record(node.lineno, node.value)
-            continue
+            value, lineno = node.value, node.lineno
         else:
-            children = [(child, False) for child in ast.iter_child_nodes(node)]
-        stack.extend(reversed(children))
+            stack.extend(reversed(list(ast.iter_child_nodes(node))))
+            continue
+        if isinstance(value, float) and value not in BENIGN_FLOATS and abs(value) > EPSILON_MAX:
+            found.append((lineno, value))
     return found
 
 

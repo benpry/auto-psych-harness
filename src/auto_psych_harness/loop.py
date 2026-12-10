@@ -587,6 +587,7 @@ class Run:
             zoo=table,
             ledger=digest,
             contract=self.contract.prompt_fragment(self.family),
+            no_hand_set_numbers=self.cfg.no_hand_set_numbers,
         )
 
     def _execute_slot_parallel(

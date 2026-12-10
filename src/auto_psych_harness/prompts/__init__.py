@@ -53,9 +53,18 @@ def ledger_digest(entries: Sequence[dict]) -> str:
     return "\n".join(lines)
 
 
+NO_HAND_SET_NUMBERS = """## No hand-set numbers
+
+This run rejects a model whose code contains hand-set numbers: float literals outside `PARAMS`
+other than `0.0`, `1.0`, `-1.0` and epsilons of at most `1e-6` in size. Integers are fine. Make
+every other constant a parameter in `PARAMS`, so the data decide its value."""
+
+
 def proposer_prompt(*, assignment: str, task_description: str, group_column: str, zoo: str, ledger: str,
-                    contract: str) -> str:
+                    contract: str, no_hand_set_numbers: bool = False) -> str:
+    """The full prompt; with ``no_hand_set_numbers`` it ends by stating that gate."""
     return Template(_template("proposer.md")).substitute(
         assignment=assignment, task_description=task_description.strip(), group_column=group_column,
         zoo_table=zoo, ledger=ledger, contract=contract.strip(),
-    )
+        rules=NO_HAND_SET_NUMBERS if no_hand_set_numbers else "",
+    ).rstrip() + "\n"

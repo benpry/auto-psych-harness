@@ -337,7 +337,7 @@ prices:                     # USD per 1M tokens for models not in MODEL_PRICES (
   gemini-4-neon: {input_per_m: 2.0, output_per_m: 12.0, cache_read_per_m: 0.5, cache_write_per_m: 2.0}
 selection_rule: best        # or one_se: within parsimony_k SEs of the best, fewest n_params, then ast_nodes
 parsimony_k: 1.0            # (> 0) the one_se rule's width, in clustered SEs of the gap
-no_hand_set_numbers: false  # reject models with numeric literals outside PARAMS (complexity.py)
+no_hand_set_numbers: false  # reject agents' models with hand-set float literals outside PARAMS (complexity.py)
 fit_cache: true             # reuse a trusted fit of the same bytes, data, split and options (fit_cache/)
 parallel_slots: true        # a round's slots run concurrently on a start-of-round snapshot; admission stays in slot order
 ```
@@ -432,11 +432,15 @@ entries after the best in rotation by round.
 
 A candidate is admitted only if, in order: the agent wrote `model_filename` (a regular file,
 not a link, at most 1 MiB, read once with `O_NOFOLLOW | O_NONBLOCK`; the same bytes go to the
-worker, the zoo and a repair workspace); with `no_hand_set_numbers`, it has no numeric literal
-outside `PARAMS` beyond the allowlist in `complexity.py`; `validate` passes; the fit is trusted; and it is not a
-duplicate (mean absolute pointwise held-out difference from every zoo entry above
-`duplicate_tolerance`). A rejected candidate gets one repair call with the reason. Admission is
-in slot order. A rejection's `reason` reaches agents and never describes held-out rows; its
+worker, the zoo and a repair workspace); with `no_hand_set_numbers`, it has no hand-set number
+(a float literal outside `PARAMS` other than `0.0`, `±1.0` and epsilons of at most `1e-6`;
+integers are exempt); `validate` passes; the fit is trusted; and it is not a duplicate (mean
+absolute pointwise held-out difference from every zoo entry above `duplicate_tolerance`). A
+rejected candidate gets one repair call with the reason. Admission is in slot order. The
+hand-set-numbers gate is a heuristic: `1 / 2`, `float("0.3")` or `math.pi` evade it. With the
+gate on, the proposer and repair prompts state it. Each admitted model's active-code complexity
+is recorded; for code too deeply nested to measure (a sum of hundreds of terms) it is unknown,
+shown as `-`, and never rejects the model. A rejection's `reason` reaches agents and never describes held-out rows; its
 `detail` stays in harness-only records.
 
 | | Examples | Result |
