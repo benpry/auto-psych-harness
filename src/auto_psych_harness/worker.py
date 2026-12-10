@@ -505,9 +505,9 @@ def _held_out_distributions(
     min_scale: float | None,
 ) -> dict[str, list[tuple[np.ndarray, list[Any]]]] | str:
     """Phase 2 for ``torch_distribution``: reveal steps one at a time,
-    deserialize and validate each step's allowlisted distributions (shapes,
-    ``min_scale``, discrete/continuous consistency) in the harness before
-    revealing the next step."""
+    deserialize and validate each step's allowlisted distributions (exactly
+    one spec per draw, shapes, ``min_scale``, discrete/continuous
+    consistency) in the harness before revealing the next step."""
     from auto_psych_harness.contracts.torch_distribution import deserialize_distributions
 
     distributions: dict[str, list[tuple[np.ndarray, list[Any]]]] = {}
@@ -538,6 +538,8 @@ def _held_out_distributions(
                 return f"phase 2, {split} step {t}: invalid distribution spec JSON ({type(exc).__name__})"
             if not isinstance(spec_obj, dict) or set(spec_obj) != {"specs"}:
                 return f"phase 2, {split} step {t}: unexpected distribution spec envelope"
+            if not isinstance(spec_obj["specs"], list) or len(spec_obj["specs"]) != n_draws:
+                return f"phase 2, {split} step {t}: expected {n_draws} distribution spec(s), one per draw"
             raw_bytes = payload[5 + spec_len :]
             try:
                 dists, step_is_discrete = deserialize_distributions(
