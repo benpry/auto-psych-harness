@@ -265,3 +265,20 @@ def test_status_and_report_commands_read_run_dir_and_config_read_only(tmp_path, 
     files_after = sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*"))
     assert files_after == files_before
 
+
+
+def test_status_and_report_default_the_selection_rule_for_runs_from_before_it_existed(tmp_path, capsys):
+    from auto_psych_harness.records import write_json
+
+    config = toy_config(tmp_path)
+    run_dir = tmp_path / "run"
+    assert main(["run", "--config", str(config)]) == 0
+    manifest = json.loads((run_dir / "run.json").read_text())
+    del manifest["config"]["selection_rule"], manifest["config"]["parsimony_k"]
+    write_json(run_dir / "run.json", manifest)
+    capsys.readouterr()
+
+    assert main(["status", "--run-dir", str(run_dir)]) == 0
+    assert "(best rule)" in capsys.readouterr().out
+    assert main(["report", "--run-dir", str(run_dir)]) == 0
+    assert "Leader (best rule)" in capsys.readouterr().out
