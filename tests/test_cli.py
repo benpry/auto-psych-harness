@@ -164,3 +164,104 @@ def test_check_model_forwards_contract_options(tmp_path, monkeypatch, capsys):
     assert main(["check-model", "--workspace", str(ws)]) == 0
     assert "passed" in capsys.readouterr().out
     assert seen == [("predictive", {"alpha": 0.5})]
+
+
+def test_check_command_validates_task_splits_sandbox_and_seeds_without_creating_run_dir(tmp_path, capsys):
+    config = toy_config(tmp_path)
+    run_dir = tmp_path / "run"
+    assert not run_dir.exists()
+
+    rc = main(["check", "--config", str(config)])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "PASS" in out
+    assert "seed__bias" in out or "bias" in out
+    assert "seed__logistic_x" in out or "logistic_x" in out
+    assert "sandbox" in out.lower()
+    # Pre-flight check must NEVER create run_dir!
+    assert not run_dir.exists()
+
+
+def test_check_command_fails_on_bad_responses_or_broken_seed(tmp_path, capsys):
+    bad_task = tmp_path / "bad_task.py"
+    bad_task.write_text(f"""
+import importlib.util
+spec = importlib.util.spec_from_file_location("toy_base", {str(TOY / "task.py")!r})
+base = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(base)
+
+
+class BadResponses(base.ToyBinaryTask):
+    def load_data(self):
+        df = super().load_data()
+        df.loc[0, "choice"] = 99
+        return df
+
+
+TASK = BadResponses()
+""")
+    raw = yaml.safe_load((TOY / "config.yaml").read_text())
+    raw["run_dir"] = str(tmp_path / "never_created")
+    raw["task"] = str(bad_task)
+    raw["sandbox"] = False
+    cfg_path = tmp_path / "bad_config.yaml"
+    cfg_path.write_text(yaml.safe_dump(raw))
+
+    rc = main(["check", "--config", str(cfg_path)])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "FAIL" in out
+    assert not (tmp_path / "never_created").exists()
+
+
+def test_status_and_report_commands_read_run_dir_and_config_read_only(tmp_path, capsys):
+    config = toy_config(tmp_path)
+    run_dir = tmp_path / "run"
+
+    # Before running, status and report fail cleanly without creating run_dir.
+    assert main(["status", "--run-dir", str(run_dir)]) == 1
+    capsys.readouterr()
+    assert main(["report", "--config", str(config)]) == 1
+    capsys.readouterr()
+    assert not run_dir.exists()
+
+    # Run the loop once.
+    assert main(["run", "--config", str(config)]) == 0
+    capsys.readouterr()
+
+    files_before = sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*"))
+
+    # status via --run-dir
+    assert main(["status", "--run-dir", str(run_dir)]) == 0
+    status_out = capsys.readouterr().out
+    assert "exploratory" in status_out
+    assert "2/2" in status_out
+    assert "round_001__slot_0" in status_out
+    assert "lockbox" in status_out.lower() and "yes" in status_out.lower()
+    assert "spend" in status_out.lower()
+
+    # status via --config
+    assert main(["status", "--config", str(config)]) == 0
+    assert "round_001__slot_0" in capsys.readouterr().out
+
+    # report via --run-dir
+    assert main(["report", "--run-dir", str(run_dir)]) == 0
+    report_out = capsys.readouterr().out
+    assert "# " in report_out
+    assert "exploratory" in report_out
+    assert "round_001__slot_0" in report_out
+    assert "n_params" in report_out
+    assert "ast_nodes" in report_out
+    assert "hand_set_numbers" in report_out
+    assert "Lockbox" in report_out or "lockbox" in report_out
+    assert "Rejection" in report_out or "rejection" in report_out
+    assert "Spend" in report_out or "spend" in report_out
+
+    # report via --config
+    assert main(["report", "--config", str(config)]) == 0
+    assert "round_001__slot_0" in capsys.readouterr().out
+
+    # Both commands are strictly read-only.
+    files_after = sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*"))
+    assert files_after == files_before
+

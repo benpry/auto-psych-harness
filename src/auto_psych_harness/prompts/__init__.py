@@ -32,12 +32,13 @@ def first_line(text: str) -> str:
 
 
 def zoo_table(ranking: Sequence[RankRow], hypotheses: dict[str, str], params: dict[str, dict]) -> str:
-    rows = ["| rank | entry | hypothesis | held-out log-lik | gap to best (SE) | fitted parameters |",
-            "|---|---|---|---|---|---|"]
+    rows = ["| rank | entry | hypothesis | held-out log-lik | gap to best (SE) | ast_nodes | fitted parameters |",
+            "|---|---|---|---|---|---|---|"]
     for i, r in enumerate(ranking, start=1):
         fitted = ", ".join(f"{k}={v:.3g}" for k, v in params[r.entry_id].items()) or "none"
+        ast_col = str(r.ast_nodes) if r.ast_nodes is not None else "-"
         rows.append(f"| {i} | `{r.entry_id}` | {first_line(hypotheses[r.entry_id])} | {r.score:.2f} "
-                    f"| {r.gap:.2f} ({r.gap_se:.2f}) | {fitted} |")
+                    f"| {r.gap:.2f} ({r.gap_se:.2f}) | {ast_col} | {fitted} |")
     return "\n".join(rows)
 
 

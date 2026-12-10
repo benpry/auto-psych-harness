@@ -18,8 +18,9 @@
    ``prompt.md`` first. The candidate goes through the gates (``evaluate``);
    a rejected one gets one repair call with the reason. Admission is in slot
    order. ``round_complete.json`` (with the ranking) makes a round immutable.
-4. **Finish.** The model with the highest hidden-split log-likelihood is
-   written to ``final/selection.json``; then every zoo entry is scored on the
+4. **Finish.** The model chosen by ``selection_rule`` on the hidden split
+   (``best``, or ``one_se``: ``ranking.select_winner``) is written to
+   ``final/selection.json``; then every zoo entry is scored on the
    lockbox, once, into ``final/lockbox.json``. Nothing reads those scores to
    select.
 
@@ -38,20 +39,23 @@ scores the held-out predictions.
 Anything else, including an agent outcome of ``limit`` or ``error``, raises
 ``InfrastructureError`` and leaves the round unrecorded.
 
-Seams for later steps: the critic stage runs before the slots of a round;
-slots can run in parallel up to their gates; the step-2 sandbox wraps the
-model worker and agents in filesystem and network isolation; CLI agent
-backends replace the stub.
+With ``parallel_slots`` a round's slots run in threads against a
+start-of-round snapshot of the zoo and ledger; admission (with the duplicate
+gate rerun against the live zoo) stays in slot order. Seam for a later step:
+the critic stage runs before the slots of a round.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import pickle
 import shutil
 import tempfile
+import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
@@ -60,6 +64,8 @@ from typing import Any
 import numpy as np
 
 from auto_psych_harness.agents import AgentBackend, AgentCall, AgentOutcome, get_backend
+from auto_psych_harness.cache import FitCache, fit_cache_key
+from auto_psych_harness.complexity import CodeComplexity, check_no_hand_set_numbers, measure_complexity
 from auto_psych_harness.config import RunConfig
 from auto_psych_harness.contracts import get_contract
 from auto_psych_harness.data import ModelData
@@ -69,7 +75,7 @@ from auto_psych_harness.fitting import FitResult, assess, get_fitter
 from auto_psych_harness.ledger import Ledger
 from auto_psych_harness.modelfile import ModelFile, read_model_file
 from auto_psych_harness.prompts import ledger_digest, proposer_prompt, role_brief, zoo_table
-from auto_psych_harness.ranking import duplicate_of, rank
+from auto_psych_harness.ranking import RankRow, duplicate_of, rank, select_winner
 from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
 from auto_psych_harness.runtime.provenance import code_commit
 from auto_psych_harness.runtime.sandbox import agent_network_policy
@@ -102,6 +108,30 @@ def derived_seed(seed: int, entry_id: str) -> int:
     return int.from_bytes(hashlib.sha256(f"{seed}:{entry_id}".encode()).digest()[:4], "little")
 
 
+def validate_responses(task: Any, family: Any, rows: dict, visible_data: ModelData, steps: dict) -> None:
+    """Raise ``TaskError`` unless every response is one the family can score
+    for its trial (``valid_responses``), sized as the scorer sizes it: from the
+    visible context, or from each held-out reveal step's."""
+    bad, total = [], 0
+    for split, part in rows.items():
+        if split == "visible":
+            sizes = np.asarray(family.prediction_sizes(visible_data.context, len(part)), dtype=int)
+        else:
+            sizes = np.zeros(len(part), dtype=int)
+            for step in steps[split]:
+                sizes[step.index] = family.prediction_sizes(step.context, step.n)
+        y = part[task.response_column].to_numpy()
+        ok = np.asarray(family.valid_responses(y, sizes), dtype=bool)
+        bad += list(zip(part[task.group_column].to_numpy()[~ok], y[~ok]))
+        total += len(part)
+    if bad:
+        examples = ", ".join(f"{value!r} in {task.group_column} {group}" for group, value in bad[:5])
+        raise TaskError(
+            f"{task.name}: {len(bad)} of {total} trials have a {task.response_column} that the "
+            f"{family.name} family cannot score for their context (for example {examples}); "
+            f"drop such trials in the task's load_data()")
+
+
 @dataclass(frozen=True)
 class Evaluation:
     """A candidate's gate outcome. ``fit`` is set when the fit ran.
@@ -117,10 +147,32 @@ class Evaluation:
     error_type: str | None = None   # the exception class, when model code raised
     source: bytes | None = None     # the model file's bytes, as read once and evaluated
     attempts: int = 1               # evaluations started, counting runs that stopped mid-way
+    complexity: CodeComplexity | None = None
 
     def to_record(self) -> dict:
-        return {"admitted": self.admitted, "reason": self.reason, "detail": self.detail,
-                "error_type": self.error_type, "attempts": self.attempts, "hypothesis": self.hypothesis, "heldout_score": self.fit.score if self.fit else None}
+        return {
+            "admitted": self.admitted,
+            "reason": self.reason,
+            "detail": self.detail,
+            "error_type": self.error_type,
+            "attempts": self.attempts,
+            "hypothesis": self.hypothesis,
+            "heldout_score": self.fit.score if self.fit else None,
+            "complexity": self.complexity.to_record() if self.complexity is not None else None,
+        }
+
+
+@dataclass(frozen=True)
+class _RoundSnapshot:
+    """Immutable start-of-round view of the zoo and ledger for parallel slots."""
+
+    fits: dict[str, FitResult]
+    complexities: dict[str, CodeComplexity]
+    ranking: list[RankRow]
+    hypotheses: dict[str, str]
+    params: dict[str, dict[str, float]]
+    ledger_entries: list[dict]
+    zoo_entries: list[tuple[str, Path]]
 
 
 class Run:
@@ -155,6 +207,10 @@ class Run:
         self.zoo = Zoo(self.dir / "zoo")
         self.ledger = Ledger(self.dir / "ledger.jsonl")
         self.spend = SpendTracker(self.dir, prices=prices)
+        self.cache = FitCache(self.dir / "fit_cache") if cfg.fit_cache else None
+        self._spend_lock = threading.Lock()
+        self._inflight_calls = 0
+        self._tls = threading.local()
         self._open()
 
     # -- opening -----------------------------------------------------------
@@ -166,6 +222,10 @@ class Run:
             assignment = assign_splits(df, self.task.group_column, self.cfg.split)
         except ValueError as exc:
             raise TaskError(f"{self.task.name}: {exc}") from exc
+        self.data_hash = data_hash
+        self.split_json_hash = hashlib.sha256(
+            json.dumps(assignment, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
         groups = df[self.task.group_column].astype(str)
         which = groups.map(assignment)
         rows = {s: df[which == s].reset_index(drop=True) for s in ("visible", "hidden", "lockbox")}
@@ -212,28 +272,7 @@ class Run:
             })
 
     def _check_responses(self, rows: dict) -> None:
-        """Raise ``TaskError`` unless every response is one the family can
-        score for its trial (``valid_responses``), sized as the scorer sizes
-        it: from the visible context, or from each held-out reveal step's."""
-        task, family = self.task, self.family
-        bad, total = [], 0
-        for split, part in rows.items():
-            if split == "visible":
-                sizes = np.asarray(family.prediction_sizes(self.data["visible"].context, len(part)), dtype=int)
-            else:
-                sizes = np.zeros(len(part), dtype=int)
-                for step in self.steps[split]:
-                    sizes[step.index] = family.prediction_sizes(step.context, step.n)
-            y = part[task.response_column].to_numpy()
-            ok = np.asarray(family.valid_responses(y, sizes), dtype=bool)
-            bad += list(zip(part[task.group_column].to_numpy()[~ok], y[~ok]))
-            total += len(part)
-        if bad:
-            examples = ", ".join(f"{value!r} in {task.group_column} {group}" for group, value in bad[:5])
-            raise TaskError(
-                f"{task.name}: {len(bad)} of {total} trials have a {task.response_column} that the "
-                f"{family.name} family cannot score for their context (for example {examples}); "
-                f"drop such trials in the task's load_data()")
+        validate_responses(self.task, self.family, rows, self.data["visible"], self.steps)
 
     # -- gates -------------------------------------------------------------
 
@@ -293,45 +332,118 @@ class Run:
 
     def _gate(self, model_path: Path, entry_id: str, model_file: ModelFile) -> Evaluation:
         hypothesis = model_file.docstring
-        result = self._run_job(model_path, entry_id, "hidden", model_file=model_file)
-        if result["status"] == "model_failure":
-            return Evaluation(False, result["reason"], hypothesis, detail=result["detail"],
-                              error_type=result.get("error_type"))
+        complexity: CodeComplexity | None = None
         try:
-            pointwise = self._held_out_loglik(result, "hidden")
-        except ContractViolation as exc:
-            return Evaluation(False, "its predictions for held-out trials are invalid", hypothesis, detail=str(exc))
-        is_discrete = bool(result.get("is_discrete", getattr(self.family, "is_discrete", True)))
-        trusted, why, detail = assess(
-            result["train_loglik"], result["converged"], result["note"], pointwise, is_discrete=is_discrete
-        )
-        hidden = self.data["hidden"]
-        fit = FitResult(
-            params={k: float(v) for k, v in result["params"].items()},
-            draws=result["draws"],
-            train_loglik=float(result["train_loglik"]),
-            heldout_pointwise=pointwise,
-            heldout_groups=hidden.groups,
-            converged=result["converged"],
-            trusted=trusted,
-            reason=why,
-            wall_time_s=float(result["wall_time_s"]),
-            fitter=self.cfg.fitter.name,
-        )
-        if not fit.trusted:
-            return Evaluation(False, f"the fit is not trusted: {fit.reason}", hypothesis, fit,
-                              detail=f"the fit is not trusted: {detail}")
-        twin = duplicate_of(fit, self.zoo.fits(), self.cfg.duplicate_tolerance)
+            text: str | None = model_file.source.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+        if text is not None and model_file.param_names is not None:
+            complexity = measure_complexity(text, n_params=len(model_file.param_names))
+        if text is not None and self.cfg.no_hand_set_numbers:
+            try:
+                check_no_hand_set_numbers(text, model_file.name)
+            except ContractViolation as exc:
+                return Evaluation(
+                    False,
+                    str(exc),
+                    hypothesis,
+                    detail=str(exc),
+                    error_type="HandSetNumbers",
+                    complexity=complexity,
+                )
+
+        seed = derived_seed(self.cfg.split.seed, entry_id)
+        cache_key: str | None = None
+        cached = None
+        if self.cache is not None:
+            cache_key = fit_cache_key(
+                model_source=model_file.source,
+                data_hash=self.data_hash,
+                split_json_hash=self.split_json_hash,
+                contract=self.contract.name,
+                contract_options=self.cfg.contract_options,
+                family=self.task.family,
+                fitter=self.cfg.fitter.name,
+                fitter_options=self.cfg.fitter.options,
+                seed=seed,
+                split_mode="eval",
+            )
+            cached = self.cache.get(cache_key)
+
+        if cached is not None:
+            fit = cached.fit
+        else:
+            result = self._run_job(model_path, entry_id, "hidden", model_file=model_file)
+            if result["status"] == "model_failure":
+                return Evaluation(
+                    False,
+                    result["reason"],
+                    hypothesis,
+                    detail=result["detail"],
+                    error_type=result.get("error_type"),
+                    complexity=complexity,
+                )
+            try:
+                pointwise = self._held_out_loglik(result, "hidden")
+            except ContractViolation as exc:
+                return Evaluation(
+                    False,
+                    "its predictions for held-out trials are invalid",
+                    hypothesis,
+                    detail=str(exc),
+                    complexity=complexity,
+                )
+            is_discrete = bool(result.get("is_discrete", getattr(self.family, "is_discrete", True)))
+            trusted, why, detail = assess(
+                result["train_loglik"], result["converged"], result["note"], pointwise, is_discrete=is_discrete
+            )
+            hidden = self.data["hidden"]
+            fit = FitResult(
+                params={k: float(v) for k, v in result["params"].items()},
+                draws=result["draws"],
+                train_loglik=float(result["train_loglik"]),
+                heldout_pointwise=pointwise,
+                heldout_groups=hidden.groups,
+                converged=result["converged"],
+                trusted=trusted,
+                reason=why,
+                wall_time_s=float(result["wall_time_s"]),
+                fitter=self.cfg.fitter.name,
+            )
+            if not fit.trusted:
+                return Evaluation(
+                    False,
+                    f"the fit is not trusted: {fit.reason}",
+                    hypothesis,
+                    fit,
+                    detail=f"the fit is not trusted: {detail}",
+                    complexity=complexity,
+                )
+            if self.cache is not None and cache_key is not None:
+                self.cache.put(cache_key, fit, is_discrete=is_discrete)
+
+        base_fits = getattr(self._tls, "base_fits", None)
+        zoo_fits = base_fits if base_fits is not None else self.zoo.fits()
+        twin = duplicate_of(fit, zoo_fits, self.cfg.duplicate_tolerance)
         if twin is not None:
-            return Evaluation(False, f"duplicate of {twin}: its held-out log-probabilities are within "
-                                     f"{self.cfg.duplicate_tolerance} nats per trial on average", hypothesis, fit)
-        return Evaluation(True, "", hypothesis, fit)
+            return Evaluation(
+                False,
+                f"duplicate of {twin}: its held-out log-probabilities are within "
+                f"{self.cfg.duplicate_tolerance} nats per trial on average",
+                hypothesis,
+                fit,
+                complexity=complexity,
+            )
+        return Evaluation(True, "", hypothesis, fit, complexity=complexity)
 
     def _settle(self, ev: Evaluation, entry_id: str, where: dict) -> None:
         """Admit or reject: record the zoo entry (if admitted, from the bytes
         that were evaluated), then the ledger line."""
         if ev.admitted:
-            self.zoo.record(entry_id, ev.source, ev.fit, {**where, "hypothesis": ev.hypothesis})
+            origin = {**where, "hypothesis": ev.hypothesis}
+            if ev.complexity is not None:
+                origin["complexity"] = ev.complexity.to_record()
+            self.zoo.record(entry_id, ev.source, ev.fit, origin)
         self.ledger.append({
             **where,
             "outcome": "admitted" if ev.admitted else "rejected",
@@ -388,16 +500,35 @@ class Run:
 
     # -- rounds ------------------------------------------------------------
 
+    def _round_snapshot(self) -> _RoundSnapshot:
+        entries = self.zoo.entries()
+        fits = {e.entry_id: e.fit() for e in entries}
+        complexities = self.zoo.complexities()
+        ranking = rank(fits, complexities)
+        hypotheses = {e.entry_id: e.origin()["hypothesis"] for e in entries}
+        params = {k: f.params for k, f in fits.items()}
+        return _RoundSnapshot(
+            fits=fits,
+            complexities=complexities,
+            ranking=ranking,
+            hypotheses=hypotheses,
+            params=params,
+            ledger_entries=self.ledger.entries(),
+            zoo_entries=[(e.entry_id, e.model_path) for e in entries],
+        )
+
     def run_round(self, r: int) -> None:
         rdir = self.dir / "rounds" / f"round_{r:03d}"
         if (rdir / "round_complete.json").exists():
             return
         self.zoo.drop_from_round(r)
         self.ledger.drop_from_round(r)
-        ranking = rank(self.zoo.fits())
+        snapshot = self._round_snapshot()
+        ranking = snapshot.ranking
         roles = slot_roles(self.cfg.slots)
         n_explore = roles.count("explore")
         lenses = list(self.task.lenses)
+        specs: list[tuple[int, str, str | None, str | None]] = []
         for s, role in enumerate(roles):
             target = None
             lens = None
@@ -408,8 +539,22 @@ class Run:
             elif role == "refine_other":
                 others = ranking[1:] or ranking
                 target = others[(r - 1) % len(others)].entry_id
-            self._run_slot(r, s, role, target, lens)
-        final = rank(self.zoo.fits())
+            specs.append((s, role, target, lens))
+
+        if self.cfg.parallel_slots and self.cfg.slots > 1:
+            with ThreadPoolExecutor(max_workers=self.cfg.slots) as pool:
+                futures = [
+                    pool.submit(self._execute_slot_parallel, r, s, role, target, lens, snapshot)
+                    for s, role, target, lens in specs
+                ]
+                for (s, _, _, _), future in zip(specs, futures):
+                    where, assignment, ev_initial, ev_repair = future.result()
+                    self._admit_parallel_slot(r, s, where, assignment, ev_initial, ev_repair)
+        else:
+            for s, role, target, lens in specs:
+                self._run_slot(r, s, role, target, lens)
+
+        final = rank(self.zoo.fits(), self.zoo.complexities())
         round_lines = [e for e in self.ledger.entries() if e["round"] == r]
         write_json(rdir / "round_complete.json", {
             "round": r,
@@ -423,17 +568,121 @@ class Run:
     def _assignment(self, role: str, target: str | None, lens: str | None) -> str:
         return role_brief(role, target=target or "", lens=f"Lens: {lens}" if lens else "")
 
-    def _prompt(self, assignment: str) -> str:
-        fits = self.zoo.fits()
-        hypotheses = {e.entry_id: e.origin()["hypothesis"] for e in self.zoo.entries()}
+    def _prompt(self, assignment: str, snapshot: _RoundSnapshot | None = None) -> str:
+        if snapshot is not None:
+            table = zoo_table(snapshot.ranking, snapshot.hypotheses, snapshot.params)
+            digest = ledger_digest(snapshot.ledger_entries)
+        else:
+            fits = self.zoo.fits()
+            hypotheses = {e.entry_id: e.origin()["hypothesis"] for e in self.zoo.entries()}
+            table = zoo_table(rank(fits, self.zoo.complexities()), hypotheses, {k: f.params for k, f in fits.items()})
+            digest = ledger_digest(self.ledger.entries())
         return proposer_prompt(
             assignment=assignment,
             task_description=self.task.description(),
             group_column=self.task.group_column,
-            zoo=zoo_table(rank(fits), hypotheses, {k: f.params for k, f in fits.items()}),
-            ledger=ledger_digest(self.ledger.entries()),
+            zoo=table,
+            ledger=digest,
             contract=self.contract.prompt_fragment(self.family),
         )
+
+    def _execute_slot_parallel(
+        self,
+        r: int,
+        s: int,
+        role: str,
+        target: str | None,
+        lens: str | None,
+        snapshot: _RoundSnapshot,
+    ) -> tuple[dict, str, Evaluation, Evaluation | None]:
+        """Run one slot's agent call(s) and worker evaluation(s) in a worker thread
+        against the start-of-round snapshot; admission happens sequentially on the main thread."""
+        call_id = f"round_{r:03d}/slot_{s}"
+        entry_id = f"round_{r:03d}__slot_{s}"
+        sdir = self.dir / "rounds" / call_id
+        where = {"round": r, "slot": s, "role": role, "lens": lens, "target": target}
+        assignment = self._assignment(role, target, lens)
+        self._tls.base_fits = snapshot.fits
+        try:
+            ev_initial = self._attempt(
+                sdir, call_id, self._prompt(assignment, snapshot), entry_id, previous=None, snapshot=snapshot
+            )
+            if ev_initial.admitted:
+                return where, assignment, ev_initial, None
+            repair_assignment = role_brief(
+                "repair", model_filename=self.contract.model_filename, reason=ev_initial.reason, original=assignment
+            )
+            repair_id = f"{call_id}/repair"
+            ev_repair = self._attempt(
+                sdir / "repair",
+                repair_id,
+                self._prompt(repair_assignment, snapshot),
+                entry_id,
+                previous=ev_initial.source,
+                snapshot=snapshot,
+            )
+            return where, assignment, ev_initial, ev_repair
+        finally:
+            self._tls.base_fits = None
+
+    def _recheck_duplicate(self, ev: Evaluation) -> Evaluation:
+        """Re-run the duplicate gate against the live zoo for sequential slot-order admission."""
+        if not ev.admitted or ev.fit is None:
+            return ev
+        twin = duplicate_of(ev.fit, self.zoo.fits(), self.cfg.duplicate_tolerance)
+        if twin is None:
+            return ev
+        return replace(
+            ev,
+            admitted=False,
+            reason=(
+                f"duplicate of {twin}: its held-out log-probabilities are within "
+                f"{self.cfg.duplicate_tolerance} nats per trial on average"
+            ),
+        )
+
+    def _admit_parallel_slot(
+        self,
+        r: int,
+        s: int,
+        where: dict,
+        assignment: str,
+        ev_initial: Evaluation,
+        ev_repair: Evaluation | None,
+    ) -> None:
+        """Admit a completed parallel slot sequentially in slot order."""
+        call_id = f"round_{r:03d}/slot_{s}"
+        entry_id = f"round_{r:03d}__slot_{s}"
+        sdir = self.dir / "rounds" / call_id
+        checked_initial = self._recheck_duplicate(ev_initial)
+        if checked_initial is not ev_initial:
+            write_json(sdir / "evaluation.json", checked_initial.to_record())
+        self._settle(checked_initial, entry_id, {**where, "call_id": call_id, "attempt": "initial"})
+        if checked_initial.admitted:
+            return
+        repair_id = f"{call_id}/repair"
+        if ev_repair is None:
+            # Initial passed the start-of-round zoo but duplicated an earlier slot in this round:
+            # give it its single repair attempt now against the live zoo.
+            repair_assignment = role_brief(
+                "repair",
+                model_filename=self.contract.model_filename,
+                reason=checked_initial.reason,
+                original=assignment,
+            )
+            ev_repair = self._attempt(
+                sdir / "repair",
+                repair_id,
+                self._prompt(repair_assignment),
+                entry_id,
+                previous=checked_initial.source,
+            )
+        else:
+            checked_repair = self._recheck_duplicate(ev_repair)
+            if checked_repair is not ev_repair:
+                write_json(sdir / "repair" / "evaluation.json", checked_repair.to_record())
+            ev_repair = checked_repair
+        self._settle(ev_repair, entry_id, {**where, "call_id": repair_id, "attempt": "repair"})
 
     def _run_slot(self, r: int, s: int, role: str, target: str | None, lens: str | None) -> None:
         call_id = f"round_{r:03d}/slot_{s}"
@@ -452,7 +701,37 @@ class Run:
                            previous=ev.source)
         self._settle(ev, entry_id, {**where, "call_id": repair_id, "attempt": "repair"})
 
-    def _attempt(self, adir: Path, call_id: str, prompt: str, entry_id: str, previous: bytes | None) -> Evaluation:
+    def _acquire_budget_slot(self) -> None:
+        with self._spend_lock:
+            if self.cfg.budget_usd is not None:
+                if self._inflight_calls == 0:
+                    self.spend.check_budget(self.cfg.budget_usd, self.cfg.max_call_usd)
+                else:
+                    costs = [r.get("cost_usd") for r in self.spend.records()]
+                    known = [float(c) for c in costs if c is not None]
+                    estimate = max([self.cfg.max_call_usd or 0.0, *known])
+                    remaining = self.cfg.budget_usd - estimate * self._inflight_calls
+                    if remaining <= 0:
+                        raise InfrastructureError(
+                            f"run budget exceeded with {self._inflight_calls} calls already in flight "
+                            f"(budget_usd=${self.cfg.budget_usd:.4f})"
+                        )
+                    self.spend.check_budget(remaining, self.cfg.max_call_usd)
+            self._inflight_calls += 1
+
+    def _release_budget_slot(self) -> None:
+        with self._spend_lock:
+            self._inflight_calls -= 1
+
+    def _attempt(
+        self,
+        adir: Path,
+        call_id: str,
+        prompt: str,
+        entry_id: str,
+        previous: bytes | None,
+        snapshot: _RoundSnapshot | None = None,
+    ) -> Evaluation:
         """One agent call (unless its ``agent.json`` boundary exists) and its
         gates. ``evaluating.json`` (with the attempt count) is written before
         the gates and removed once ``evaluation.json`` is written after them.
@@ -465,16 +744,19 @@ class Run:
         An ``InfrastructureError`` removes the marker."""
         workspace = adir / "workspace"
         if not (adir / "agent.json").exists():
-            self.spend.check_budget(self.cfg.budget_usd, self.cfg.max_call_usd)
-            shutil.rmtree(adir, ignore_errors=True)
-            self._prepare_workspace(workspace, previous)
-            write_text_atomic(adir / "prompt.md", prompt)
-            outcome = self.backend.run(AgentCall(
-                call_id=call_id, prompt=prompt, workspace=workspace,
-                model_filename=self.contract.model_filename, model=self.cfg.agent.model,
-                timeout_s=self.cfg.agent.timeout_s,
-            ))
-            self._record_spend(call_id, outcome)
+            self._acquire_budget_slot()
+            try:
+                shutil.rmtree(adir, ignore_errors=True)
+                self._prepare_workspace(workspace, previous, snapshot=snapshot)
+                write_text_atomic(adir / "prompt.md", prompt)
+                outcome = self.backend.run(AgentCall(
+                    call_id=call_id, prompt=prompt, workspace=workspace,
+                    model_filename=self.contract.model_filename, model=self.cfg.agent.model,
+                    timeout_s=self.cfg.agent.timeout_s,
+                ))
+                self._record_spend(call_id, outcome)
+            finally:
+                self._release_budget_slot()
             self._check_outcome(call_id, outcome)
             write_json(adir / "agent.json", {"call_id": call_id, **outcome.to_record()})
         model_path = workspace.absolute() / self.contract.model_filename
@@ -510,18 +792,19 @@ class Run:
                           source=model_file.source if model_file else None)
 
     def _record_spend(self, call_id: str, outcome: AgentOutcome) -> None:
-        self.spend.record(
-            call_id=call_id,
-            backend=self.backend.name,
-            model=self.cfg.agent.model,
-            status=outcome.status,
-            usage=outcome.usage,
-        )
-        manifest_path = self.dir / "run.json"
-        if manifest_path.exists():
-            manifest = read_json(manifest_path)
-            manifest["spend"] = self.spend.summary()
-            write_json(manifest_path, manifest)
+        with self._spend_lock:
+            self.spend.record(
+                call_id=call_id,
+                backend=self.backend.name,
+                model=self.cfg.agent.model,
+                status=outcome.status,
+                usage=outcome.usage,
+            )
+            manifest_path = self.dir / "run.json"
+            if manifest_path.exists():
+                manifest = read_json(manifest_path)
+                manifest["spend"] = self.spend.summary()
+                write_json(manifest_path, manifest)
 
     @staticmethod
     def _check_outcome(call_id: str, outcome: AgentOutcome) -> None:
@@ -533,7 +816,12 @@ class Run:
         if outcome.status == "error":
             raise InfrastructureError(f"{call_id}: the agent CLI failed: {outcome.detail}")
 
-    def _prepare_workspace(self, workspace: Path, previous: bytes | None) -> None:
+    def _prepare_workspace(
+        self,
+        workspace: Path,
+        previous: bytes | None,
+        snapshot: _RoundSnapshot | None = None,
+    ) -> None:
         """The agent's directory: visible data (the table, and the
         ``ModelData`` its models receive, which ``check-model`` reads), the
         task's code (``task_code/``, needed to unpickle that ``ModelData``;
@@ -543,8 +831,13 @@ class Run:
         with (workspace / "data" / "visible_model_data.pkl").open("wb") as f:
             pickle.dump(self.data["visible"], f)
         (workspace / "zoo").mkdir(parents=True)
-        for entry in self.zoo.entries():
-            shutil.copyfile(entry.model_path, workspace / "zoo" / f"{entry.entry_id}.py")
+        zoo_entries = (
+            snapshot.zoo_entries
+            if snapshot is not None
+            else [(entry.entry_id, entry.model_path) for entry in self.zoo.entries()]
+        )
+        for entry_id, model_path in zoo_entries:
+            shutil.copyfile(model_path, workspace / "zoo" / f"{entry_id}.py")
         shutil.copytree(self.task_code.dir, workspace / "task_code")
         write_text_atomic(workspace / "TASK.md", self.task.description())
         write_json(workspace / "workspace.json", {
@@ -564,10 +857,22 @@ class Run:
     def finish(self) -> dict[str, Any]:
         final = self.dir / "final"
         if not (final / "selection.json").exists():
-            ranking = rank(self.zoo.fits())
+            complexities = self.zoo.complexities()
+            ranking = rank(self.zoo.fits(), complexities)
+            winner = select_winner(
+                ranking, rule=self.cfg.selection_rule, parsimony_k=self.cfg.parsimony_k
+            )
+            rule_desc = (
+                SELECTION_RULE
+                if self.cfg.selection_rule == "best"
+                else f"one-SE rule (k={self.cfg.parsimony_k}) on the hidden split"
+            )
             write_json(final / "selection.json", {
-                "selected": ranking[0].entry_id,
-                "rule": SELECTION_RULE,
+                "selected": winner.entry_id,
+                "rule": rule_desc,
+                "selection_rule": self.cfg.selection_rule,
+                "parsimony_k": self.cfg.parsimony_k,
+                "complexity": {eid: cx.to_record() for eid, cx in complexities.items()},
                 "ranking": [row.to_record() for row in ranking],
             })
         selection = read_json(final / "selection.json")
@@ -614,7 +919,26 @@ class Run:
         return scores
 
     def _lockbox_score(self, entry) -> dict:
-        result = self._run_job(entry.model_path.resolve(), entry.entry_id, "lockbox", draws=entry.fit().draws)
+        draws = entry.fit().draws
+        cache_key: str | None = None
+        if self.cache is not None:
+            cache_key = fit_cache_key(
+                model_source=entry.model_path.read_bytes(),
+                data_hash=self.data_hash,
+                split_json_hash=self.split_json_hash,
+                contract=self.contract.name,
+                contract_options=self.cfg.contract_options,
+                family=self.task.family,
+                fitter=self.cfg.fitter.name,
+                fitter_options=self.cfg.fitter.options,
+                seed=derived_seed(self.cfg.split.seed, entry.entry_id),
+                split_mode="lockbox",
+                draws=draws,
+            )
+            cached_score = self.cache.get_lockbox(cache_key)
+            if cached_score is not None:
+                return {"score": cached_score, "error": None}
+        result = self._run_job(entry.model_path.resolve(), entry.entry_id, "lockbox", draws=draws)
         if result["status"] == "model_failure":
             return {"score": None, "error": result["reason"]}
         try:
@@ -623,6 +947,8 @@ class Run:
             return {"score": None, "error": "its predictions for lockbox trials are invalid"}
         if not math.isfinite(score):
             return {"score": None, "error": "the lockbox log-likelihood is not finite"}
+        if self.cache is not None and cache_key is not None:
+            self.cache.put_lockbox(cache_key, score)
         return {"score": score, "error": None}
 
 def run(cfg: RunConfig, backend: AgentBackend | None = None) -> dict[str, Any]:

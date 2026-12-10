@@ -8,7 +8,7 @@ once.
 The task, the model contract, the fitter and the agent backend are plug-ins chosen in each run's
 config. See `docs/design.md` for the interfaces.
 
-**Status: steps 1 to 3 of the build plan are built, and much of step 4's loop (no critic yet).**
+**Status: steps 1 to 3 of the build plan are built, and much of step 4's loop (the critic is not wired in yet).**
 What exists:
 
 - the `predictive` contract; the families `bernoulli`, `categorical_varying`, `poisson`,
@@ -18,16 +18,21 @@ What exists:
   sandbox (`bwrap` on Linux, Seatbelt on macOS); see `docs/sandbox.md`;
 - the agent backends `claude_code`, `codex`, `agy` and `opencode`, sandboxed, with usage limits,
   token spend and an optional budget, and the `stub` backend for tests;
-- resume, a run manifest with the code commit, and a lockbox scored once.
+- resume, a run manifest with the code commit, and a lockbox scored once;
+- the selection rules `best` and `one_se`, active-code complexity, an optional no-hand-set-numbers
+  gate, a fit cache and parallel slots;
+- the commands `check`, `run`, `check-model`, `status` and `report`.
 
-The `pymc_full` and `sequential_step` contracts and the critic stage are designs only
-(`docs/design.md`).
+The critic is a standalone package (`critic/`), not yet wired into the loop. The `pymc_full` and
+`sequential_step` contracts are designs only (`docs/design.md`).
 
 ## Try it
 
 ```sh
 uv sync
-uv run auto-psych-harness run --config examples/toy_binary/config.yaml   # writes examples/toy_binary/runs/toy
+uv run auto-psych-harness check --config examples/toy_binary/config.yaml    # sandbox, task, splits, seeds; writes nothing
+uv run auto-psych-harness run --config examples/toy_binary/config.yaml      # writes examples/toy_binary/runs/toy
+uv run auto-psych-harness status --config examples/toy_binary/config.yaml   # or report, for a Markdown summary
 uv run pytest -m "not slow"   # the fast suite: 222 tests in about 4 s
 uv run pytest                 # everything: 170 more tests, about 15 min (model workers, the sandbox, the CLI, the loop and MCMC)
 ```

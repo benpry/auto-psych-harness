@@ -11,11 +11,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Mapping
+from typing import Mapping, Sequence
 
 import numpy as np
 
+from auto_psych_harness.complexity import CodeComplexity
 from auto_psych_harness.fitting import FitResult
+
+SELECTION_RULES = ("best", "one_se")
 
 
 @dataclass(frozen=True)
@@ -25,10 +28,19 @@ class RankRow:
     gap: float      # best's score minus this entry's
     gap_se: float   # group-clustered SE of the gap
     n_params: int
+    ast_nodes: int | None = None
 
     def to_record(self) -> dict:
-        return {"entry_id": self.entry_id, "score": self.score, "gap": self.gap,
-                "gap_se": self.gap_se, "n_params": self.n_params}
+        record = {
+            "entry_id": self.entry_id,
+            "score": self.score,
+            "gap": self.gap,
+            "gap_se": self.gap_se,
+            "n_params": self.n_params,
+        }
+        if self.ast_nodes is not None:
+            record["ast_nodes"] = self.ast_nodes
+        return record
 
 
 def group_sums(fit: FitResult) -> dict[str, float]:
@@ -39,8 +51,16 @@ def group_sums(fit: FitResult) -> dict[str, float]:
     return sums
 
 
-def rank(fits: Mapping[str, FitResult]) -> list[RankRow]:
-    """Every entry, best first, with its clustered gap to the best."""
+def rank(
+    fits: Mapping[str, FitResult],
+    complexities: Mapping[str, CodeComplexity] | None = None,
+) -> list[RankRow]:
+    """Every entry, best first, with its clustered gap to the best.
+
+    When ``complexities`` is provided, attaches each entry's active-code
+    ``ast_nodes`` to its :class:`RankRow` for reporting and parsimony
+    tie-breaking.
+    """
     if not fits:
         raise ValueError("cannot rank an empty zoo")
     order = sorted(fits, key=lambda e: (-fits[e].score, e))
@@ -50,8 +70,56 @@ def rank(fits: Mapping[str, FitResult]) -> list[RankRow]:
         sums = group_sums(fits[entry_id])
         diffs = np.array([best[g] - sums[g] for g in sorted(best)])
         se = math.sqrt(len(diffs) * diffs.var(ddof=1)) if len(diffs) > 1 else 0.0
-        rows.append(RankRow(entry_id, fits[entry_id].score, float(diffs.sum()), se, fits[entry_id].n_params))
+        cx = complexities.get(entry_id) if complexities is not None else None
+        rows.append(
+            RankRow(
+                entry_id,
+                fits[entry_id].score,
+                float(diffs.sum()),
+                se,
+                fits[entry_id].n_params,
+                ast_nodes=cx.ast_nodes if cx is not None else None,
+            )
+        )
     return rows
+
+
+def select_winner(
+    rows: Sequence[RankRow],
+    *,
+    rule: str = "best",
+    parsimony_k: float = 1.0,
+) -> RankRow:
+    """Select the winning entry from a best-first ranking.
+
+    - ``rule == "best"``: highest score (``rows[0]``).
+    - ``rule == "one_se"``: among entries with ``row.gap <= parsimony_k * row.gap_se``
+      (``rows[0]`` always qualifies), pick fewest ``n_params``, breaking ties by
+      fewest ``ast_nodes`` (if available), then highest ``score``, then ``entry_id``.
+    """
+    if not rows:
+        raise ValueError("cannot select a winner from an empty ranking")
+    if not isinstance(rule, str) or rule not in SELECTION_RULES:
+        raise ValueError(f"unknown selection rule {rule!r}; expected one of {SELECTION_RULES}")
+    if (
+        isinstance(parsimony_k, bool)
+        or not isinstance(parsimony_k, (int, float))
+        or not math.isfinite(parsimony_k)
+        or parsimony_k <= 0
+    ):
+        raise ValueError(f"parsimony_k must be a positive finite number; got {parsimony_k!r}")
+    if rule == "best":
+        return rows[0]
+    eligible = [row for i, row in enumerate(rows) if i == 0 or row.gap <= parsimony_k * row.gap_se]
+    return min(
+        eligible,
+        key=lambda r: (
+            r.n_params,
+            r.ast_nodes if r.ast_nodes is not None else float("inf"),
+            -r.score,
+            r.entry_id,
+        ),
+    )
 
 
 def duplicate_of(fit: FitResult, zoo: Mapping[str, FitResult], tolerance: float) -> str | None:
