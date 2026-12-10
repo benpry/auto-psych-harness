@@ -275,8 +275,11 @@ times that (2^25 elements once peaked near 1.3 GB, about 40 bytes per element). 
 20,000 trials of 768-dimensional embeddings need `max_dist_elements: 15360000`: about 117 MiB
 per tensor and, at 40 bytes per element, about 0.6 GB at peak. The worker's byte cap on a
 reply's buffer (`dist_binary_cap`: at least 64 MiB, 4,096 floats per trial, at most 512 MiB)
-still applies, so a 768-dimensional `Normal` reply tops out near 43,000 trials whatever the
-cap.
+still applies to the phase-1 reply and to each phase-2 step, whatever the cap. With full-size
+`loc` and `scale`, a 768-dimensional `Normal` reply tops out near 43,690 / S trials for S draws
+(about 43,000 for an MLE fitter, about 218 at S = 200); a shared, broadcast `scale` doubles
+that. The run-open check does not cover this byte cap: broadcasting lets a reply's buffer be
+far smaller than its elements, so no useful lower bound exists.
 
 *Open issue (embeddings):* continuous models of RefBank message embeddings are wanted, but exact
 repeats break their scores. In the `refbank_embeddings` fixture 65% of trials repeat an earlier

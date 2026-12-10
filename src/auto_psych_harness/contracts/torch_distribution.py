@@ -872,8 +872,8 @@ class TorchDistributionContract:
             raise TaskError(
                 f"the torch_distribution contract's max_dist_elements ({self.max_dist_elements}) is too small "
                 f"for this run: one reply for the {split} split spans at least {need} broadcast elements "
-                f"({n_draws} draw(s) x {n} trials x {math.prod(event_shape)} values per response); set "
-                f"contract: {{name: torch_distribution, max_dist_elements: {need}}} or more (about "
+                f"({n_draws} draw(s) x {n} trials x {math.prod(event_shape)} values per response); add "
+                f"max_dist_elements: {need} (or more) to the run's contract options (about "
                 f"{8 * need / 2**20:.0f} MiB of float64 per parameter tensor, and log_prob's temporaries "
                 f"a few times that)"
             )
