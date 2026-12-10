@@ -185,9 +185,9 @@ def test_assign_splits_values_errors():
     with pytest.raises(ValueError, match="unassigned"):
         assign_splits(df, "group", cfg_drop)
 
-    # Empty split when a configured value is absent from the data.
+    # A configured value absent from the data.
     cfg_empty = SplitConfig(strategy="values", by="exp", hidden_values=("z",), lockbox_values=("c",))
-    with pytest.raises(ValueError, match="empty"):
+    with pytest.raises(ValueError, match="match no"):
         assign_splits(df, "group", cfg_empty)
 
     # Varies within group.

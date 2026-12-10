@@ -26,7 +26,9 @@ strategies are supported via ``assign_splits``:
   ``visible``, ``hidden`` or ``lockbox`` and constant within every group.
 - ``values``: map values of a constant-per-group column (``by``) to
   ``lockbox_values``, ``hidden_values`` and ``visible_values`` (or all
-  remaining values when ``visible_values`` is omitted).
+  remaining values when ``visible_values`` is omitted). Every listed value
+  must occur in the data (compared as strings), so a typo cannot send the
+  groups it meant to hold out to visible.
 """
 
 from __future__ import annotations
@@ -171,6 +173,14 @@ def assign_splits(df: pd.DataFrame, group_column: str, split: SplitConfig) -> di
                 if overlap:
                     raise ValueError(f"split.{name_a} and split.{name_b} overlap on {overlap}")
         group_to_val = _group_attribute(df, group_column, groups, split.by)
+        present = set(group_to_val.values())
+        for name, listed in sets:
+            unmatched = sorted(listed - present)
+            if unmatched:
+                raise ValueError(
+                    f"split.{name} entries match no {split.by!r} value in the data: {unmatched} "
+                    f"(values are compared as strings, so 1 does not match 1.0)"
+                )
         assignment = {}
         unassigned: set[str] = set()
         for group, val in group_to_val.items():

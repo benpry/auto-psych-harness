@@ -116,7 +116,9 @@ class Task(Protocol):
   - `values`: maps values of `split.by` (as strings) via `lockbox_values`, `hidden_values` and
     optional `visible_values`; when `visible_values` is omitted, all remaining values go to
     `visible`, and when specified, any unassigned value raises `TaskError` (no silently dropped
-    rows).
+    rows). Every listed value must occur in the data, compared as strings (so YAML `1` does not
+    match data `1.0`), else `TaskError`: a typo must not send the groups it meant to hold out
+    to `visible`.
 - **`context(rows, history)`** gives models everything they may read about `rows`, which come
   without the response and `response_derived_columns`. `history` holds rows with responses; a
   trial's context may use the earlier trials of its own group. The visible split's context is
@@ -414,7 +416,7 @@ in slot order. A rejection's `reason` reaches agents and never describes held-ou
 |---|---|---|
 | Model failure | anything after the handshake: an exception, the worker dying, the time limit, a reply over the cap or of the wrong shape, a forged `error`, any phase-2 failure; an unreadable model file; invalid held-out predictions; an untrusted fit; a duplicate; no file; an unfinished evaluation | the candidate is rejected |
 | Infrastructure failure | a worker that fails before `ready` (task code that cannot load included); every seed failing with the same exception type; an agent `limit` or `error` | `InfrastructureError`; the round is not recorded and reruns on resume |
-| Task error | responses invalid for their family and context; data-dependent split errors (missing/varying column, unassigned values, empty split) | `TaskError` when the run opens |
+| Task error | responses invalid for their family and context; data-dependent split errors (missing/varying column, unassigned or unmatched values, empty split) | `TaskError` when the run opens |
 
 Seeds are trusted: if every seed fails alike, the task is blamed. That rule is also the
 backstop for a harness bug after the handshake, which would reject every model alike.
