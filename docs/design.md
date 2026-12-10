@@ -441,7 +441,9 @@ in slot order. A rejection's `reason` reaches agents and never describes held-ou
 | Infrastructure failure | a worker that fails before `ready` (task code that cannot load included); every seed failing with the same exception type; an agent `limit` or `error` | `InfrastructureError`; the round is not recorded and reruns on resume |
 | Task error | responses invalid for their family and context; data-dependent split errors (missing/varying column, unassigned values, empty split) | `TaskError` when the run opens |
 
-Seeds are trusted: if every seed fails alike, the task is blamed. That rule is also the
+Seeds pass the same gates as candidates (model file, contract, trusted fit, duplicate) except
+the hand-set-numbers gate, which applies only to agents' candidates and repairs: seeds are
+human-written reference models. Seeds have no time limit. Seeds are trusted: if every seed fails alike, the task is blamed. That rule is also the
 backstop for a harness bug after the handshake, which would reject every model alike.
 
 **Limits.** Candidates get `model_timeout_s` after the handshake, both phases; seeds are not

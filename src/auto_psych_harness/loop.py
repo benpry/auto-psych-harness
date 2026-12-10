@@ -318,8 +318,10 @@ class Run:
 
     def evaluate(self, model_path: Path, entry_id: str) -> Evaluation:
         """Gate one model file: it is a readable regular file
-        (``modelfile.py``), meets the contract, fits to a trusted and finite
-        held-out log-likelihood, and duplicates no zoo entry. Its bytes are
+        (``modelfile.py``), has no hand-set numbers (with ``no_hand_set_numbers``;
+        agents' candidates only, never seeds), meets the contract, fits to a
+        trusted and finite held-out log-likelihood, and duplicates no zoo
+        entry. Its bytes are
         read once; the same bytes go to the worker and, if admitted, to the
         zoo (``Evaluation.source``). Model code runs only in the worker
         (``worker.py``); the held-out responses never leave this process.
@@ -339,7 +341,7 @@ class Run:
             text = None
         if text is not None and model_file.param_names is not None:
             complexity = measure_complexity(text, n_params=len(model_file.param_names))
-        if text is not None and self.cfg.no_hand_set_numbers:
+        if text is not None and self.cfg.no_hand_set_numbers and not entry_id.startswith(SEED_PREFIX):
             try:
                 check_no_hand_set_numbers(text, model_file.name)
             except ContractViolation as exc:
@@ -459,7 +461,8 @@ class Run:
     # -- seeding -----------------------------------------------------------
 
     def seed_zoo(self) -> None:
-        """Admit the task's seeds through the candidates' gates. If every seed
+        """Admit the task's seeds through the candidates' gates, except the
+        hand-set-numbers gate (seeds are human-written). If every seed
         fails with the same exception type, the likelier culprit is the task
         (a context missing a key, say), so that raises ``InfrastructureError``.
         Each seed's evaluation is marked in ``seeding/`` while it runs, with
