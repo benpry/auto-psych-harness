@@ -15,9 +15,8 @@ $event_shape_clause $min_scale_clause
 
 Only exact allowlisted `torch.distributions` classes are accepted (custom subclasses are forbidden):
 
-- **Continuous:** `Normal`, `MultivariateNormal`, `LowRankMultivariateNormal`, `StudentT`,
-  `Laplace`, `Cauchy`, `LogNormal`, `Exponential`, `Gamma`, `Beta`, `Dirichlet`, `Uniform`
-- **Discrete:** `Bernoulli`, `Categorical`, `Poisson`, `NegativeBinomial`, `Geometric`
+- **Continuous:** `Normal`
+- **Discrete:** `Categorical`, `Poisson`, `NegativeBinomial`
 - **Compositions (recursive, max depth 8):** `Independent`, `MixtureSameFamily` (with a
   `Categorical` mixture distribution)
 

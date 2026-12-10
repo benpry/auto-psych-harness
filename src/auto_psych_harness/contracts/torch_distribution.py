@@ -14,7 +14,9 @@ A model file defines
 Security & wire protocol:
 - Only exact allowlisted ``torch.distributions`` classes are accepted
   (``type(dist) is cls``, never ``isinstance``), so custom subclasses cannot
-  forge ``.log_prob()``.
+  forge ``.log_prob()``: ``Normal``, ``Categorical``, ``Poisson``,
+  ``NegativeBinomial``, ``Independent`` and ``MixtureSameFamily`` (with a
+  ``Categorical`` mixture). Any other class fails closed.
 - Distributions cross the worker/harness boundary as a compact JSON schema tree
   (depth <= ``MAX_DIST_DEPTH``) plus one contiguous little-endian ``float64``
   binary buffer—never pickled and never executing model code in the harness.
@@ -53,39 +55,25 @@ MAX_TENSOR_NDIM = 8
 _MAX_WIRE_DIM = 2**31 - 1
 _MIN_SCALE_REL_TOL = 1e-12
 
-# Parameter lists for fixed-parameter leaf distributions.
+# Parameter lists for fixed-parameter leaf distributions. The allowlist is
+# deliberately short: every continuous class needs a density bound under
+# ``min_scale``, and Gamma, Beta, Dirichlet and LogNormal (removed, with the
+# other unused classes) have unbounded density however their scale is bounded.
+# Add a class back only when a task needs it and it has a density bound.
 _CONTINUOUS_LEAF_PARAMS: dict[str, tuple[str, ...]] = {
     "Normal": ("loc", "scale"),
-    "MultivariateNormal": ("loc", "scale_tril"),
-    "LowRankMultivariateNormal": ("loc", "cov_factor", "cov_diag"),
-    "StudentT": ("df", "loc", "scale"),
-    "Laplace": ("loc", "scale"),
-    "Cauchy": ("loc", "scale"),
-    "LogNormal": ("loc", "scale"),
-    "Exponential": ("rate",),
-    "Gamma": ("concentration", "rate"),
-    "Beta": ("concentration1", "concentration0"),
-    "Dirichlet": ("concentration",),
-    "Uniform": ("low", "high"),
 }
 
 _DISCRETE_LEAF_NAMES = frozenset({
-    "Bernoulli",
     "Categorical",
     "Poisson",
     "NegativeBinomial",
-    "Geometric",
 })
 
 _PROBS_OR_LOGITS_NAMES = frozenset({
-    "Bernoulli",
     "Categorical",
     "NegativeBinomial",
-    "Geometric",
 })
-
-_SCALE_ONLY_NAMES = frozenset({"Normal", "Laplace", "StudentT", "Cauchy"})
-_STDDEV_ONLY_NAMES = frozenset({"Exponential", "Gamma", "Beta", "Dirichlet"})
 
 ALL_ALLOWLISTED_NAMES = (
     tuple(sorted(_CONTINUOUS_LEAF_PARAMS))
@@ -168,66 +156,13 @@ def _check_min_scale_recursive(dist: Any, min_scale: float, torch: Any, cls_to_n
         return
     if name in _DISCRETE_LEAF_NAMES:
         return
-    if name in _SCALE_ONLY_NAMES:
+    if name == "Normal":
         scale = dist.scale
         if scale.numel() > 0:
             worst = float(scale.detach().min().cpu().item())
             if not math.isfinite(worst) or worst < tol:
                 raise ContractViolation(
                     f"{name} violates min_scale ({min_scale:g}): minimum scale {worst:.4g}"
-                )
-        return
-    if name == "LogNormal":
-        scale = dist.scale
-        if scale.numel() > 0:
-            worst_scale = float(scale.detach().min().cpu().item())
-            if not math.isfinite(worst_scale) or worst_scale < tol:
-                raise ContractViolation(
-                    f"LogNormal violates min_scale ({min_scale:g}): minimum scale {worst_scale:.4g}"
-                )
-            std = dist.stddev
-            worst_std = float(std.detach().min().cpu().item())
-            if math.isnan(worst_std) or worst_std < tol:
-                raise ContractViolation(
-                    f"LogNormal violates min_scale ({min_scale:g}): minimum stddev {worst_std:.4g}"
-                )
-        return
-    if name == "Uniform":
-        width = dist.high - dist.low
-        if width.numel() > 0:
-            worst = float(width.detach().min().cpu().item())
-            if not math.isfinite(worst) or worst < tol:
-                raise ContractViolation(
-                    f"Uniform violates min_scale ({min_scale:g}): minimum width {worst:.4g}"
-                )
-        return
-    if name in _STDDEV_ONLY_NAMES:
-        std = dist.stddev
-        if std.numel() > 0:
-            worst = float(std.detach().min().cpu().item())
-            if math.isnan(worst) or worst < tol:
-                raise ContractViolation(
-                    f"{name} violates min_scale ({min_scale:g}): minimum stddev {worst:.4g}"
-                )
-        return
-    if name == "MultivariateNormal":
-        tril = dist.scale_tril
-        if tril.numel() > 0:
-            svals = torch.linalg.svdvals(tril.detach().to(dtype=torch.float64))
-            worst = float(svals.min().cpu().item())
-            if not math.isfinite(worst) or worst < tol:
-                raise ContractViolation(
-                    f"MultivariateNormal violates min_scale ({min_scale:g}): minimum directional std {worst:.4g}"
-                )
-        return
-    if name == "LowRankMultivariateNormal":
-        cov_diag = dist.cov_diag
-        if cov_diag.numel() > 0:
-            worst_var = float(cov_diag.detach().min().cpu().item())
-            if not math.isfinite(worst_var) or worst_var < (min_scale ** 2) * (1.0 - _MIN_SCALE_REL_TOL):
-                raise ContractViolation(
-                    f"LowRankMultivariateNormal violates min_scale ({min_scale:g}): "
-                    f"minimum cov_diag {worst_var:.4g} < {min_scale ** 2:.4g}"
                 )
         return
     raise ContractViolation(f"cannot enforce min_scale on unsupported continuous distribution {name!r}")
@@ -798,9 +733,7 @@ class TorchDistributionContract:
         text = files("auto_psych_harness.contracts").joinpath("torch_distribution.md").read_text(encoding="utf-8")
         eff_min_scale = resolve_min_scale(self.min_scale, getattr(family, "min_scale", None))
         min_scale_clause = (
-            f"Every continuous distribution's scale (and the minimum directional standard deviation of "
-            f"`MultivariateNormal` / `sqrt(cov_diag)` of `LowRankMultivariateNormal`) must be at least "
-            f"`{eff_min_scale:g}`."
+            f"Every `Normal` scale must be at least `{eff_min_scale:g}`."
             if eff_min_scale is not None
             else "Keep continuous scales well-conditioned and strictly positive."
         )
