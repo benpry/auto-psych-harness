@@ -497,3 +497,25 @@ design.md now states the current design only. Background that used to sit there:
 - **A heuristic gate should say what it allows and state itself up front.** The hand-set-numbers
   gate exempts integers and epsilons ≤ 1e-6, is named in the proposer and repair prompts, and
   is documented as evadable (`1 / 2`, `float("0.3")`, `math.pi`).
+
+## 2026-12-10: step 4 critic in the loop
+
+- **Get visible-data predictions through the held-out reveal path, not a new worker frame.**
+  The critic's replicates need the incumbent's per-draw predictions for the visible trials;
+  passing the visible reveal steps as the split to predict, with the stored draws, returns them
+  through phase 2's exact-size frames, so `worker.py` and its wire format stay unchanged and the
+  worker never receives a held-out context (it fits nothing, trains on visible data only).
+- **Mark each untrusted-code step of a stage, not the whole stage.** The critic stage runs the
+  incumbent's code, then an agent call, then the critic's statistics. One marker around all three
+  would count a Ctrl-C during a long agent call as an attempt; a marker per code-running step
+  (`replicating.json`, `evaluating.json`) plus the `agent.json` boundary keeps "interrupted once:
+  retry; twice: give up and record" without charging the agent call twice.
+- **Leak tests need a sentinel that a text scan cannot miss and a probe that sees what never
+  reaches disk.** A string and a numeric sentinel in columns no model reads, set only on held-out
+  rows, must appear in no critic file or prompt; and a statistic that counts them must be 0 on the
+  human data, every replicate and every bootstrap, since the statistic workers' pickled data are
+  never written anywhere a scan could look.
+- **Tests should read which model is the incumbent, not assume it.** On the toy, the best seed on
+  the hidden split is `seed__bias`, not `seed__logistic_x`; the test reads `incumbent_before`.
+- **An optional config section that defaults off preserves `config_hash`** because the hash covers
+  the parsed YAML, not the resolved dataclass; the toy config's pinned hash test guards this.

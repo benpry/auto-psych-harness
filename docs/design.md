@@ -74,7 +74,8 @@ the harness or other jobs.
   code); a forged flag admits a fit that did not converge but cannot raise its score.
 
 **What agents learn from held-out data:** each zoo entry's summed hidden log-likelihood, its
-gap to the best and the gap's clustered SE; whether a candidate was admitted; the fixed
+gap to the best and the gap's clustered SE (and so which entry is the incumbent the critic
+examines); whether a candidate was admitted; the fixed
 rejection reasons that depend on held-out scores ("the held-out log-likelihood is not finite",
 "a held-out log-probability is above 0", the phase-2 reason); and the id a duplicate
 duplicates. Lockbox scores reach no agent.
@@ -293,11 +294,12 @@ class Fitter(Protocol):               # runs in the model worker
 
 `backend.run(AgentCall(call_id, prompt, workspace, model_filename, model, timeout_s))` returns an
 `AgentOutcome(status, limit, usage, detail)`; the engine has saved the prompt first. The call id
-(`round_002/slot_1`, `round_002/slot_1/repair`) is also the call's directory.
+(`round_002/slot_1`, `round_002/slot_1/repair`, `round_002/critic`) is also the call's directory.
 
 - `completed` or `timeout`: the engine gates what the agent wrote. `limit` (an account limit, with
   `waitable` and `resets_at`) or `error`: `InfrastructureError`.
-- `stub` copies a file keyed by `call_id` into the workspace (or nothing). The CLI backends
+- `stub` copies a file keyed by `call_id` into the workspace as `model_filename`, or a
+  directory's files under their own names (a stub critic's statistics), or nothing. The CLI backends
   (`claude_code`, `codex`, `agy`, `opencode`; `runtime/cli_agents.py`) run in their own process
   group inside the sandbox, stream to `agent.jsonl`, kill the group on timeout, and read limits
   and usage from structured JSON fields only (`runtime/limits.py`), never from prose.
@@ -340,6 +342,11 @@ parsimony_k: 1.0            # (> 0) the one_se rule's width, in clustered SEs of
 no_hand_set_numbers: false  # reject agents' models with hand-set float literals outside PARAMS (complexity.py)
 fit_cache: true             # reuse a trusted fit of the same bytes, data, split, options, seed and task code (fit_cache/)
 parallel_slots: true        # a round's slots run concurrently on a start-of-round snapshot; admission stays in slot order
+critic:                     # optional; absent means off, so existing configs keep their config_hash
+  enabled: false            # the critic stage before each round's slots (predictive contract only)
+  n_replicates: 200         # datasets simulated from the incumbent (2 / (n + 1) must be < 0.05)
+  n_bootstrap: 200          # (>= 2) whole-group bootstrap resamples of the visible data
+  top_misfits: 5            # (>= 1) how many misfits go into the proposer prompts
 ```
 
 `config_hash` hashes the parsed YAML before paths resolve. **Slot roles:** one slot explores;
@@ -361,6 +368,11 @@ entries after the best in rotation by round.
   seeding/                  <seed>.evaluating.json while a seed is evaluated
   seeding_complete.json
   rounds/round_002/
+    critic/                 with critic.enabled: prompt.md, agent.json, replicates.json (harness
+                            only), workspace/ (stat_*.py, data/visible.jsonl,
+                            data/replicates/, previous_results.json), critiques.md,
+                            critic.json (ok | failed | unfinished; the report), and
+                            replicating.json / evaluating.json markers while code runs
     slot_1/prompt.md        the full prompt
     slot_1/agent.json       AgentOutcome (boundary: the agent is not rerun)
     slot_1/evaluating.json  written before the gates, with the attempt count
@@ -488,6 +500,43 @@ platform and channel, with the open channels, is [`docs/sandbox.md`](sandbox.md)
 
 ## Critic
 
+With `critic.enabled`, each round starts with a critic stage (`Run.critic_stage`), in
+`rounds/round_RRR/critic/`, before the slots. It runs on the start-of-round incumbent (rank 1
+by hidden log-likelihood) and **uses the visible data only**:
+
+1. **Replicates.** A model worker gets the visible `ModelData` as its training data and the
+   visible trials' reveal steps as the split to predict, with the incumbent's stored draws (its
+   fit to the visible data), so it fits nothing and never sees a held-out context. From its
+   predictions the harness simulates `n_replicates` response vectors (`critic/ppc.py`;
+   replicate j samples every trial from draw j mod S with the family's `sample`), saved in
+   `replicates.json`. Each trial is sampled at its observed context, so for a task whose
+   contexts hold earlier responses the replicates condition on the human history.
+2. **The critic agent** runs through the run's `AgentBackend`, with its sandbox, timeout and
+   budget, as call `round_RRR/critic`. Its workspace (`prepare_critic_workspace`) holds the
+   visible rows and one table per replicate (both without the task's
+   `response_derived_columns`, which a replicate cannot keep consistent), the statistics and
+   report of the latest earlier round whose critique was scored, and nothing else; its prompt
+   (`prompts/critic.md`) gives the task, the incumbent's id, hypothesis and visible-fit
+   parameters. It writes `stat_*.py`. The stub backend maps the call id to a directory of
+   statistics.
+3. **Scoring.** `evaluate_statistics` (below) scores each statistic on the visible rows, the
+   replicates and `n_bootstrap` whole-group bootstraps of the visible rows (BH at 0.05). Workers
+   cannot read the task or run directory.
+4. **Prompts.** The `top_misfits` statistics by `|gap_human_sds|`, with name, description,
+   direction, human value, model mean ± SD, gap and q (`prompts.misfit_summary`), follow the
+   hypotheses tried in every proposer and repair prompt of the round.
+
+`critic.json` ends the stage: `ok` with the report, `failed` (the incumbent failed or predicted
+invalid values on the visible trials, the critic wrote more than `MAX_STATS` statistics, or a
+statistic file is unreadable), or `unfinished`. A failed or unfinished critique adds nothing to
+the prompts and the round goes on. **Resume:** a call whose `agent.json` exists is not made
+again (its cost is charged once). The replicate job and the scoring each run model or critic
+code under an attempt marker (`replicating.json`, `evaluating.json`): interrupted once, the step
+runs again; after `MAX_ATTEMPTS` (2) the critic is given up for that round and recorded as
+`unfinished`. An `InfrastructureError` (a worker that fails before `ready`, an agent `limit` or
+`error`) removes the marker and stops the run, as elsewhere. The critic needs the `predictive`
+contract (refused when the config loads otherwise).
+
 The standalone critic package (`critic/scoring.py`, `critic/evaluator.py`, `prompts/critic.md`)
 evaluates agent-written posterior predictive statistics against visible human data and simulated
 incumbent replicates without ever importing statistic code in the harness process:
@@ -522,8 +571,9 @@ incumbent replicates without ever importing statistic code in the harness proces
 
 ## Planned
 
-- **Wiring the critic** (above) in before a round's slots, its output entering the prompt like
-  the zoo summary.
+- A critic for the `torch_distribution` contract (replicates from the reconstructed
+  distributions), and replicates that simulate sequential tasks forward instead of
+  conditioning on the human history.
 - The `pymc_full` and `sequential_step` contracts (above).
 
 ## RefBank, sketched
