@@ -31,6 +31,7 @@ from scipy.optimize import minimize
 from scipy.stats import norm, rankdata
 
 from auto_psych_harness.data import ModelData
+from auto_psych_harness.errors import ContractViolation
 
 # The objective at a point where the log-likelihood is not finite.
 NON_FINITE_PENALTY = 1e10
@@ -173,6 +174,17 @@ def _require_numpyro(fitter_name: str):
     return jax, jnp, numpyro, dist, MCMC, NUTS
 
 
+def _require_torch(fitter_name: str):
+    try:
+        import torch
+    except ImportError:
+        raise ImportError(
+            f"{fitter_name} requires the optional 'torch' extra (torch>=2.2); "
+            f"install with `uv sync --extra torch` or `pip install 'auto-psych-harness[torch]'`"
+        ) from None
+    return torch
+
+
 class MLEFitter:
     """Maximum likelihood by L-BFGS-B (finite-difference gradients) from
     ``n_starts`` uniform starts within the bounds; the best start wins and
@@ -259,6 +271,73 @@ class JaxMLEFitter:
             params = dict(zip(names, map(float, best.x)))
             train_ll = float(np.sum(model.pointwise_loglik(params, train)))
 
+        note = "" if best.success else f"the optimizer did not converge: {best.message}"
+        return Fit(params, train_ll, bool(best.success), note)
+
+    def predict(self, model: Any, params: Mapping[str, float], context: Any, n: int) -> Any:
+        return model.predict(params, context, n)
+
+
+class TorchMLEFitter:
+    """Maximum likelihood by L-BFGS-B with exact PyTorch float64 autograd
+    gradients through ``-model.pointwise_loglik_torch(params, train).sum()``
+    across ``n_starts`` uniform starts within ``all_param_bounds``. One draw:
+    the estimate."""
+
+    name = "torch_mle"
+    predictive_draws = 1
+
+    def __init__(self, n_starts: int = 4, maxiter: int = 500) -> None:
+        self.n_starts = _positive_int("n_starts", n_starts)
+        self.maxiter = _positive_int("maxiter", maxiter)
+
+    def fit(self, model: Any, train: ModelData, *, seed: int) -> Fit:
+        torch = _require_torch(self.name)
+        param_bounds = _all_param_bounds(model)
+        names = list(param_bounds)
+        bounds = [param_bounds[n] for n in names]
+
+        if not names:
+            return Fit({}, float(np.sum(model.pointwise_loglik({}, train))), True, "")
+
+        def objective(theta: np.ndarray) -> tuple[float, np.ndarray]:
+            t_vec = torch.tensor(theta, dtype=torch.float64, requires_grad=True)
+            params = {name: t_vec[i] for i, name in enumerate(names)}
+            try:
+                nll = -model.pointwise_loglik_torch(params, train).sum()
+            except ContractViolation:
+                return NON_FINITE_PENALTY, np.zeros(len(names), dtype=np.float64)
+            val_f = float(nll.detach().cpu().item())
+            if not math.isfinite(val_f):
+                return NON_FINITE_PENALTY, np.zeros(len(names), dtype=np.float64)
+            if nll.requires_grad:
+                (grad,) = torch.autograd.grad(nll, (t_vec,), allow_unused=True)
+                grad_arr = (
+                    np.zeros(len(names), dtype=np.float64)
+                    if grad is None
+                    else np.asarray(grad.detach().cpu().numpy(), dtype=np.float64).copy()
+                )
+            else:
+                grad_arr = np.zeros(len(names), dtype=np.float64)
+            if not np.all(np.isfinite(grad_arr)):
+                return NON_FINITE_PENALTY, np.zeros(len(names), dtype=np.float64)
+            return val_f, grad_arr
+
+        rng = np.random.default_rng(seed)
+        results = [
+            minimize(
+                objective,
+                x0=[rng.uniform(lo, hi) for lo, hi in bounds],
+                jac=True,
+                method="L-BFGS-B",
+                bounds=bounds,
+                options={"maxiter": self.maxiter},
+            )
+            for _ in range(self.n_starts)
+        ]
+        best = min(results, key=lambda r: r.fun)
+        params = dict(zip(names, map(float, best.x)))
+        train_ll = float(np.sum(model.pointwise_loglik(params, train)))
         note = "" if best.success else f"the optimizer did not converge: {best.message}"
         return Fit(params, train_ll, bool(best.success), note)
 
@@ -496,6 +575,7 @@ FITTERS = {
     "mle": MLEFitter,
     "jax_mle": JaxMLEFitter,
     "numpyro_nuts": NumPyroNUTSFitter,
+    "torch_mle": TorchMLEFitter,
 }
 
 
