@@ -9,7 +9,7 @@ The backend works in ``call.workspace`` and returns an ``AgentOutcome``:
   an infrastructure failure, which stops the round without recording it.
 
 The four CLI backends (``claude_code``, ``codex``, ``agy``, ``opencode``) live in
-``auto_psych_harness.runtime.cli_agents`` and are registered here alongside
+``auto_psych_harness.runtime.cli_agents``; ``get_backend`` looks them up alongside
 ``stub``. Each builds a CLI argv, runs in its own process group (optionally
 sandboxed), streams output to ``agent.jsonl``, and parses limits and token usage
 from structured JSON fields rather than message text.
@@ -102,16 +102,12 @@ class StubAgentBackend:
         return AgentOutcome(status="completed")
 
 
-def _register_cli_backends() -> dict[str, type]:
+def get_backend(name: str, **options: Any) -> AgentBackend:
+    """Build the backend ``name`` (``stub`` or a CLI backend). The CLI backends are looked up
+    here, not at import, because ``runtime.cli_agents`` imports this module."""
     from auto_psych_harness.runtime.cli_agents import CLI_BACKENDS
 
-    return {"stub": StubAgentBackend, **CLI_BACKENDS}
-
-
-BACKENDS: dict[str, type] = _register_cli_backends()
-
-
-def get_backend(name: str, **options: Any) -> AgentBackend:
-    if name not in BACKENDS:
-        raise KeyError(f"no agent backend named {name!r}; known: {sorted(BACKENDS)}")
-    return BACKENDS[name](**options)
+    backends = {"stub": StubAgentBackend, **CLI_BACKENDS}
+    if name not in backends:
+        raise KeyError(f"no agent backend named {name!r}; known: {sorted(backends)}")
+    return backends[name](**options)
