@@ -917,6 +917,23 @@ def test_seatbelt_claude_and_agy_see_the_login_keychain_unless_claude_has_a_toke
         assert (keychains / "login.keychain-db").exists()  # removal never follows the link
 
 
+@macos_only
+def test_seatbelt_agent_sees_no_billing_variable_unless_the_run_opts_in(tmp_path):
+    """Live: the environment a sandboxed agent actually sees on macOS."""
+    home = _fake_user_home(tmp_path)
+    for allow, expect in ((False, set()), (True, {"ANTHROPIC_API_KEY"})):
+        agent_dir, workspace = _agent_dirs(tmp_path / f"allow-{allow}")
+        cmd, env = seatbelt_agent_command(
+            ["/usr/bin/env"], backend="claude_code", workspace=workspace, agent_dir=agent_dir,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(home), **_BILLING_ENV}, allow_api_billing=allow,
+        )
+        out = subprocess.run(cmd, env=env, cwd=workspace, capture_output=True, text=True, check=True).stdout
+        seen = {line.split("=", 1)[0] for line in out.splitlines()}
+        assert seen & set(_BILLING_ENV) == expect, allow
+        assert (agent_dir / ".home" / "Library" / "Keychains").is_symlink() is not allow
+        remove_private_home(agent_dir)
+
+
 def test_bwrap_agent_binds_only_backend_credentials_read_only(tmp_path):
     home = _fake_user_home(tmp_path)
     expected = {

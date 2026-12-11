@@ -273,6 +273,24 @@ def test_a_codex_run_whose_extra_args_override_the_chatgpt_login_is_refused(tmp_
     assert not cfg.run_dir.exists()
 
 
+def test_agent_options_cannot_opt_in_to_api_billing(tmp_path):
+    """Only ``agent.allow_api_billing`` opts in; the same key in ``agent.options`` does not."""
+    cfg = _real_agent_cfg(tmp_path, allow_agent_network_on_macos=True)
+    opencode = replace(cfg.agent, backend="opencode", options={"allow_api_billing": True})
+    with pytest.raises(ValueError, match="allow_api_billing"):
+        Run(replace(cfg, agent=opencode), backend=None)
+    assert not cfg.run_dir.exists()
+
+
+@pytest.mark.slow
+def test_agent_options_cannot_hand_the_backend_api_billing(tmp_path):
+    cfg = _real_agent_cfg(tmp_path, allow_agent_network_on_macos=True)
+    cfg = replace(cfg, agent=replace(cfg.agent, options={"allow_api_billing": True}))
+    with pytest.warns(UserWarning) if sys.platform == "darwin" else _no_warning():
+        opened = Run(cfg, backend=None)
+    assert opened.backend.allow_api_billing is False
+
+
 def test_an_opencode_run_without_the_api_billing_opt_in_is_refused_before_it_starts(tmp_path):
     cfg = _real_agent_cfg(tmp_path, allow_agent_network_on_macos=True)
     cfg = replace(cfg, agent=replace(cfg.agent, backend="opencode"))
