@@ -111,7 +111,8 @@ Caveats:
 Princeton Della: x86-64, RHEL 9.8, `/usr/bin/bwrap` 0.6.3, user namespaces enabled on login and
 cpu compute nodes alike.
 
-- **Suites.** Fast suite on the login node: 568 passed, 2 skipped (both platform skips). Full
+- **Suites.** Fast suite: 568 passed, 2 skipped (both platform skips), on the login node at
+  `2e39383` (not logged) and on cpu node `della-h14n3` at the fix commit (logged). Full
   suite on a cpu compute node (`della-h16n2`, 38 min): 776 passed, 16 skipped (macOS-only tests
   and the non-x86 seccomp check), 3 failed. All 3 failures were tests that called
   `seatbelt_agent_command` without the macOS skip marker; `/usr/bin/sandbox-exec` is absent on
@@ -126,10 +127,12 @@ cpu compute nodes alike.
   that file read-only at `~/.claude/.credentials.json`, so the Linux claude login path is
   plumbed but unverified until someone logs in again on Della.
 - **`network: false`.** Probed through `ClaudeCodeBackend._run_once` with a stand-in CLI. The
-  CLI process reaches `api.anthropic.com`. A shell the CLI starts through `$SHELL`
-  (`/.agent_shell/bash`) gets `EACCES` for `AF_INET`/`AF_INET6` stream and datagram sockets,
-  so DNS, a direct-IP connect and connecting to the proxy all fail. With `network: true` the
-  shell reaches the host.
+  CLI process reaches `api.anthropic.com` through the compute-node proxy. A shell the CLI
+  starts through `$SHELL` (`/.agent_shell/bash`) cannot connect to the proxy (curl exit 7)
+  with `network: false`, and gets through (HTTP 404) with `network: true`. The probe's
+  direct-IP and Python-socket lines produced no output (DNS fails on compute nodes, so there
+  was no address to try); the socket refusal itself is shown by
+  `test_no_network.py::test_wrapper_blocks_inet_sockets_on_x86_linux`, which passed on Della.
 - **Compute-node network.** Without a proxy, compute nodes can't resolve external hosts. With
   `module load proxy/default` (sets `http_proxy`/`https_proxy`, which pass the agent
   allowlist), `api.anthropic.com` and `api.openai.com` answer, both from the node and from the
