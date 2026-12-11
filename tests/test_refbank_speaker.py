@@ -603,3 +603,62 @@ def test_the_real_data_configs_raise_the_element_cap_for_the_default_subset(name
     cap = load_config(REFBANK / name).contract_options["max_dist_elements"]
     visible = 12_376 * 0.8 * 0.6
     assert cap >= 1.1 * visible * (2 * 768 + 2)
+
+
+# --- review fixes: clear CLI errors, caches keyed by dataset subset -------------------------------
+
+
+def test_a_missing_image_folder_or_metadata_file_is_a_clear_error(tmp_path):
+    cli = embed_cli()
+    data = copy_tables(tmp_path / "d")
+    images = tmp_path / "images"
+    images.mkdir()
+
+    def run(**kw):
+        cli.main(cli.Args(data_dir=data, utterance_model="m", clip=True, **kw), encode_texts=FakeTextEncoder(),
+                 encode_images=lambda paths: np.ones((len(paths), 4)))
+
+    with pytest.raises(SystemExit, match=r"--image-dir .*nowhere.* is not a folder"):
+        run(image_dir=tmp_path / "nowhere")
+    with pytest.raises(SystemExit, match=r"--image-metadata .*absent\.csv.* does not exist"):
+        run(image_dir=images, image_metadata=tmp_path / "absent.csv")
+
+
+def test_metadata_without_the_expected_columns_names_the_file_and_the_columns(tmp_path):
+    cli = embed_cli()
+    data = copy_tables(tmp_path / "d")
+    images = tmp_path / "images"
+    images.mkdir()
+    meta = tmp_path / "meta.csv"
+    pd.DataFrame({"image_id": ["img_01"], "path": ["a.svg"]}).to_csv(meta, index=False)
+    with pytest.raises(SystemExit, match=r"meta\.csv.*image_path"):
+        cli.main(cli.Args(data_dir=data, utterance_model="m", clip=True, image_dir=images, image_metadata=meta),
+                 encode_texts=FakeTextEncoder(), encode_images=lambda paths: np.ones((len(paths), 4)))
+
+
+def test_a_dataset_subset_has_its_own_cache_name():
+    sd = speaker_data()
+    assert sd.cache_path(FIXTURE, "utterances", "a/m", datasets=("b2020_x", "a2019_y")).name == \
+        "utterances__a--m__a2019_y+b2020_x.npz"
+    assert sd.cache_path(FIXTURE, "utterances", "a/m", datasets=None).name == "utterances__a--m.npz"
+
+
+def test_embedding_a_subset_leaves_the_full_cache_alone_and_the_task_reads_either(tmp_path):
+    cli = embed_cli()
+    sd = speaker_data()
+    data = copy_tables(tmp_path / "d", edit={"trials.csv": lambda t: t.assign(
+        dataset_id=np.where(t["game_id"].astype(int) <= 4, "other2020_dataset", t["dataset_id"]))})
+    cli.main(cli.Args(data_dir=data, utterance_model="m"), encode_texts=FakeTextEncoder())
+    full = sd.cache_path(data, "utterances", "m")
+    before = full.read_bytes()
+    cli.main(cli.Args(data_dir=data, utterance_model="m", datasets=("other2020_dataset",)),
+             encode_texts=FakeTextEncoder())
+    assert full.read_bytes() == before
+    subset = sd.cache_path(data, "utterances", "m", datasets=("other2020_dataset",))
+    assert len(sd.read_cache(subset)["keys"]) == len(sd.speaker_trials(data, datasets=("other2020_dataset",)))
+    rows = sd.load_speaker_data(data, utterance_model="m", datasets=("other2020_dataset",),
+                                reference_fraction=0.0).rows
+    assert set(rows["dataset_id"]) == {"other2020_dataset"}
+    subset.unlink()   # without its own cache, a subset reads the full one
+    assert len(sd.load_speaker_data(data, utterance_model="m", datasets=("other2020_dataset",),
+                                    reference_fraction=0.0).rows) == len(rows)
