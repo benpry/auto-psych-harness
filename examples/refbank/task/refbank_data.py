@@ -13,7 +13,7 @@ error.
 
 - the choices table is ``selections`` (export, ``refbankr``) or ``choices``
   (codebook): ``trial_id``, ``player_id``, ``selected_image`` (codebook
-  ``choice_id``): an image id, ``timed_out`` or ``unk``; ``time_stamp``;
+  ``choice_id``): an image id, ``timed_out`` or ``unk``;
 - ``trials``: ``trial_id``, ``game_id``, ``room_num``, ``trial_num``,
   ``round_num`` (codebook ``rep_num``), ``image_options`` (codebook
   ``option_set``: image ids joined by ``;``, or a list), ``target_image``
@@ -21,11 +21,12 @@ error.
   is unique by (``game_id``, ``room_num``, ``trial_num``): parallel rooms of
   one game share trial numbers (``validate.R``);
 - ``messages``: ``trial_id``, ``role`` (``describer`` or ``matcher``),
-  ``text``, ``message_num`` (codebook ``message_number``), ``time_stamp``, and
-  optionally ``message_irrelevant``.
+  ``text``, ``message_num`` (codebook ``message_number``), and optionally
+  ``message_irrelevant``.
 
-``time_stamp`` (seconds into the trial) must be present in both tables, but
-``validate.R`` lets its values be missing; see :func:`load_listener_data`.
+``time_stamp`` (seconds into the trial) in ``selections`` and ``messages`` is
+read only by :func:`load_listener_data` with ``filter_by_time_stamp=True``,
+which then requires it; ``validate.R`` lets its values be missing.
 
 Each table is read from ``<name>.csv`` or ``<name>.parquet`` (Parquet needs
 ``pyarrow``: ``uv sync --extra parquet``). Other columns are ignored. Missing tables or columns, a
@@ -48,13 +49,12 @@ import pandas as pd
 
 CHOICE_TABLE_NAMES = ("selections", "choices")   # the export's name first, then the codebook's
 DROPPED_CHOICES = ("timed_out", "unk")           # no choice made; an unrecorded wrong choice
-UNTIMED_MODES = ("error", "omit")
 
 REQUIRED_COLUMNS = {
     "trials": ("trial_id", "game_id", "room_num", "trial_num", "round_num", "image_options", "target_image",
                "describer"),
-    "selections": ("trial_id", "player_id", "selected_image", "time_stamp"),
-    "messages": ("trial_id", "role", "text", "message_num", "time_stamp"),
+    "selections": ("trial_id", "player_id", "selected_image"),
+    "messages": ("trial_id", "role", "text", "message_num"),
 }
 CODEBOOK_NAMES = {   # codebook name -> export name, per table
     "trials": {"rep_num": "round_num", "option_set": "image_options", "target": "target_image"},
@@ -85,10 +85,11 @@ def _find_table(data_dir: Path, table: str) -> Path:
     return found[0]
 
 
-def read_table(data_dir: Path, table: str) -> pd.DataFrame:
+def read_table(data_dir: Path, table: str, also_required: tuple[str, ...] = ()) -> pd.DataFrame:
     """One RefBank table (``trials``, ``selections`` or ``messages``) from
     ``data_dir``, with codebook column names renamed to the export's and the
-    required columns checked. CSV values are read as strings."""
+    required columns, plus ``also_required``, checked. CSV values are read as
+    strings."""
     path = _find_table(data_dir, table)
     if path.suffix == ".csv":
         df = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
@@ -103,7 +104,7 @@ def read_table(data_dir: Path, table: str) -> pd.DataFrame:
             raise RefBankDataError(f"{path} has both {codebook!r} (codebook name) and {export!r} (export name); "
                                    f"keep one")
     df = df.rename(columns=CODEBOOK_NAMES[table])
-    missing = [c for c in REQUIRED_COLUMNS[table] if c not in df.columns]
+    missing = [c for c in REQUIRED_COLUMNS[table] + also_required if c not in df.columns]
     if missing:
         aliases = {v: k for k, v in CODEBOOK_NAMES[table].items()}
         named = [f"{c} (or {aliases[c]})" if c in aliases else c for c in missing]
@@ -155,17 +156,19 @@ def _trials(data_dir: Path) -> pd.DataFrame:
     return trials
 
 
-def _messages(data_dir: Path) -> pd.DataFrame:
-    """The messages with text, in ``message_num`` order within each trial,
-    ``time_stamp`` as floats (NaN when missing)."""
-    messages = read_table(data_dir, "messages")
+def _messages(data_dir: Path, timed: bool = False) -> pd.DataFrame:
+    """The messages with text, in ``message_num`` order within each trial.
+    With ``timed``, ``time_stamp`` is required and read as floats (NaN when
+    missing); otherwise it is not read."""
+    messages = read_table(data_dir, "messages", ("time_stamp",) if timed else ())
     messages["trial_id"] = messages["trial_id"].astype(str)
-    messages = messages.dropna(subset=["text"]).assign(message_num=lambda m: m["message_num"].astype(float),
-                                                       time_stamp=lambda m: m["time_stamp"].astype(float))
+    messages = messages.dropna(subset=["text"]).assign(message_num=lambda m: m["message_num"].astype(float))
+    if timed:
+        messages["time_stamp"] = messages["time_stamp"].astype(float)
     return messages.sort_values(["trial_id", "message_num"], kind="stable")
 
 
-def load_listener_data(data_dir: Path, untimed_messages: str = "error"
+def load_listener_data(data_dir: Path, filter_by_time_stamp: bool = False
                        ) -> tuple[pd.DataFrame, dict[str, list[dict]]]:
     """The listener task's rows and its trial records.
 
@@ -178,14 +181,16 @@ def load_listener_data(data_dir: Path, untimed_messages: str = "error"
     0-based index in ``option_set``); ``correct``. Sorted by game, trial
     number, room and player.
 
-    ``messages`` holds only the messages sent **before the trial's first
-    choice** (strictly earlier ``time_stamp`` than every selection of the
-    trial, ``timed_out`` and ``unk`` ones included), in ``message_num`` order,
-    each ``{"role", "text"}``. Later chat ("no, the other one") can reveal the
-    outcome, so it reaches only later trials, through the records. When a
-    message's or a selection's time stamp is missing, ``untimed_messages``
-    decides: ``"error"`` (the default) raises; ``"omit"`` shows no message
-    whose time relative to the first choice is unknown.
+    ``messages`` holds the trial's messages in ``message_num`` order, each
+    ``{"role", "text"}``. By default it holds all of them and no time stamp is
+    read, so it includes chat sent after the choice ("no, the other one"),
+    which can carry feedback about the outcome. With
+    ``filter_by_time_stamp=True`` it holds only the messages sent **before
+    the trial's first choice** (strictly earlier ``time_stamp`` than every
+    selection of the trial, ``timed_out`` and ``unk`` ones included); later
+    chat then reaches only later trials, through the records. The filter
+    needs the ``time_stamp`` columns, and a missing message or selection time
+    stamp on a kept trial raises :class:`RefBankDataError`.
 
     **Records**: per game, every trial (all rooms; excluded ones and ones
     whose choices were all dropped included) sorted by trial number and room,
@@ -193,37 +198,24 @@ def load_listener_data(data_dir: Path, untimed_messages: str = "error"
     "target", "messages", "dropped"}``: all its messages, and the players
     whose choice was dropped (outcome unknown).
     """
-    if untimed_messages not in UNTIMED_MODES:
-        raise ValueError(f"untimed_messages must be one of {UNTIMED_MODES}; got {untimed_messages!r}")
     data_dir = _export_dir(data_dir)
-    trials, messages = _trials(data_dir), _messages(data_dir)
-    selections = read_table(data_dir, "selections")
+    trials, messages = _trials(data_dir), _messages(data_dir, filter_by_time_stamp)
+    selections = read_table(data_dir, "selections", ("time_stamp",) if filter_by_time_stamp else ())
     selections["trial_id"] = selections["trial_id"].astype(str)
     selections["player_id"] = selections["player_id"].astype(str)
     selections["selected_image"] = selections["selected_image"].astype(str)
-    selections["time_stamp"] = selections["time_stamp"].astype(float)
     orphans = sorted(set(selections["trial_id"]) - set(trials["trial_id"]))
     if orphans:
         raise RefBankDataError(f"{int(selections['trial_id'].isin(orphans).sum())} selection(s) name a trial_id "
                                f"not in the trials table, e.g. {orphans[:5]}; export matching tables")
 
-    first_choice = selections.groupby("trial_id")["time_stamp"].agg(lambda t: t.min() if t.notna().all() else np.nan)
     excluded = set(trials.loc[trials["excluded"], "trial_id"])
     dropped = selections["selected_image"].isin(DROPPED_CHOICES) | selections["trial_id"].isin(excluded)
     kept = selections[~dropped].merge(
         trials[["trial_id", "game_id", "room_num", "trial_num", "round_num", "option_set", "target_image"]],
         on="trial_id", how="inner")
 
-    before = messages["trial_id"].map(first_choice)
-    untimed = messages["time_stamp"].isna() | before.isna()
-    untimed_trials = set(messages.loc[untimed, "trial_id"]) & set(kept["trial_id"])
-    if untimed_trials and untimed_messages == "error":
-        raise RefBankDataError(
-            f"{len(untimed_trials)} trial(s) have a message or choice without a time_stamp, e.g. trial_id "
-            f"{sorted(untimed_trials)[:5]}, so it is unknown which messages came before the choice (later ones "
-            f"can reveal the outcome). Drop those trials, or build the task with untimed_messages=\"omit\" to "
-            f"show none of those messages")
-    shown = messages[~untimed & (messages["time_stamp"] < before)]
+    shown = _before_first_choice(messages, selections, set(kept["trial_id"])) if filter_by_time_stamp else messages
 
     def by_trial(m: pd.DataFrame) -> dict[str, list[dict[str, str]]]:
         return {t: [{"role": str(r), "text": str(x)} for r, x in zip(g["role"], g["text"])]
@@ -262,9 +254,26 @@ def load_listener_data(data_dir: Path, untimed_messages: str = "error"
     return rows, records
 
 
-def load_listener_trials(data_dir: Path, untimed_messages: str = "error") -> pd.DataFrame:
+def _before_first_choice(messages: pd.DataFrame, selections: pd.DataFrame, kept: set[str]) -> pd.DataFrame:
+    """The messages with a strictly earlier ``time_stamp`` than every selection
+    of their trial; raises if a kept trial has a message or a selection
+    without one."""
+    first_choice = selections["time_stamp"].astype(float).groupby(selections["trial_id"]).agg(
+        lambda t: t.min() if t.notna().all() else np.nan)
+    before = messages["trial_id"].map(first_choice)
+    untimed = messages["time_stamp"].isna() | before.isna()
+    untimed_trials = set(messages.loc[untimed, "trial_id"]) & kept
+    if untimed_trials:
+        raise RefBankDataError(
+            f"{len(untimed_trials)} trial(s) have a message or choice without a time_stamp, e.g. trial_id "
+            f"{sorted(untimed_trials)[:5]}, so it is unknown which messages came before the choice. Drop those "
+            f"trials, or build the task without filter_by_time_stamp to show all of each trial's messages")
+    return messages[messages["time_stamp"] < before]
+
+
+def load_listener_trials(data_dir: Path, filter_by_time_stamp: bool = False) -> pd.DataFrame:
     """The rows of :func:`load_listener_data`."""
-    return load_listener_data(data_dir, untimed_messages)[0]
+    return load_listener_data(data_dir, filter_by_time_stamp)[0]
 
 
 def load_message_lengths(data_dir: Path) -> pd.DataFrame:
