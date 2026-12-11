@@ -47,4 +47,3 @@ def test_a_stub_agent_run_fits_ranks_and_scores_the_speaker_seeds(config, seeds,
     lockbox = read_json(cfg.run_dir / "final/lockbox.json")
     assert set(lockbox["scores"]) == seeds
     assert all(s["error"] is None and np.isfinite(s["score"]) for s in lockbox["scores"].values())
-    print({e: round(f["heldout_score"], 1) for e, f in fits.items()})

@@ -31,9 +31,10 @@ The context (:meth:`SpeakerTask.context`) is a dict, one entry per trial:
 
 With ``image_model`` (the CLIP option) the context also has
 ``image_embeddings``, image id -> image embedding for the images in the
-trials' option sets that have one, and ``reference_means``, image id ->
-reference mean for every reference image that has an image embedding (the
-same for every trial), so a model can map image embeddings to utterances.
+trials' option sets and the reference images, those that have one; and
+``reference_means``, image id -> reference mean for every reference image
+that has an image embedding (the same for every trial), so a model can map
+image embeddings to utterances.
 
 This file and ``refbank_speaker_data.py`` are task code, copied for agents to
 read; neither reads data on import.
@@ -121,7 +122,7 @@ class SpeakerTask(_RefBankTask):
             "history": _prefixes(rows, games),
         }
         if data.image_embeddings is not None:
-            shown = {i for s in option_sets for i in s} | set(targets)
+            shown = {i for s in option_sets for i in s} | set(targets) | set(data.reference_means)
             context["image_embeddings"] = {k: data.image_embeddings[k] for k in sorted(shown)
                                            if k in data.image_embeddings}
             context["reference_means"] = {k: v for k, v in data.reference_means.items() if k in data.image_embeddings}

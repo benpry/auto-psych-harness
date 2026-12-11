@@ -1,0 +1,16 @@
+# The RefBank speaker task (task/description_speaker.md) on the synthetic speaker
+# fixture (task/fixture_speaker/: no real data, 16-D synthetic embeddings). Seeds
+# only: the stub agent proposes nothing. No agent is called.
+schema_version: 1
+label: exploratory
+run_dir: runs/speaker_fixture
+task: task/task_speaker_fixture.py
+# min_scale is a fixed floor on every Normal scale: a model that copies an earlier
+# utterance can still not put a point mass on an exact repeat (README, "Speaker task").
+contract: {name: torch_distribution, is_discrete: false, min_scale: 0.01}
+fitter: {name: torch_mle, n_starts: 2}
+agent: {backend: stub}
+rounds: 1
+slots: 1
+split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
+duplicate_tolerance: 0.001
