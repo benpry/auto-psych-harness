@@ -82,14 +82,19 @@ def _seed(name):
 
 
 def test_seed_parameters_are_prior_quantiles_of_the_pymc_priors():
-    """The harness's uniform prior on each quantile gives exactly the source's priors."""
+    """The harness's uniform prior on each quantile gives exactly the source's priors (in
+    float64, as the JAX fitters predict)."""
+    import jax
+
     q = np.linspace(0.005, 0.995, 41)
-    for name in SEEDS:
-        np.testing.assert_allclose(np.asarray(_seed(name).beta22_quantile(q)), stats.beta(2, 2).ppf(q), atol=1e-9)
-    tenenbaum = _seed("tenenbaum_rules_similarity")
-    # sigma ~ LogNormal(log 10, 0.75); q_sigma is its upper-tail quantile, so large sigma has small q.
-    np.testing.assert_allclose(np.asarray(tenenbaum.sigma_quantile(q)), stats.lognorm(s=0.75, scale=10).isf(q),
-                               rtol=1e-12)
+    with jax.enable_x64():
+        for name in SEEDS:
+            np.testing.assert_allclose(np.asarray(_seed(name).beta22_quantile(q)), stats.beta(2, 2).ppf(q),
+                                       atol=1e-9)
+        tenenbaum = _seed("tenenbaum_rules_similarity")
+        # sigma ~ LogNormal(log 10, 0.75); q_sigma is its upper-tail quantile, so large sigma has small q.
+        np.testing.assert_allclose(np.asarray(tenenbaum.sigma_quantile(q)),
+                                   stats.lognorm(s=0.75, scale=10).isf(q), rtol=1e-12)
     independent = _seed("bigelow_piantadosi_independent")
     assert len(independent.NAMES) == 44 and len(set(independent.NAMES)) == 44
     assert list(independent.PARAMS) == ["q_lambda_0"] + [f"q_{n}" for n in independent.NAMES]
