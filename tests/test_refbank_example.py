@@ -89,8 +89,9 @@ def test_the_loader_drops_timed_out_unknown_and_excluded_choices():
     assert len(df) == int((~dropped).sum())
 
 
-def test_by_default_the_current_messages_are_all_the_trials_messages_in_recorded_order():
-    df = refbank_data().load_listener_trials(FIXTURE)
+def test_by_default_the_current_messages_are_all_the_trials_messages_in_recorded_order(tmp_path):
+    shuffled = copy_fixture(tmp_path / "export", edit={"messages.csv": lambda d: d.sample(frac=1, random_state=0)})
+    df = refbank_data().load_listener_trials(shuffled)
     late = 0
     for trial_id, messages in zip(df["trial_id"], df["messages"]):
         everything = raw_messages(trial_id)
@@ -121,7 +122,8 @@ def test_the_time_stamp_filter_keeps_only_messages_sent_before_the_trials_first_
     assert late > 0  # the fixture has chat after a choice, which could reveal the outcome
 
 
-def test_with_the_time_stamp_filter_a_missing_message_or_choice_time_is_an_error(tmp_path):
+@pytest.mark.parametrize("bad", [None, "soon"])
+def test_with_the_time_stamp_filter_a_missing_or_non_numeric_time_is_an_error(tmp_path, bad):
     loader = refbank_data()
     df = loader.load_listener_trials(FIXTURE, filter_by_time_stamp=True)
     trial = df.loc[df["messages"].map(len) >= 2, "trial_id"].iloc[0]
@@ -129,12 +131,12 @@ def test_with_the_time_stamp_filter_a_missing_message_or_choice_time_is_an_error
 
     def blank_message(d):
         d = d.copy()
-        d.loc[(d["trial_id"] == trial) & (d["text"] == text), "time_stamp"] = None
+        d.loc[(d["trial_id"] == trial) & (d["text"] == text), "time_stamp"] = bad
         return d
 
     def blank_choice(d):
         d = d.copy()
-        d.loc[d["trial_id"] == trial, "time_stamp"] = None
+        d.loc[d["trial_id"] == trial, "time_stamp"] = bad
         return d
 
     for name, edit in (("messages.csv", blank_message), ("selections.csv", blank_choice)):
