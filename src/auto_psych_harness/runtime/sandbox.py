@@ -237,6 +237,28 @@ def agent_environment(env: Mapping[str, str], backend: str, *, allow_api_billing
     }
 
 
+def api_billing_policy(backend: str, *, allow_api_billing: bool, env: Mapping[str, str] = os.environ) -> None:
+    """Check at run open that agent ``backend`` may run on subscription logins alone.
+
+    Without ``allow_api_billing``, ``opencode`` is refused (``ValueError``): it keeps API keys
+    and subscription logins in one credential store that the harness cannot filter. A host API
+    key of the backend's (:data:`BACKEND_API_ENV`) that will not be passed on gets a one-line
+    notice on stderr."""
+    if allow_api_billing or backend not in BACKEND_API_ENV:
+        return
+    if backend == "opencode":
+        raise ValueError(
+            "agent backend 'opencode': the harness uses subscription logins only by default, and "
+            "opencode keeps API keys and subscription logins in one credential store it cannot "
+            "filter; set agent.allow_api_billing: true to use opencode (its calls may bill an API)"
+        )
+    held = sorted(name for name in BACKEND_API_ENV[backend] if env.get(name))
+    if held:
+        print(f"notice: {', '.join(held)} set on the host but not passed to the {backend} agent, which uses "
+              f"its subscription login (set agent.allow_api_billing: true to bill the API instead)",
+              file=sys.stderr)
+
+
 def agent_network_policy(
     backend: str, *, allow_agent_network_on_macos: bool, platform: str = sys.platform
 ) -> dict:
