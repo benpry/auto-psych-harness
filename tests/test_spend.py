@@ -294,6 +294,40 @@ def test_a_budgeted_run_billing_an_api_still_needs_a_priced_model_and_max_call_u
     assert not cfg.run_dir.exists()
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("budget", [False, True])
+def test_a_subscription_codex_run_that_reports_no_cost_works_with_and_without_a_budget(tmp_path, monkeypatch, budget):
+    """codex reports tokens but no cost. Without a budget an unpriced model's calls are recorded
+    as of unknown cost; with one, the API-equivalent cost comes from the model's price."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-dummy")  # not passed on: no allow_api_billing
+    fake = tmp_path / "bin" / "codex"
+    fake.parent.mkdir()
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, shutil, sys\n"
+        "sys.stdin.read()\n"
+        "assert 'OPENAI_API_KEY' not in os.environ\n"
+        "assert 'forced_login_method=\"chatgpt\"' in sys.argv\n"
+        f"shutil.copyfile({str(TOY / 'proposals/true_model.py')!r}, 'model.py')\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 1000, 'output_tokens': 100}}))\n"
+    )
+    fake.chmod(0o755)
+    base = load_config(TOY / "config.yaml")
+    agent = replace(base.agent, backend="codex", model="gpt-5" if budget else None,
+                    options={"binary": str(fake), "sandbox": False})
+    cfg = replace(base, run_dir=tmp_path / "run", agent=agent, rounds=1, slots=1, sandbox=False,
+                  allow_agent_network_on_macos=True,
+                  **({"budget_usd": 5.0, "max_call_usd": 1.0} if budget else {}))
+    with pytest.warns(UserWarning) if sys.platform == "darwin" else _no_warning():
+        run(cfg)
+    (record,) = read_jsonl(cfg.run_dir / "token_usage.jsonl")
+    assert record["status"] == "completed" and record["input_tokens"] == 1000
+    if budget:
+        assert record["cost_usd"] == pytest.approx(1000 * 1.25e-6 + 100 * 10e-6)
+    else:
+        assert record["cost_usd"] is None and record["price_unknown"] is True
+
+
 def _no_warning():
     import contextlib
 
