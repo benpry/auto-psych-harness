@@ -706,6 +706,7 @@ def _regular_files(root: Path) -> list[Path]:
     return [p for p in root.rglob("*") if p.is_file() and not p.is_symlink()]
 
 
+@macos_only
 def test_seatbelt_codex_sees_only_its_auth_file_through_a_symlink(tmp_path):
     home = _fake_user_home(tmp_path)
     agent_dir, workspace = _agent_dirs(tmp_path)
@@ -725,6 +726,7 @@ def test_seatbelt_codex_sees_only_its_auth_file_through_a_symlink(tmp_path):
     assert _regular_files(agent_dir) == []  # credentials are linked, never copied
 
 
+@macos_only
 def test_seatbelt_claude_and_agy_see_the_login_keychain_unless_claude_has_a_token(tmp_path):
     home = _fake_user_home(tmp_path)
     keychains = (home / "Library" / "Keychains").resolve()
@@ -999,8 +1001,8 @@ def test_macos_sandboxed_cli_keeps_its_subscription_login(tmp_path, backend):
     assert logged_in(res.stdout + res.stderr), res.stderr[-1000:]
 
 
-def test_agent_sandbox_can_read_a_script_clis_interpreter(tmp_path, monkeypatch):
-    """A CLI installed as ``#!/usr/bin/env node`` needs node's install prefix too."""
+def _script_cli(tmp_path: Path, monkeypatch) -> tuple[Path, Path, dict[str, str]]:
+    """A CLI installed as ``#!/usr/bin/env node``: (the CLI, node's install prefix, its env)."""
     node_prefix = tmp_path / "tools" / "node"
     (node_prefix / "bin").mkdir(parents=True)
     node = node_prefix / "bin" / "node"
@@ -1011,10 +1013,23 @@ def test_agent_sandbox_can_read_a_script_clis_interpreter(tmp_path, monkeypatch)
     cli.write_text("#!/usr/bin/env node\n")
     cli.chmod(0o755)
     monkeypatch.setenv("PATH", f"{node.parent}:/usr/bin:/bin")
-    agent_dir, workspace = _agent_dirs(tmp_path)
     env = {"PATH": f"{node.parent}:/usr/bin:/bin", "HOME": str(tmp_path / "user_home")}
+    return cli, node_prefix, env
+
+
+@macos_only
+def test_seatbelt_agent_can_read_a_script_clis_interpreter(tmp_path, monkeypatch):
+    """A CLI installed as ``#!/usr/bin/env node`` needs node's install prefix too."""
+    cli, node_prefix, env = _script_cli(tmp_path, monkeypatch)
+    agent_dir, workspace = _agent_dirs(tmp_path)
     cmd, _ = seatbelt_agent_command([str(cli)], backend="opencode", workspace=workspace, agent_dir=agent_dir, env=env)
     assert f'(subpath "{node_prefix.resolve()}")' in cmd[2]
+
+
+def test_bwrap_agent_can_read_a_script_clis_interpreter(tmp_path, monkeypatch):
+    """A CLI installed as ``#!/usr/bin/env node`` needs node's install prefix too."""
+    cli, node_prefix, env = _script_cli(tmp_path, monkeypatch)
+    agent_dir, workspace = _agent_dirs(tmp_path)
     argv, _ = bwrap_agent_command([str(cli)], backend="opencode", workspace=workspace, agent_dir=agent_dir,
                                   env=env, bwrap_path="/usr/bin/bwrap")
     assert f"--ro-bind {node_prefix.resolve()} {node_prefix.resolve()}" in " ".join(argv)
