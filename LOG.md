@@ -757,9 +757,11 @@ design.md now states the current design only. Background that used to sit there:
   many lists refer to it; building each earlier trial's record and embedding once per context call
   keeps a context linear in trials instead of quadratic. Test it with `is`, not timing.
 - **The worker's reply byte cap, not `max_dist_elements`, bounds embedding tasks.** It allows 4,096
-  floats per trial and at most 512 MiB, and serializes parameters at their broadcast shape: a
-  768-D `Normal` fits at most 43,690 trials per reply, a two-component mixture 21,845, a
-  three-component one none. All of RefBank does not fit; a dataset subset does.
+  floats per trial, at least 64 MiB and at most 512 MiB, and serializes parameters at their
+  broadcast shape: a 768-D `Normal` fits at most 43,690 trials per reply, a two-component mixture
+  21,831, a three-component one 1,819 (under the 64 MiB floor only). All of RefBank does not fit;
+  a dataset subset does. Compute such limits from the cap function, not by hand: the first draft
+  got two of three wrong.
 - **A seed that can reach another seed's predictions at a bound becomes its duplicate.** A CLIP
   kernel that includes the target itself converged to the population mean and was rejected as a
   duplicate; excluding the target and shrinking by reference count made it a distinct model.

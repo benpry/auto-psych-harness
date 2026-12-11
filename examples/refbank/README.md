@@ -190,7 +190,8 @@ messages of the trial, joined in order and embedded as one text by a sentence en
 (`sentence-transformers/all-mpnet-base-v2`, 768 dimensions, unit length, by default). Matcher
 messages are not part of it; they are in the history. A speaker trial is a trial not marked
 `exclude` with at least one describer message. Messages marked `message_irrelevant`, and those
-sent after the choice, are part of the utterance (no time stamp is read).
+sent after the choice, are part of the utterance (no time stamp is read). Whether to keep
+them is pending Ben's decision.
 
 **What a model reads** (`task/description_speaker.md`): the current trial's `target`,
 `option_set`, `rep_num`, `trial_num`, `room_num` and `describer`, nothing from its messages or
@@ -198,12 +199,17 @@ outcome; and every earlier trial of the game (any room, excluded ones too) with 
 options, all messages with roles, each matcher's choice and whether it was correct, and its
 utterance embedding. Models return a `torch.distributions` distribution over the embedding.
 
-**Reference games.** A model in the `torch_distribution` contract fits scalar parameters only,
+**Reference games (a design addition awaiting Ben's sign-off).** A model in the
+`torch_distribution` contract fits scalar parameters only,
 and a held-out game's context never shows another game's utterances, so a model could not learn
 what people usually say about an image. The task therefore sets aside a fifth of the games
 (`reference_fraction=0.2`, picked by a hash of `game_id`). They are never predicted, are in no
 split, and give each image's mean utterance embedding: `population_mean` per trial, and with the
 CLIP option `reference_means` for every reference image. A different fraction is a task option.
+The alternative is to compute the population means from the visible split's games only (no games
+set aside); the task cannot see the run's split, so that would mean the task assigning splits
+itself (`split: {strategy: column}`) and failing if a config used another split, or the harness
+computing the means.
 
 **The CLIP option** (`task_speaker_clip.py`, off by default) adds `image_embeddings`: image id ->
 CLIP image embedding, for the images in the trials' option sets and the reference images. The
@@ -220,7 +226,9 @@ tangrams look alike (cosine similarities 0.86 to 0.97 among the 12 tangrams of H
 
 The task never runs a model. `data_gen/embed_speaker.py` embeds every speaker trial's utterance
 (and, with `--clip`, every image that has a file) and caches them in
-`task/data/embeddings/<kind>__<model>.npz`. It downloads public model weights on first use and
+`task/data/embeddings/<kind>__<model>.npz` (with `--datasets`, `<kind>__<model>__<datasets>.npz`,
+so a subset never overwrites the full cache; a task with a subset reads its own cache if there is
+one, else the full cache). It downloads public model weights on first use and
 needs the `refbank-embeddings` extra:
 
 ```sh
@@ -296,18 +304,21 @@ for reference and 60% of the rest visible, that is about 72,000 visible trials. 
 - **Elements** (`max_dist_elements`, default 2^22): a 768-D `Normal` spans 768 elements per
   trial, so the default fits about 5,400 trials. The run refuses to open, naming the value
   needed, when the data need more. Each element costs about 40 bytes at peak.
-- **Bytes** (the worker's reply buffer: 4,096 floats per trial, at most 512 MiB). The buffer
-  holds every parameter at its full broadcast shape: 1,536 floats per trial for a 768-D
-  `Normal`, 3,074 for a two-component mixture. A three-component 768-D mixture (4,611) is
-  refused at any size. Above 16,384 trials the cap is fixed at 512 MiB, so a `Normal` fits at
-  most 43,690 visible trials and a two-component mixture 21,845, whatever `max_dist_elements`
-  says. The run-open check does not cover this cap.
+- **Bytes** (the worker's reply buffer, `dist_binary_cap` in `worker.py`: 4,096 floats per
+  trial, but at least 64 MiB and at most 512 MiB). The buffer holds every parameter at its full
+  broadcast shape: 1,536 floats per trial for a 768-D `Normal`, 3,074 for a two-component
+  mixture, 4,611 for a three-component one. A `Normal` fits at most 43,690 trials per reply and
+  a two-component mixture 21,831 (both past the 512 MiB ceiling, which applies from 16,384
+  trials on), whatever `max_dist_elements` says. A three-component mixture exceeds 4,096 floats
+  per trial, so it fits only under the 64 MiB floor: at most 1,819 trials per reply (phase-2
+  steps, one trial per game, are usually that small; a visible split rarely is). The run-open
+  check does not cover this cap.
 
 So the speaker task takes a dataset subset (`datasets=`), and the real-data task files model
 `hawkins2020_characterizing` only: 12,376 trials, about 5,900 visible. The configs set
 `max_dist_elements: 12000000`, enough for a two-component mixture (9.1 million elements, about
 0.5 GB at peak). To model more, add datasets to `datasets` in `task/task_speaker*.py`, keep the
-visible trials under about 21,000 (about 45,000 speaker trials in all), and raise
+visible trials under about 21,800 (about 45,000 speaker trials in all), and raise
 `max_dist_elements` to at least 1,538 times the visible trials. Lower-dimensional embeddings
 would also fit more.
 

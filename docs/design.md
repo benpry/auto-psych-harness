@@ -690,7 +690,10 @@ computed once by `data_gen/embed_speaker.py` (sentence-transformers, default all
 the `refbank-embeddings` extra) and cached as npz in the data folder; the task never runs a model.
 A hashed fifth of games are reference games, in no split, whose utterances give per-image
 population means: scalar `PARAMS` cannot learn a 768-D mean, and held-out contexts never show
-other games. The CLIP option adds image embeddings (default `openai/clip-vit-base-patch32`) keyed
+other games. This set-aside is a design addition awaiting Ben's sign-off; the alternative is means
+from the visible split's games only, which needs the task or the harness to know the split. The
+utterance includes describer messages marked irrelevant and those sent after the choice, also
+pending Ben's decision. The CLIP option adds image embeddings (default `openai/clip-vit-base-patch32`) keyed
 by image id. A `datasets` subset keeps replies under the element and byte caps: all of RefBank at
 768 dimensions exceeds the worker's 512 MiB reply cap, so the real-data task files model
 `hawkins2020_characterizing` (README, "Speaker task: size").
