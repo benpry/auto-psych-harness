@@ -38,8 +38,8 @@ uv sync
 uv run auto-psych-harness check --config examples/toy_binary/config.yaml    # sandbox, task, splits, seeds; writes nothing
 uv run auto-psych-harness run --config examples/toy_binary/config.yaml      # writes examples/toy_binary/runs/toy
 uv run auto-psych-harness status --config examples/toy_binary/config.yaml   # or report, for a Markdown summary
-uv run pytest -m "not slow"   # the fast suite: 670 tests in about 20 s
-uv run pytest                 # everything: 259 more tests, about 40 min (model workers, the sandbox, the CLI, the loop and MCMC)
+uv run pytest -m "not slow"   # the fast suite: 707 tests in about 20 s
+uv run pytest                 # everything: 264 more tests, about 40 min (model workers, the sandbox, the CLI, the loop and MCMC)
 ```
 
 The toy task (`examples/toy_binary/`) has synthetic binary choices generated from a known model,
@@ -67,8 +67,8 @@ your script starts processes of its own, or if it may be imported.
 
 Write a `task.py` that defines `TASK` (see `src/auto_psych_harness/task.py`), a `description.md`,
 seed models under `seeds/<contract>/`, and a `config.yaml`. Copy `examples/toy_binary/` to start.
-`examples/refbank/` is a real-data example: a loader of a local RefBank export, listener-choice and
-message-length tasks, and a synthetic fixture (see its README).
+`examples/refbank/` is a real-data example: a loader of a local RefBank export, listener-choice,
+message-length and speaker (utterance-embedding) tasks, and synthetic fixtures (see its README).
 
 - Modules beside `task.py` (a family named `module:attribute`, helpers) import by name. Model
   workers and agents never see the task directory; they get a copy of the task code: `task.py`,
