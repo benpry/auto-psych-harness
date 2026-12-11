@@ -730,10 +730,17 @@ design.md now states the current design only. Background that used to sit there:
 
 - **Stripping API-key variables is not enough to keep a CLI off API billing; check its stored
   login too.** codex's `auth.json` can hold an API-key login (`auth_mode: apikey`), so the env
-  allowlist alone left a billing route. codex has `-c forced_login_method="chatgpt"`; verified
-  without a model call (`codex -c forced_login_method="api" login status` turns a ChatGPT login
-  into "Not logged in", codex 0.171.0). Claude Code has no equivalent: `forceLoginMethod` does not
-  refuse a saved Console login, so it stays a documented residual.
+  allowlist alone left a billing route. codex has `-c forced_login_method="chatgpt"` (checked
+  without a model call: `codex -c forced_login_method="api" login status` turns a ChatGPT login
+  into "Not logged in", codex 0.171.0), but on an API-key login it does not merely refuse: it
+  logs out, deletes `auth.json` and exits 1. So the run reads `auth.json` at open and refuses an
+  API-key login before any call; the flag only backs that up. Claude Code has no equivalent:
+  `forceLoginMethod` does not refuse a saved Console login, so it stays a documented residual.
+- **Before relying on a CLI's enforcement flag, find out what it does to the user's files when
+  it fires.** A flag that "restricts the login method" can be destructive; test the failure
+  path (with a dummy credential in a temp home), not only the success path.
+- **Flags the harness adds for safety must not be overridable by user `extra_args`.** They are
+  appended after the harness's own, so check them at run open for the keys that matter.
 - **When a CLI keeps subscription and API-key credentials in one store, refuse it by default
   rather than filter the store.** opencode's credential store holds `oauth`, `key` and
   `external` credentials together and its location changed across releases; filtering an

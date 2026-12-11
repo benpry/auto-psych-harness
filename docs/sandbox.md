@@ -50,7 +50,7 @@ and the private home is removed after each call (removal never follows the links
 | `claude_code` | `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`, a subscription token), if set; with `allow_api_billing`, also `ANTHROPIC_API_KEY` | nothing; the variable passes the env allowlist | `claude auth status` with a dummy token: `authMethod: oauth_token`, keychain not exposed |
 | | otherwise, macOS | `~/Library/Keychains` (Claude Code reads item `Claude Code-credentials` with `/usr/bin/security`) | `claude auth status`: logged in (`claude.ai`) |
 | | otherwise, Linux | `~/.claude/.credentials.json` | unverified |
-| `codex` | ChatGPT login, enforced with `-c forced_login_method="chatgpt"` (dropped with `allow_api_billing`, which also passes `OPENAI_API_KEY`) | `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`) at `~/.codex/auth.json`; `CODEX_HOME` points into the private home | `codex login status`: logged in using ChatGPT; with `forced_login_method="api"` the same login reads "Not logged in" (codex 0.171.0) |
+| `codex` | ChatGPT login: `-c forced_login_method="chatgpt"`, and an API-key `auth.json` refused at run open (both dropped with `allow_api_billing`, which also passes `OPENAI_API_KEY`) | `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`) at `~/.codex/auth.json`; `CODEX_HOME` points into the private home | `codex login status`: logged in using ChatGPT; with `forced_login_method="api"` the same login reads "Not logged in" (codex 0.171.0) |
 | `agy` | macOS | `~/Library/Keychains` (item service `gemini`) | `agy models`: lists models |
 | | Linux | nothing; where agy keeps its login on Linux is unknown | unverified; expect logged out |
 | `opencode` | only with `allow_api_billing` (refused at run open otherwise; see below): `opencode auth login`, and its provider API keys from the env | `~/.local/share/opencode/auth.json` at `$XDG_DATA_HOME/opencode/auth.json` (the agent's data dir) | unverified (not installed) |
@@ -82,7 +82,13 @@ then. With the opt-in, calls cost real money, so set `budget_usd` with a priced 
   subscription logins alone, so a run with `backend: opencode` and no opt-in is refused at
   run open.
 - **Stored logins are what the user made.** The harness exposes the CLI's login files as they
-  are. For `codex`, `forced_login_method` refuses an API-key login there. For `claude_code`,
+  are. For `codex`, the run reads `auth.json` at open (never changing it) and refuses an
+  API-key login there, or a file it cannot parse, naming `allow_api_billing`: codex 0.171.0
+  run with `forced_login_method="chatgpt"` on such a login prints "ChatGPT login is
+  required", logs out, deletes `auth.json` and exits 1, which unsandboxed would delete the
+  user's own login. `agent.options.extra_args` that set `forced_login_method`,
+  `model_provider` or `model_providers.*` (`CODEX_BILLING_KEYS`) are refused too, since they
+  follow the harness's flag and could override it. For `claude_code`,
   a Claude Console login stored on the host (keychain or `~/.claude/.credentials.json`) bills
   the API, and `forceLoginMethod` does not refuse a saved Console login (Claude Code's
   authentication docs); check that `claude auth status` reports a claude.ai login, or set

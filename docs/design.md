@@ -394,7 +394,8 @@ class Fitter(Protocol):               # runs in the model worker
 - **Subscription logins by default.** CLI agents run on their subscription logins (claude.ai,
   ChatGPT, Google account) and get no API key, whatever the host holds; a host API key of the
   backend's gets a one-line notice at run open, and `codex` runs with
-  `-c forced_login_method="chatgpt"`. `agent.allow_api_billing: true` passes the backend's API
+  `-c forced_login_method="chatgpt"` after the run has refused, at open, an API-key login in
+  its `auth.json` and `extra_args` that set its login or provider. `agent.allow_api_billing: true` passes the backend's API
   keys (`BACKEND_API_ENV`) instead, so calls bill the API. `opencode` cannot be limited to its
   subscription logins and is refused at run open without the opt-in (`api_billing_policy`;
   `docs/sandbox.md`).
