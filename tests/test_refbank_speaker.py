@@ -534,9 +534,13 @@ def test_the_cli_defaults_to_the_task_data_folder_and_the_default_models():
 @pytest.mark.slow
 def test_the_real_encoders_give_unit_vectors_of_the_documented_sizes(tmp_path):
     """Downloads public model weights on first use; skipped without the
-    ``refbank-embeddings`` extra (``uv sync --extra refbank-embeddings``)."""
+    ``refbank-embeddings`` extra (``uv sync --extra refbank-embeddings``) or
+    without the cairo library that cairosvg loads."""
     pytest.importorskip("sentence_transformers")
-    pytest.importorskip("cairosvg")
+    try:
+        import cairosvg  # noqa: F401  (needs the cairo C library: README)
+    except (ImportError, OSError) as exc:
+        pytest.skip(f"cairosvg cannot load: {exc}")
     from PIL import Image
     cli = embed_cli()
     texts = cli.sentence_encoder(cli.Args().utterance_model)(["the one like a bird", "bird"])
