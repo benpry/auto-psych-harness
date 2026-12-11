@@ -35,6 +35,7 @@ keys.
 from __future__ import annotations
 
 import errno
+import json
 import os
 import shutil
 import subprocess
@@ -167,19 +168,29 @@ AGENT_ENV_PREFIXES = ("LC_", "XDG_")
 
 # Backend-specific variables, by exact name only: a host app's own session variables (Claude
 # Code sets ``CLAUDE_CODE_*`` for itself) must not reach a nested agent. Each list holds the
-# CLI's login (API key or token) and the variables the harness itself sets for that CLI
-# (``CliAgentBackend._prepare_env``); ``CODEX_HOME`` says where codex keeps its login.
+# CLI's subscription login, if it has one in a variable (``CLAUDE_CODE_OAUTH_TOKEN``, from
+# ``claude setup-token``), and the variables the harness itself sets for that CLI
+# (``CliAgentBackend._prepare_env``); ``CODEX_HOME`` says where codex keeps its login. No API
+# key, paid-provider switch or proxy URL is listed: by default agents use subscription logins
+# only, and only a run that opts in (``agent.allow_api_billing``) adds :data:`BACKEND_API_ENV`.
 BACKEND_ENV: dict[str, frozenset[str]] = {
     "claude_code": frozenset(
         {
             "CLAUDE_CODE_OAUTH_TOKEN",
-            "ANTHROPIC_API_KEY",
             "DISABLE_AUTOUPDATER",
             "CLAUDE_CODE_SHELL",
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
         }
     ),
-    "codex": frozenset({"OPENAI_API_KEY", "CODEX_HOME"}),
+    "codex": frozenset({"CODEX_HOME"}),
+    "agy": frozenset(),
+    "opencode": frozenset({"OPENCODE_PERMISSION"}),
+}
+
+# Each backend's API keys, passed only with ``allow_api_billing`` (calls then bill the API).
+BACKEND_API_ENV: dict[str, frozenset[str]] = {
+    "claude_code": frozenset({"ANTHROPIC_API_KEY"}),
+    "codex": frozenset({"OPENAI_API_KEY"}),
     "agy": frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "AGY_API_KEY"}),
     "opencode": frozenset(
         {
@@ -189,7 +200,6 @@ BACKEND_ENV: dict[str, frozenset[str]] = {
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
             "OPENROUTER_API_KEY",
-            "OPENCODE_PERMISSION",
         }
     ),
 }
@@ -212,19 +222,95 @@ def worker_environment(env: Mapping[str, str]) -> dict[str, str]:
     }
 
 
-def agent_environment(env: Mapping[str, str], backend: str) -> dict[str, str]:
+def agent_environment(env: Mapping[str, str], backend: str, *, allow_api_billing: bool = False) -> dict[str, str]:
     """Scrubbed environment allowlist for a coding agent of ``backend``: the shared names and
-    prefixes, plus that backend's own variables by exact name (:data:`BACKEND_ENV`)."""
+    prefixes, plus that backend's own variables by exact name (:data:`BACKEND_ENV`), and its
+    API keys (:data:`BACKEND_API_ENV`) only with ``allow_api_billing``."""
     if backend not in BACKEND_ENV:
         raise ValueError(
             f"No environment allowlist for backend {backend!r}; known: {sorted(BACKEND_ENV)}"
         )
-    names = BACKEND_ENV[backend]
+    names = BACKEND_ENV[backend] | (BACKEND_API_ENV[backend] if allow_api_billing else frozenset())
     return {
         k: v
         for k, v in env.items()
         if k in AGENT_ENV_NAMES or k in names or k.startswith(AGENT_ENV_PREFIXES)
     }
+
+
+def _codex_api_key_login(env: Mapping[str, str]) -> str | None:
+    """Why codex's ``auth.json`` (``$CODEX_HOME``, default ``~/.codex``: the one a run uses) is
+    not a ChatGPT login, or ``None`` if it is one or is absent. Only reads the file."""
+    home = Path(env["CODEX_HOME"]) if env.get("CODEX_HOME") else Path(env.get("HOME") or Path.home()) / ".codex"
+    auth = home / "auth.json"
+    try:
+        data = json.loads(auth.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return f"{auth} cannot be read as JSON"
+    if not isinstance(data, dict):
+        return f"{auth} is not a JSON object"
+    mode = data.get("auth_mode")
+    if mode == "apikey" or (mode is None and data.get("OPENAI_API_KEY") is not None):  # codex reads any key, even "", without a mode as an API key
+        return f"{auth} holds an API-key login"
+    return None
+
+
+# codex config keys (``-c key=value``) that pick its login or provider: set in ``extra_args``,
+# they could override ``forced_login_method="chatgpt"`` or route calls to a paid provider.
+CODEX_BILLING_KEYS = ("forced_login_method", "model_provider", "model_providers")
+
+
+def _codex_billing_overrides(extra_args: Sequence[str]) -> list[str]:
+    """The ``-c``/``--config`` overrides in ``extra_args`` that set a :data:`CODEX_BILLING_KEYS` key."""
+    values = [b for a, b in zip(extra_args, extra_args[1:]) if a in ("-c", "--config")]
+    values += [a.split("=", 1)[1] for a in extra_args if a.startswith("--config=")]
+    values += [a[2:].removeprefix("=") for a in extra_args if a.startswith("-c") and a != "-c"]  # -ckey=value, -c=key=value
+    return [v for v in values if v.split("=", 1)[0].strip().split(".")[0] in CODEX_BILLING_KEYS]
+
+
+def api_billing_policy(
+    backend: str,
+    *,
+    allow_api_billing: bool,
+    env: Mapping[str, str] = os.environ,
+    extra_args: Sequence[str] = (),
+) -> None:
+    """Check at run open that agent ``backend`` may run on subscription logins alone.
+
+    Without ``allow_api_billing``, ``opencode`` is refused (``ValueError``): it keeps API keys
+    and subscription logins in one credential store that the harness cannot filter. So is
+    ``codex`` when its ``auth.json`` holds an API-key login (or cannot be read): codex, run with
+    ``forced_login_method="chatgpt"``, would log out of it and delete the file; and so is
+    ``codex`` with ``extra_args`` that set its login or provider (:data:`CODEX_BILLING_KEYS`).
+    A host API key of the backend's (:data:`BACKEND_API_ENV`) that will not be passed on gets a
+    one-line notice on stderr."""
+    if allow_api_billing or backend not in BACKEND_API_ENV:
+        return
+    if backend == "opencode":
+        raise ValueError(
+            "agent backend 'opencode': the harness uses subscription logins only by default, and "
+            "opencode keeps API keys and subscription logins in one credential store it cannot "
+            "filter; set agent.allow_api_billing: true to use opencode (its calls may bill an API)"
+        )
+    if backend == "codex" and (overrides := _codex_billing_overrides(list(extra_args))):
+        raise ValueError(
+            f"agent backend 'codex': agent.options.extra_args set {overrides}, which pick codex's "
+            f"login or provider; the harness uses the ChatGPT login only by default; drop them, or "
+            f"set agent.allow_api_billing: true"
+        )
+    if backend == "codex" and (reason := _codex_api_key_login(env)):
+        raise ValueError(
+            f"agent backend 'codex': {reason}, but the harness uses subscription logins only by "
+            f"default; run `codex login` and sign in with ChatGPT, which rewrites the file as a "
+            f"ChatGPT login, or set agent.allow_api_billing: true to bill the API"
+        )
+    held = sorted(name for name in BACKEND_API_ENV[backend] if env.get(name))
+    if held:
+        print(f"notice: {', '.join(held)} set on the host but not passed to the {backend} agent, which uses "
+              f"its subscription login (set agent.allow_api_billing: true to bill the API instead)",
+              file=sys.stderr)
 
 
 def agent_network_policy(
@@ -360,12 +446,14 @@ def _credential_links(
     sandbox_home: Path,
     env: Mapping[str, str],
     platform: str = sys.platform,
+    allow_api_billing: bool = False,
 ) -> list[tuple[Path, Path]]:
     """``(host path, path inside the sandbox)`` for the files a CLI's subscription login
     needs, and only those (``docs/sandbox.md``). Missing host paths are left out.
 
-    - ``claude_code``: nothing when ``CLAUDE_CODE_OAUTH_TOKEN`` or ``ANTHROPIC_API_KEY`` is
-      set; else the login keychain directory (macOS) or ``~/.claude/.credentials.json``.
+    - ``claude_code``: nothing when ``CLAUDE_CODE_OAUTH_TOKEN`` is set (or, with
+      ``allow_api_billing``, ``ANTHROPIC_API_KEY``); else the login keychain directory (macOS)
+      or ``~/.claude/.credentials.json``.
     - ``codex``: ``$CODEX_HOME/auth.json`` (default ``~/.codex``), at ``~/.codex/auth.json``.
     - ``agy``: the login keychain directory (macOS only).
     - ``opencode``: ``~/.local/share/opencode/auth.json``, under the agent's ``XDG_DATA_HOME``.
@@ -373,7 +461,7 @@ def _credential_links(
     links: list[tuple[Path, Path]] = []
     keychains = Path("Library") / "Keychains"
     if backend == "claude_code":
-        if not (env.get("CLAUDE_CODE_OAUTH_TOKEN") or env.get("ANTHROPIC_API_KEY")):
+        if not (env.get("CLAUDE_CODE_OAUTH_TOKEN") or (allow_api_billing and env.get("ANTHROPIC_API_KEY"))):
             rel = keychains if platform == "darwin" else Path(".claude") / ".credentials.json"
             links.append((user_home / rel, sandbox_home / rel))
     elif backend == "agy" and platform == "darwin":
@@ -480,16 +568,18 @@ def bwrap_agent_command(
     extra_writable: Sequence[Path] = (),
     shell_dir: Path | None = None,
     bwrap_path: str | None = None,
+    allow_api_billing: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """Wrap a coding agent CLI in Linux bubblewrap (PID, IPC, UTS and filesystem isolated; private
-    home/tmp holding only the CLI's login files, bound read-only: :func:`_credential_links`)."""
+    home/tmp holding only the CLI's login files, bound read-only: :func:`_credential_links`).
+    ``allow_api_billing`` passes the backend's API keys (:func:`agent_environment`)."""
     bwrap = bwrap_path or shutil.which("bwrap")
     if not bwrap:
         raise RuntimeError(
             "Sandboxed agents on Linux require bubblewrap (`bwrap`) on PATH."
         )
     raw_env = os.environ if env is None else env
-    clean_env = agent_environment(raw_env, backend)
+    clean_env = agent_environment(raw_env, backend, allow_api_billing=allow_api_billing)
     user_home = Path(raw_env.get("HOME") or Path.home()).resolve()
     workspace = Path(workspace).resolve()
     agent_dir = Path(agent_dir).resolve()
@@ -548,7 +638,8 @@ def bwrap_agent_command(
     if backend == "codex":
         clean_env["CODEX_HOME"] = str(user_home / ".codex")
     for src, dst in _credential_links(
-        backend, user_home=user_home, sandbox_home=user_home, env=raw_env, platform="linux"
+        backend, user_home=user_home, sandbox_home=user_home, env=raw_env, platform="linux",
+        allow_api_billing=allow_api_billing,
     ):
         args += ["--ro-bind-try", str(src), str(dst)]
 
@@ -728,8 +819,10 @@ def seatbelt_agent_command(
     extra_writable: Sequence[Path] = (),
     allow_network: bool = True,
     sandbox_exec_path: str = MACOS_SANDBOX_EXEC,
+    allow_api_billing: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """Wrap a coding agent CLI in macOS ``/usr/bin/sandbox-exec`` (:func:`seatbelt_agent_profile`).
+    ``allow_api_billing`` passes the backend's API keys (:func:`agent_environment`).
 
     The CLI runs by the path it was found at (a venv's ``python`` keeps its venv); its install
     prefix, a script CLI's interpreter prefix and every symbolic link leading to it are readable. Its login files are symbolic links in the private home (:func:`_credential_links`), and
@@ -737,7 +830,7 @@ def seatbelt_agent_command(
     if not Path(sandbox_exec_path).exists():
         raise RuntimeError(f"macOS sandbox tool {sandbox_exec_path!r} does not exist")
     raw_env = os.environ if env is None else env
-    clean_env = agent_environment(raw_env, backend)
+    clean_env = agent_environment(raw_env, backend, allow_api_billing=allow_api_billing)
     user_home = Path(raw_env.get("HOME") or Path.home())
     workspace = Path(workspace).resolve()
     agent_dir = Path(agent_dir).resolve()
@@ -766,7 +859,8 @@ def seatbelt_agent_command(
     cli_paths += [Path(executable), *_symlinks_on_path(found)]
     credentials = []
     for src, dst in _credential_links(
-        backend, user_home=user_home, sandbox_home=private_home, env=raw_env, platform="darwin"
+        backend, user_home=user_home, sandbox_home=private_home, env=raw_env, platform="darwin",
+        allow_api_billing=allow_api_billing,
     ):
         dst.parent.mkdir(parents=True, exist_ok=True)
         if not dst.is_symlink():
@@ -826,8 +920,10 @@ def wrap_agent_command(
     extra_writable: Sequence[Path] = (),
     shell_dir: Path | None = None,
     allow_network: bool = True,
+    allow_api_billing: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
-    """Wrap a coding agent command with the current OS's sandbox."""
+    """Wrap a coding agent command with the current OS's sandbox (``allow_api_billing``: pass
+    the backend's API keys)."""
     if sys.platform == "linux":
         try:
             return bwrap_agent_command(
@@ -840,6 +936,7 @@ def wrap_agent_command(
                 blocked_paths=blocked_paths,
                 extra_writable=extra_writable,
                 shell_dir=shell_dir,
+                allow_api_billing=allow_api_billing,
             )
         except RuntimeError as exc:
             raise InfrastructureError(str(exc)) from exc
@@ -855,6 +952,7 @@ def wrap_agent_command(
                 readable_paths=readable_paths,
                 extra_writable=extra_writable,
                 allow_network=allow_network,
+                allow_api_billing=allow_api_billing,
             )
         except RuntimeError as exc:
             raise InfrastructureError(str(exc)) from exc

@@ -85,6 +85,16 @@ def test_codex_argv_uses_stdin_marker():
     assert b.uses_stdin(call) is True
 
 
+def test_codex_argv_forces_the_chatgpt_login_unless_api_billing_is_allowed():
+    """codex's auth.json can hold an API-key login; ``forced_login_method`` makes codex refuse
+    it, so a subscription-only run cannot bill the API through it."""
+    call = _make_call(Path("/tmp"), prompt="hello", model="gpt-5")
+    argv = CodexBackend(sandbox=False).argv(call)
+    i = argv.index("-c")
+    assert argv[i + 1] == 'forced_login_method="chatgpt"' and i < argv.index("-")
+    assert "-c" not in CodexBackend(sandbox=False, allow_api_billing=True).argv(call)
+
+
 def test_agy_argv_passes_prompt_as_the_value_of_print():
     """agy's ``-p``/``--print`` takes the prompt as its value (``agy --help``), so the
     prompt must follow ``-p`` directly, after every other flag."""
@@ -190,6 +200,26 @@ for ev in {events!r}:
     log_path = call.workspace.parent / "agent.jsonl"
     assert log_path.exists()
     assert len(log_path.read_text(encoding="utf-8").strip().splitlines()) == len(events)
+
+
+@pytest.mark.parametrize("allow_api_billing", [False, True])
+def test_cli_backend_passes_a_host_api_key_only_with_the_api_billing_opt_in(tmp_path, monkeypatch, allow_api_billing):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-dummy")
+    fake_bin = _write_fake_bin(
+        tmp_path,
+        "fake_codex",
+        """
+import json, os, sys
+_ = sys.stdin.read()
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": os.environ.get("OPENAI_API_KEY", "none")}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))
+""",
+    )
+    backend = get_backend("codex", binary=str(fake_bin), sandbox=False, allow_api_billing=allow_api_billing)
+    call = _make_call(tmp_path)
+    assert backend.run(call).status == "completed"
+    seen = json.loads((call.workspace.parent / "agent.jsonl").read_text().splitlines()[0])["item"]["text"]
+    assert seen == ("sk-dummy" if allow_api_billing else "none")
 
 
 def test_cli_backend_timeout_kills_process_group_and_keeps_partial_usage(tmp_path):

@@ -772,3 +772,39 @@ design.md now states the current design only. Background that used to sit there:
 - **System libraries behind optional Python packages fail with OSError, not ImportError.**
   cairosvg raises OSError when libcairo is off the loader path (uv's Python does not search
   /opt/homebrew/lib); skip on both in tests and document `DYLD_FALLBACK_LIBRARY_PATH`.
+
+## 2026-12-11: subscription logins by default (branch subscription-only)
+
+- **Stripping API-key variables is not enough to keep a CLI off API billing; check its stored
+  login too.** codex's `auth.json` can hold an API-key login (`auth_mode: apikey`), so the env
+  allowlist alone left a billing route. codex has `-c forced_login_method="chatgpt"` (checked
+  without a model call: `codex -c forced_login_method="api" login status` turns a ChatGPT login
+  into "Not logged in", codex 0.171.0), but on an API-key login it does not merely refuse: it
+  logs out, deletes `auth.json` and exits 1. So the run reads `auth.json` at open and refuses an
+  API-key login before any call; the flag only backs that up. Claude Code has no equivalent:
+  `forceLoginMethod` does not refuse a saved Console login, so it stays a documented residual.
+- **Before relying on a CLI's enforcement flag, find out what it does to the user's files when
+  it fires.** A flag that "restricts the login method" can be destructive; test the failure
+  path (with a dummy credential in a temp home), not only the success path.
+- **Flags the harness adds for safety must not be overridable by user `extra_args`.** They are
+  appended after the harness's own, so check them at run open for the keys that matter.
+- **Classify a CLI's credential file by how the CLI reads it, not by what its fields suggest.**
+  A codex `auth.json` with no `auth_mode`, an `OPENAI_API_KEY` and ChatGPT tokens looked like an
+  older ChatGPT login, but codex 0.171.0 reports "API key configured" and, forced to ChatGPT,
+  deletes it. Without a mode, any key now means an API-key login; `codex login` rewrites the
+  file in the current form.
+- **Parse CLI flags in every spelling the CLI accepts.** codex takes `-ckey=value` as well as
+  `-c key=value`, `--config key=value` and `--config=key=value`; a check that misses one is no
+  check.
+- **Compare a full run's results with the collected test ids (`--junitxml` against
+  `--collect-only`) before trusting counts.** At fdbd32f they match exactly (976); an earlier
+  run reported 2 more results than were collected, a gap not reproduced.
+- **When a CLI keeps subscription and API-key credentials in one store, refuse it by default
+  rather than filter the store.** opencode's credential store holds `oauth`, `key` and
+  `external` credentials together and its location changed across releases; filtering an
+  unverified format would be speculative, so `opencode` needs `agent.allow_api_billing: true`.
+- **Make a security opt-in reachable from one config key only.** The loop assigns (not
+  `setdefault`) `allow_api_billing` into backend options, so `agent.options` cannot opt in
+  around the run-open checks.
+- **Order run-open refusals before warnings.** Putting `api_billing_policy` before
+  `agent_network_policy` means a refused opencode run does not also emit the macOS warning.

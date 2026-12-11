@@ -166,6 +166,14 @@ def test_agent_network_opt_in_and_prices_defaults_and_overrides(tmp_path):
     assert cfg.to_record()["prices"] == cfg.prices
 
 
+def test_api_billing_is_off_unless_the_agent_opts_in(tmp_path):
+    assert load_config(write(tmp_path)).agent.allow_api_billing is False
+    agent = {"backend": "codex", "model": "gpt-5", "allow_api_billing": True}
+    assert load_config(write(tmp_path, agent=agent)).agent.allow_api_billing is True
+    with pytest.raises(ValueError, match="allow_api_billing"):
+        load_config(write(tmp_path, agent={**agent, "allow_api_billing": "yes"}))
+
+
 def test_max_call_usd_default_and_override(tmp_path):
     assert load_config(write(tmp_path)).max_call_usd is None
     assert load_config(write(tmp_path, max_call_usd=2)).max_call_usd == 2.0

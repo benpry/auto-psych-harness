@@ -4,7 +4,8 @@
 
 1. **Open the run.** First refuse, before writing anything, a budgeted run whose agent model
    has no price or that sets no ``max_call_usd`` (``require_priced_model``) and, on macOS, a real agent without
-   ``allow_agent_network_on_macos`` (``agent_network_policy``), and a ``torch_distribution`` run whose ``is_discrete``
+   ``allow_agent_network_on_macos`` (``agent_network_policy``), an ``opencode`` agent without
+   ``agent.allow_api_billing`` (``api_billing_policy``, which also notes a host API key it will not pass on), and a ``torch_distribution`` run whose ``is_discrete``
    contradicts its family's (``TaskError``). Load the task, split its groups into visible, hidden and
    lockbox (``split.py``), check that every response is one the family can
    score for its trial (else ``TaskError``, before any agent runs), and write ``run.json`` (the resolved config, config
@@ -91,7 +92,7 @@ from auto_psych_harness.prompts import critic_prompt, ledger_digest, misfit_summ
 from auto_psych_harness.ranking import RankRow, duplicate_of, rank, select_winner
 from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
 from auto_psych_harness.runtime.provenance import code_commit
-from auto_psych_harness.runtime.sandbox import agent_network_policy
+from auto_psych_harness.runtime.sandbox import agent_network_policy, api_billing_policy
 from auto_psych_harness.runtime.spend import ModelPrice, SpendTracker, require_priced_model
 from auto_psych_harness.split import assign_splits
 from auto_psych_harness.task import copy_task_code, load_task, model_data, reveal_steps
@@ -196,11 +197,14 @@ class Run:
     def __init__(self, cfg: RunConfig, backend: AgentBackend | None) -> None:
         self.cfg = cfg
         self.dir = Path(cfg.run_dir)
-        # Refuse before anything is written: a budget needs a priced model (fail closed), and
-        # on macOS a real agent's shell has the network unless the config opts in.
+        # Refuse before anything is written: a budget needs a priced model (fail closed), on
+        # macOS a real agent's shell has the network unless the config opts in, and opencode
+        # needs the API-billing opt-in.
         prices = {model: ModelPrice(**price) for model, price in cfg.prices.items()}
         require_priced_model(cfg.agent.backend, cfg.agent.model, cfg.budget_usd, prices,
                              max_call_usd=cfg.max_call_usd)
+        api_billing_policy(cfg.agent.backend, allow_api_billing=cfg.agent.allow_api_billing,
+                           extra_args=cfg.agent.options.get("extra_args", ()))
         self.agent_network = agent_network_policy(
             cfg.agent.backend, allow_agent_network_on_macos=cfg.allow_agent_network_on_macos)
         self.task = load_task(cfg.task)
@@ -222,6 +226,7 @@ class Run:
             if cfg.agent.backend != "stub":
                 agent_opts.setdefault("sandbox", cfg.sandbox)
                 agent_opts.setdefault("blocked_paths", (cfg.task.parent, self.dir))
+                agent_opts["allow_api_billing"] = cfg.agent.allow_api_billing  # only agent.allow_api_billing opts in
             self.backend = get_backend(cfg.agent.backend, **agent_opts)
         self.zoo = Zoo(self.dir / "zoo")
         self.ledger = Ledger(self.dir / "ledger.jsonl")

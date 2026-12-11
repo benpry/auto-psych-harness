@@ -6,6 +6,8 @@ All four backends share :class:`CliAgentBackend`:
   kill the CLI and all its subprocesses via ``os.killpg(..., SIGKILL)``.
 - Streams stdout (and stderr) directly to ``<call_dir>/agent.jsonl`` (next to
   ``workspace/``) so partial logs survive timeouts and crashes.
+- Passes the CLI its subscription login only, never an API key, unless ``allow_api_billing=True``
+  (:func:`~auto_psych_harness.runtime.sandbox.agent_environment`).
 - Wraps execution in the OS sandbox (:mod:`auto_psych_harness.runtime.sandbox`) when
   ``sandbox=True``, and optionally wraps the agent's shell with the Linux seccomp
   no-network filter (:mod:`auto_psych_harness.runtime.no_network`) when ``network=False``.
@@ -52,8 +54,10 @@ class CliAgentBackend:
         max_limit_wait_s: float = 0.0,
         binary: str | None = None,
         extra_args: Sequence[str] = (),
+        allow_api_billing: bool = False,
     ) -> None:
         self.sandbox = sandbox
+        self.allow_api_billing = allow_api_billing
         self.network = network
         self.blocked_paths = tuple(Path(p) for p in blocked_paths)
         self.readable_paths = tuple(Path(p) for p in readable_paths)
@@ -109,10 +113,11 @@ class CliAgentBackend:
                 extra_writable=self._extra_writable(agent_dir),
                 shell_dir=shell_dir,
                 allow_network=True,  # CLI reaches its LLM API; shell gets seccomp when offline on Linux
+                allow_api_billing=self.allow_api_billing,
             )
         else:
             cmd = raw_argv
-            env = agent_environment(base_env, self.name)
+            env = agent_environment(base_env, self.name, allow_api_billing=self.allow_api_billing)
             env["PWD"] = str(workspace)
 
         stdout_chunks: list[str] = []
@@ -259,7 +264,12 @@ class ClaudeCodeBackend(CliAgentBackend):
 
 
 class CodexBackend(CliAgentBackend):
-    """OpenAI Codex CLI (``codex exec --json ... -``)."""
+    """OpenAI Codex CLI (``codex exec --json ... -``).
+
+    Without ``allow_api_billing``, ``-c forced_login_method="chatgpt"`` keeps codex on its
+    ChatGPT login. Faced with an API-key login in ``auth.json``, codex would log out and delete
+    the file, so the run refuses such a login when it opens (``api_billing_policy``).
+    """
 
     name = "codex"
     default_binary = "codex"
@@ -276,6 +286,8 @@ class CodexBackend(CliAgentBackend):
             "danger-full-access",
             "--skip-git-repo-check",
         ]
+        if not self.allow_api_billing:
+            cmd += ["-c", 'forced_login_method="chatgpt"']
         if call.model:
             cmd += ["--model", call.model]
         cmd += list(self.extra_args)

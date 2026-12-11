@@ -393,6 +393,14 @@ class Fitter(Protocol):               # runs in the model worker
   it opens unless the config sets `allow_agent_network_on_macos: true`; with it, the run warns.
   Either way `run.json["agent_network"]` records the platform, the opt-in and whether the
   network was unenforceable (`agent_network_policy`).
+- **Subscription logins by default.** CLI agents run on their subscription logins (claude.ai,
+  ChatGPT, Google account) and get no API key, whatever the host holds; a host API key of the
+  backend's gets a one-line notice at run open, and `codex` runs with
+  `-c forced_login_method="chatgpt"` after the run has refused, at open, an API-key login in
+  its `auth.json` and `extra_args` that set its login or provider. `agent.allow_api_billing: true` passes the backend's API
+  keys (`BACKEND_API_ENV`) instead, so calls bill the API. `opencode` cannot be limited to its
+  subscription logins and is refused at run open without the opt-in (`api_billing_policy`;
+  `docs/sandbox.md`).
 
 ## RunConfig
 
@@ -407,6 +415,7 @@ contract: predictive        # or {name: predictive, ...options}, e.g.
                             # the broadcast elements one reply may span, 8 bytes each (see the contract)
 fitter: {name: mle, n_starts: 4}   # other keys are the fitter's options (validated eagerly)
 agent: {backend: stub, model: null, timeout_s: 1800, options: {proposals: {...}}}
+# agent.allow_api_billing: false (default) = subscription logins only; true passes the CLI's API keys
 rounds: 2
 slots: 3
 split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
@@ -415,7 +424,7 @@ split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
 # or {strategy: values, by: <col>, hidden_values: [...], lockbox_values: [...], visible_values: [...]}
 duplicate_tolerance: 0.001  # nats (>= 0): mean absolute pointwise held-out difference
 model_timeout_s: 600        # (> 0) per candidate worker job, both phases; seeds have none
-budget_usd: null            # optional ceiling across agent calls
+budget_usd: null            # optional ceiling across agent calls (API-equivalent USD unless allow_api_billing)
 max_call_usd: null          # most one agent call may cost; required with budget_usd and a real agent
 sandbox: true               # model workers and CLI agents in the OS sandbox
 allow_agent_network_on_macos: false  # let real agents run on macOS (their shell has network)
@@ -506,6 +515,10 @@ entries after the best in rotation by round.
   estimate fits; while no cost is known (the estimate is 0), at most one call is in flight.
   Calls already running are not stopped, so the budget can still be overshot by every call in
   flight (up to `slots` of them) that costs more than its estimate.
+  On subscription logins (the default) nothing is charged: costs are API-equivalent usage,
+  what the calls would cost on the API (claude reports one, agy and opencode may; codex reports tokens only,
+  priced from `prices` or `MODEL_PRICES`), and a budget caps that usage. With
+  `agent.allow_api_billing: true` costs are real charges, and the same fail-closed checks apply.
 
 ## Command line
 
@@ -575,7 +588,8 @@ platform and channel, with the open channels, is [`docs/sandbox.md`](sandbox.md)
   directory and the run directory, except the agent's own workspace. Network: see
   AgentBackend.
 - **Environments** are allow-lists: workers get no keys; an agent gets the shared names plus
-  its backend's own variables by exact name (`BACKEND_ENV`).
+  its backend's own variables by exact name (`BACKEND_ENV`), and its API keys
+  (`BACKEND_API_ENV`) only with `agent.allow_api_billing: true`.
 - **macOS is weaker:** no PID namespace (a model can signal the harness or leave an orphan,
   and sandboxed code can read the arguments and environments, secrets included, of the user's
   other processes), agents' network (TCP and UDP; Unix sockets only to the resolver), the

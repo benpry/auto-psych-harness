@@ -23,7 +23,7 @@ development and stub agents. Real-agent runs belong on Linux.
 | Network | None (`--unshare-net`). | Shared with the host so the CLI reaches its API. With `network: false` the agent's shell runs under a seccomp filter (x86-64 only) that refuses `AF_INET`/`AF_INET6` sockets and `io_uring_setup`, but only a shell the CLI starts through `SHELL` / `CLAUDE_CODE_SHELL`; `codex`, `agy` and `opencode` may ignore those and run an unfiltered shell (see open channels). |
 | IPC | Own IPC namespace (`--unshare-ipc`) and own `/dev/shm`: System V and POSIX IPC objects die with the job. | Same. |
 | Processes | Own PID namespace: cannot see or signal the harness or other jobs; every descendant dies with the sandbox. Own UTS namespace. | Same. |
-| Environment | Allowlist; no API keys. | Allowlist plus the backend's own variables by exact name (`BACKEND_ENV`: its API key or token, and what the harness sets for the CLI); no whole prefixes such as `CLAUDE_CODE_*`. |
+| Environment | Allowlist; no API keys. | Allowlist plus the backend's own variables by exact name (`BACKEND_ENV`: its subscription token, if any, and what the harness sets for the CLI); no API keys unless `agent.allow_api_billing: true` (then `BACKEND_API_ENV`, the backend's API keys; see below); no whole prefixes such as `CLAUDE_CODE_*`. |
 
 ## macOS (Seatbelt, `/usr/bin/sandbox-exec`)
 
@@ -35,7 +35,7 @@ development and stub agents. Real-agent runs belong on Linux.
 | IPC | `(deny ipc-posix* ipc-sysv*)`: no POSIX shared memory or semaphores; no attaching to, reading or setting System V objects. | Same. |
 | User services | Denied lookups (`MACOS_DENIED_SERVICES`): preferences (`cfprefsd`, so no `defaults write`), the pasteboard, notifyd state, distributed notifications, LaunchServices registration; and the keychain services and SecurityAgent's dialogs (`MACOS_KEYCHAIN_SERVICES`: `com.apple.SecurityServer`, secd's `com.apple.securityd.xpc` and `.general`, `com.apple.securityd.systemkeychain`, `com.apple.security.agent` and `.agent.login`, `com.apple.security.KeychainStasher`; secd's iCloud-keychain services are not listed). Spotlight answers only for files the sandbox may read. `launchctl setenv` is refused to sandboxed processes. | The same except the keychain: its services, SecurityAgent's dialogs included, stay reachable, for logins. |
 | Processes | No PID namespace: the user's processes are visible, with their arguments and environments (see open channels). | Same. |
-| Environment | Allowlist; no API keys. | Allowlist plus the backend's own variables by exact name (`BACKEND_ENV`: its API key or token, and what the harness sets for the CLI); no whole prefixes such as `CLAUDE_CODE_*`. |
+| Environment | Allowlist; no API keys. | Allowlist plus the backend's own variables by exact name (`BACKEND_ENV`: its subscription token, if any, and what the harness sets for the CLI); no API keys unless `agent.allow_api_billing: true` (then `BACKEND_API_ENV`, the backend's API keys; see below); no whole prefixes such as `CLAUDE_CODE_*`. |
 
 ## CLI logins inside the sandbox
 
@@ -47,13 +47,53 @@ and the private home is removed after each call (removal never follows the links
 
 | Backend | Login used | Exposed | Checked inside the sandbox (macOS) |
 |---|---|---|---|
-| `claude_code` | `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`, if set | nothing; the variable passes the env allowlist | `claude auth status` with a dummy token: `authMethod: oauth_token`, keychain not exposed |
+| `claude_code` | `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`, a subscription token), if set; with `allow_api_billing`, also `ANTHROPIC_API_KEY` | nothing; the variable passes the env allowlist | `claude auth status` with a dummy token: `authMethod: oauth_token`, keychain not exposed |
 | | otherwise, macOS | `~/Library/Keychains` (Claude Code reads item `Claude Code-credentials` with `/usr/bin/security`) | `claude auth status`: logged in (`claude.ai`) |
 | | otherwise, Linux | `~/.claude/.credentials.json` | unverified |
-| `codex` | ChatGPT login | `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`) at `~/.codex/auth.json`; `CODEX_HOME` points into the private home | `codex login status`: logged in using ChatGPT |
+| `codex` | ChatGPT login: `-c forced_login_method="chatgpt"`, and an API-key `auth.json` refused at run open (both dropped with `allow_api_billing`, which also passes `OPENAI_API_KEY`) | `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`) at `~/.codex/auth.json`; `CODEX_HOME` points into the private home | `codex login status`: logged in using ChatGPT; with `forced_login_method="api"` the same login reads "Not logged in" (codex 0.171.0) |
 | `agy` | macOS | `~/Library/Keychains` (item service `gemini`) | `agy models`: lists models |
 | | Linux | nothing; where agy keeps its login on Linux is unknown | unverified; expect logged out |
-| `opencode` | `opencode auth login` | `~/.local/share/opencode/auth.json` at `$XDG_DATA_HOME/opencode/auth.json` (the agent's data dir); provider API keys pass the env allowlist | unverified (not installed) |
+| `opencode` | only with `allow_api_billing` (refused at run open otherwise; see below): `opencode auth login`, and its provider API keys from the env | `~/.local/share/opencode/auth.json` at `$XDG_DATA_HOME/opencode/auth.json` (the agent's data dir) | unverified (not installed) |
+
+### Subscription logins by default; API billing only by opt-in
+
+By default agents run on subscription logins only, and no run bills an API: no API key, no
+paid-provider switch (`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
+`GOOGLE_GENAI_USE_VERTEXAI`, AWS or Google Cloud credentials) and no proxy URL
+(`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`) or token (`ANTHROPIC_AUTH_TOKEN`) reaches a CLI,
+whatever the host environment holds. If the host holds one of the backend's API keys, the run
+prints a one-line notice at open that it is not passed on (`api_billing_policy`).
+
+To bill an API instead, set `allow_api_billing: true` under `agent` in the run config (next to
+`backend` and `model`; `config.py` checks it is a boolean). The backend's API keys
+(`BACKEND_API_ENV`) then pass the allowlist, as before this setting existed: `ANTHROPIC_API_KEY`
+(`claude_code`; it then replaces claude's stored login), `OPENAI_API_KEY` (`codex`, which also
+drops `forced_login_method`), `GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+`GOOGLE_GENERATIVE_AI_API_KEY`, `AGY_API_KEY` (`agy`), and those of Google, Anthropic, OpenAI
+and OpenRouter (`opencode`). Proxy URLs, auth tokens and paid-provider switches stay out even
+then. With the opt-in, calls cost real money, so set `budget_usd` with a priced model and
+`max_call_usd` (`require_priced_model` refuses a budget without them).
+
+- **opencode needs the opt-in.** opencode has subscription logins (ChatGPT Plus/Pro, GitHub
+  Copilot, OpenCode Go, Claude through Claude Code; opencode.ai/docs/providers), but stores
+  them alongside API keys (`opencode auth` manages credentials of types `oauth`, `key` and
+  `external` together), and where current releases keep them is unverified here (opencode is
+  not installed; the `auth.json` path above is from older docs). The harness cannot expose the
+  subscription logins alone, so a run with `backend: opencode` and no opt-in is refused at
+  run open.
+- **Stored logins are what the user made.** The harness exposes the CLI's login files as they
+  are. For `codex`, the run reads `auth.json` at open (never changing it) and refuses an
+  API-key login there, or a file it cannot parse, naming `allow_api_billing`: codex 0.171.0
+  run with `forced_login_method="chatgpt"` on such a login prints "ChatGPT login is
+  required", logs out, deletes `auth.json` and exits 1, which unsandboxed would delete the
+  user's own login. `agent.options.extra_args` that set `forced_login_method`,
+  `model_provider` or `model_providers.*` (`CODEX_BILLING_KEYS`) are refused too, since they
+  follow the harness's flag and could override it. For `claude_code`,
+  a Claude Console login stored on the host (keychain or `~/.claude/.credentials.json`) bills
+  the API, and `forceLoginMethod` does not refuse a saved Console login (Claude Code's
+  authentication docs); check that `claude auth status` reports a claude.ai login, or set
+  `CLAUDE_CODE_OAUTH_TOKEN`. A subscription account's own paid extras (extra usage or credits
+  past the plan's limits, if the account has turned them on) are outside the harness's control.
 
 Caveats:
 
@@ -138,5 +178,6 @@ cpu compute nodes alike.
   allowlist), `api.anthropic.com` and `api.openai.com` answer, both from the node and from the
   CLI inside the sandbox. The proxy refuses `chatgpt.com` and `auth.openai.com` (403), so a
   `codex` agent on its ChatGPT login probably cannot work on compute nodes (untested: it would
-  take a real call); an `OPENAI_API_KEY` or a login node or `della-vis2` avoids this.
+  take a real call); run `codex` agents on a login node or `della-vis2`, or, only with
+  `agent.allow_api_billing: true`, on an `OPENAI_API_KEY`.
 - **Untested:** `agy` and `opencode` (not installed on Della); real agent calls (none made).

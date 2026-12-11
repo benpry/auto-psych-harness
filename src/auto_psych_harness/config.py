@@ -78,6 +78,7 @@ class AgentConfig:
     model: str | None = None
     timeout_s: float = 1800.0
     options: dict[str, Any] = field(default_factory=dict)
+    allow_api_billing: bool = False  # pass the CLI's API keys (API billing); default: subscription logins only
 
 
 @dataclass(frozen=True)
@@ -360,13 +361,15 @@ def load_config(path: Path) -> RunConfig:
     if raw_agent_options is not None and not isinstance(raw_agent_options, dict):
         raise ValueError(f"{path}: agent.options must be a mapping")
     options = dict(raw_agent_options or {})
-    unknown_agent = [k for k in agent_raw if not isinstance(k, str) or k not in {"backend", "model", "timeout_s"}]
+    unknown_agent = [k for k in agent_raw if not isinstance(k, str) or k not in {"backend", "model", "timeout_s", "allow_api_billing"}]
     if unknown_agent:
         raise ValueError(f"{path}: unknown agent keys {unknown_agent}")
     if "model" in agent_raw and agent_raw["model"] is not None and not isinstance(agent_raw["model"], str):
         raise ValueError(f"{path}: agent.model must be a string or null")
     if "timeout_s" in agent_raw:
         agent_raw["timeout_s"] = _finite_number(path, "agent.timeout_s", agent_raw["timeout_s"])
+    if not isinstance(agent_raw.get("allow_api_billing", False), bool):
+        raise ValueError(f"{path}: agent.allow_api_billing must be a boolean")
     if agent_raw["backend"] == "stub":
         options["proposals"] = {k: root / v for k, v in (options.get("proposals") or {}).items()}
     for key in ("rounds", "slots"):

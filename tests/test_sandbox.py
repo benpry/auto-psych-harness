@@ -91,13 +91,13 @@ def test_worker_environment_strips_all_secrets_and_api_keys():
 @pytest.mark.parametrize(
     "backend, kept, stripped",
     [
-        ("claude_code", {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}, {"OPENAI_API_KEY", "GEMINI_API_KEY", "AGY_API_KEY"}),
-        ("codex", {"OPENAI_API_KEY", "CODEX_HOME"}, {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "GEMINI_API_KEY"}),
-        ("agy", {"GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_API_KEY"}, {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}),
-        ("opencode", {"GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"}, {"CLAUDE_CODE_OAUTH_TOKEN", "AGY_API_KEY"}),
+        ("claude_code", {"CLAUDE_CODE_OAUTH_TOKEN"}, {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "AGY_API_KEY"}),
+        ("codex", {"CODEX_HOME"}, {"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "GEMINI_API_KEY"}),
+        ("agy", set(), {"GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}),
+        ("opencode", set(), {"GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "AGY_API_KEY"}),
     ],
 )
-def test_agent_environment_keeps_only_own_backend_credentials(backend, kept, stripped):
+def test_agent_environment_keeps_only_own_backend_subscription_credentials(backend, kept, stripped):
     clean = agent_environment(_DIRTY_ENV, backend)
     assert clean["LANG"] == "C.UTF-8"
     assert clean["LC_ALL"] == "C.UTF-8"
@@ -126,6 +126,181 @@ def test_agent_environment_passes_named_variables_only_not_whole_prefixes(backen
     }
     clean = agent_environment(host, backend)
     assert set(clean) == own, backend
+
+
+# Variables that bill an API or route a CLI to a paid provider or proxy.
+_BILLING_ENV = {
+    name: "billing-secret"
+    for name in (
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL",
+        "ANTHROPIC_VERTEX_PROJECT_ID", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY", "AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+        "AWS_PROFILE", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "AZURE_OPENAI_API_KEY",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "AGY_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
+        "OPENROUTER_API_KEY", "LITELLM_API_KEY",
+    )
+}
+
+
+@pytest.mark.parametrize("backend", ["claude_code", "codex", "agy", "opencode"])
+def test_agent_environment_passes_no_api_billing_variable_by_default(backend):
+    """Subscription logins only: whatever the host holds, no API key, paid-provider switch or
+    proxy URL reaches the CLI unless the run opts in to API billing."""
+    clean = agent_environment({**_BILLING_ENV, "CLAUDE_CODE_OAUTH_TOKEN": "oauth", "LANG": "C"}, backend)
+    assert set(clean) & set(_BILLING_ENV) == set(), backend
+    assert clean["LANG"] == "C"
+
+
+@pytest.mark.parametrize("platform, rel", [("darwin", "Library/Keychains"), ("linux", ".claude/.credentials.json")])
+def test_claude_subscription_login_is_exposed_even_when_the_host_has_an_api_key(tmp_path, platform, rel):
+    """A host ``ANTHROPIC_API_KEY`` is not passed on, so it must not stop claude's own login
+    from being exposed; only a subscription token (``CLAUDE_CODE_OAUTH_TOKEN``) replaces it."""
+    home = _fake_user_home(tmp_path)
+    links = sandbox._credential_links("claude_code", user_home=home, sandbox_home=home,
+                                      env={"ANTHROPIC_API_KEY": "sk"}, platform=platform)
+    assert links == [((home / rel).resolve(), home / rel)]
+    assert sandbox._credential_links("claude_code", user_home=home, sandbox_home=home,
+                                     env={"CLAUDE_CODE_OAUTH_TOKEN": "tok"}, platform=platform) == []
+
+
+@pytest.mark.parametrize(
+    "backend, api_keys",
+    [
+        ("claude_code", {"ANTHROPIC_API_KEY"}),
+        ("codex", {"OPENAI_API_KEY"}),
+        ("agy", {"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "AGY_API_KEY"}),
+        ("opencode", {"GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "ANTHROPIC_API_KEY",
+                      "OPENAI_API_KEY", "OPENROUTER_API_KEY"}),
+    ],
+)
+def test_agent_environment_passes_own_api_keys_only_with_the_api_billing_opt_in(backend, api_keys):
+    """``allow_api_billing`` passes the backend's own API keys, and nothing else that bills."""
+    clean = agent_environment(_BILLING_ENV, backend, allow_api_billing=True)
+    assert set(clean) & set(_BILLING_ENV) == api_keys, backend
+
+
+def test_claude_api_key_replaces_its_login_only_with_the_api_billing_opt_in(tmp_path):
+    home = _fake_user_home(tmp_path)
+    links = sandbox._credential_links("claude_code", user_home=home, sandbox_home=home,
+                                      env={"ANTHROPIC_API_KEY": "sk"}, platform="linux",
+                                      allow_api_billing=True)
+    assert links == []
+
+
+def test_bwrap_agent_command_passes_the_api_key_with_the_api_billing_opt_in(tmp_path):
+    agent_dir, workspace = _agent_dirs(tmp_path)
+    home = _fake_user_home(tmp_path)
+    argv, env = bwrap_agent_command(
+        ["/bin/echo"], backend="claude_code", workspace=workspace, agent_dir=agent_dir,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(home), "ANTHROPIC_API_KEY": "sk"},
+        bwrap_path="/usr/bin/bwrap", allow_api_billing=True,
+    )
+    assert env["ANTHROPIC_API_KEY"] == "sk"
+    assert ".credentials.json" not in " ".join(argv)
+
+
+def _codex_home(tmp_path: Path, auth: dict | str | None) -> Path:
+    home = tmp_path / "codex_home"
+    home.mkdir()
+    if auth is not None:
+        (home / "auth.json").write_text(auth if isinstance(auth, str) else json.dumps(auth))
+    return home
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        {"auth_mode": "apikey", "OPENAI_API_KEY": "sk-dummy", "tokens": None},
+        {"OPENAI_API_KEY": "sk-dummy"},  # older auth.json, no auth_mode and no ChatGPT tokens
+        # No auth_mode, a key and tokens: codex 0.171.0 reads it as an API key ("API key
+        # configured"), and exec with forced_login_method="chatgpt" deletes it.
+        {"OPENAI_API_KEY": "sk-dummy", "tokens": {"id_token": "x"}},
+        {"OPENAI_API_KEY": ""},  # an empty key still reads as "API key configured"
+        {"OPENAI_API_KEY": "", "tokens": {"id_token": "x"}},
+        "not json",
+    ],
+)
+def test_a_codex_api_key_login_is_refused_without_the_opt_in_and_never_touched(tmp_path, auth):
+    """codex with ``forced_login_method="chatgpt"`` logs out of an API-key login and deletes its
+    ``auth.json``; the run must refuse before any call, leaving the file as it was."""
+    home = _codex_home(tmp_path, auth)
+    before = (home / "auth.json").read_bytes()
+    with pytest.raises(ValueError, match=r"codex login.*allow_api_billing"):
+        sandbox.api_billing_policy("codex", allow_api_billing=False, env={"CODEX_HOME": str(home)})
+    assert (home / "auth.json").read_bytes() == before
+    sandbox.api_billing_policy("codex", allow_api_billing=True, env={"CODEX_HOME": str(home)})
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        {"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "tokens": {"id_token": "x"}},
+        None,  # logged out: codex fails without touching anything
+    ],
+)
+def test_a_codex_chatgpt_login_passes(tmp_path, auth):
+    home = _codex_home(tmp_path, auth)
+    sandbox.api_billing_policy("codex", allow_api_billing=False, env={"CODEX_HOME": str(home)})
+
+
+def test_the_codex_login_checked_is_the_default_one_without_codex_home(tmp_path):
+    user_home = tmp_path / "user"
+    (user_home / ".codex").mkdir(parents=True)
+    (user_home / ".codex" / "auth.json").write_text(json.dumps({"auth_mode": "apikey"}))
+    with pytest.raises(ValueError, match="allow_api_billing"):
+        sandbox.api_billing_policy("codex", allow_api_billing=False, env={"HOME": str(user_home)})
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["-c", 'forced_login_method="api"'],
+        ["--config", "forced_login_method=api"],
+        ["--config=forced_login_method=api"],
+        ['-cforced_login_method="api"'],
+        ["-cmodel_provider=paid"],
+        ['-c=forced_login_method="api"'],
+        ["-c", "model_provider=paid"],
+        ["-c", 'model_providers.paid.base_url="https://proxy"'],
+    ],
+)
+def test_codex_extra_args_that_change_its_login_or_provider_are_refused_without_the_opt_in(tmp_path, extra_args):
+    """``extra_args`` follow the harness's ``-c forced_login_method="chatgpt"``, so they could
+    override it or route codex to another provider."""
+    env = {"CODEX_HOME": str(tmp_path)}
+    with pytest.raises(ValueError, match=r"extra_args.*allow_api_billing"):
+        sandbox.api_billing_policy("codex", allow_api_billing=False, env=env, extra_args=extra_args)
+    sandbox.api_billing_policy("codex", allow_api_billing=True, env=env, extra_args=extra_args)
+    sandbox.api_billing_policy("codex", allow_api_billing=False, env=env,
+                               extra_args=["-c", 'model_reasoning_effort="high"'])
+
+
+def test_opencode_is_refused_without_the_api_billing_opt_in():
+    """opencode keeps API keys and subscription logins in one credential store the harness
+    cannot filter, so a subscription-only run cannot use it."""
+    with pytest.raises(ValueError, match=r"subscription.*allow_api_billing"):
+        sandbox.api_billing_policy("opencode", allow_api_billing=False, env={})
+    sandbox.api_billing_policy("opencode", allow_api_billing=True, env={})
+
+
+@pytest.mark.parametrize(
+    "backend, env, allow, notice",
+    [
+        ("codex", {"OPENAI_API_KEY": "sk", "CODEX_HOME": "/nonexistent"}, False, "OPENAI_API_KEY"),
+        ("agy", {"GEMINI_API_KEY": "g", "GOOGLE_API_KEY": "g"}, False, "GEMINI_API_KEY, GOOGLE_API_KEY"),
+        ("claude_code", {"OPENAI_API_KEY": "sk"}, False, None),   # not claude's key
+        ("claude_code", {"ANTHROPIC_API_KEY": "sk"}, True, None),  # opted in: passed on
+        ("stub", {"ANTHROPIC_API_KEY": "sk"}, False, None),
+    ],
+)
+def test_a_host_api_key_that_is_not_passed_on_gets_a_one_line_notice(capsys, backend, env, allow, notice):
+    sandbox.api_billing_policy(backend, allow_api_billing=allow, env=env)
+    err = capsys.readouterr().err
+    if notice is None:
+        assert err == ""
+    else:
+        assert err.count("\n") == 1 and notice in err and "allow_api_billing" in err
 
 
 def test_agent_environment_rejects_unknown_backend():
@@ -202,7 +377,8 @@ def test_bwrap_agent_command_builds_isolated_workspace_and_private_home(tmp_path
     assert f"--ro-bind {shell_dir.resolve()} {AGENT_SHELL_MOUNT}" in joined
     assert "PROLIFIC_API_TOKEN" not in env
     assert "OPENAI_API_KEY" not in env
-    assert env["ANTHROPIC_API_KEY"] == "sk-ant-secret"
+    assert "ANTHROPIC_API_KEY" not in env
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-secret"
     assert env["TMPDIR"] == "/tmp"
 
 
@@ -746,6 +922,23 @@ def test_seatbelt_claude_and_agy_see_the_login_keychain_unless_claude_has_a_toke
         assert not (agent_dir / ".home" / ".codex").exists()
         remove_private_home(agent_dir)
         assert (keychains / "login.keychain-db").exists()  # removal never follows the link
+
+
+@macos_only
+def test_seatbelt_agent_sees_no_billing_variable_unless_the_run_opts_in(tmp_path):
+    """Live: the environment a sandboxed agent actually sees on macOS."""
+    home = _fake_user_home(tmp_path)
+    for allow, expect in ((False, set()), (True, {"ANTHROPIC_API_KEY"})):
+        agent_dir, workspace = _agent_dirs(tmp_path / f"allow-{allow}")
+        cmd, env = seatbelt_agent_command(
+            ["/usr/bin/env"], backend="claude_code", workspace=workspace, agent_dir=agent_dir,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(home), **_BILLING_ENV}, allow_api_billing=allow,
+        )
+        out = subprocess.run(cmd, env=env, cwd=workspace, capture_output=True, text=True, check=True).stdout
+        seen = {line.split("=", 1)[0] for line in out.splitlines()}
+        assert seen & set(_BILLING_ENV) == expect, allow
+        assert (agent_dir / ".home" / "Library" / "Keychains").is_symlink() is not allow
+        remove_private_home(agent_dir)
 
 
 def test_bwrap_agent_binds_only_backend_credentials_read_only(tmp_path):

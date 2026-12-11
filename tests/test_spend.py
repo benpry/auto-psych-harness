@@ -228,9 +228,10 @@ def test_check_budget_counts_a_call_of_unknown_cost_at_the_estimate(tmp_path):
     tracker.check_budget(1.25)
 
 
-def _real_agent_cfg(tmp_path, **changes):
+def _real_agent_cfg(tmp_path, allow_api_billing=False, **changes):
     base = load_config(TOY / "config.yaml")
-    agent = replace(base.agent, backend="agy", model="gemini-4-neon-high", options={})
+    agent = replace(base.agent, backend="agy", model="gemini-4-neon-high", options={},
+                    allow_api_billing=allow_api_billing)
     return replace(base, run_dir=tmp_path / "run", agent=agent, **changes)
 
 
@@ -249,6 +250,55 @@ def test_a_real_agent_on_macos_is_refused_without_the_network_opt_in(tmp_path):
     assert not (tmp_path / "run").exists()
 
 
+def test_a_codex_run_on_an_api_key_login_is_refused_before_it_starts(tmp_path, monkeypatch):
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    (codex_home / "auth.json").write_text('{"auth_mode": "apikey", "OPENAI_API_KEY": "sk-dummy"}')
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    cfg = _real_agent_cfg(tmp_path, allow_agent_network_on_macos=True)
+    cfg = replace(cfg, agent=replace(cfg.agent, backend="codex", model="gpt-5"))
+    with pytest.raises(ValueError, match="allow_api_billing"):
+        Run(cfg, backend=None)
+    assert not cfg.run_dir.exists()
+    assert (codex_home / "auth.json").exists()
+
+
+def test_a_codex_run_whose_extra_args_override_the_chatgpt_login_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))  # no auth.json
+    cfg = _real_agent_cfg(tmp_path, allow_agent_network_on_macos=True)
+    agent = replace(cfg.agent, backend="codex", model="gpt-5",
+                    options={"extra_args": ["-c", 'forced_login_method="api"']})
+    with pytest.raises(ValueError, match="extra_args"):
+        Run(replace(cfg, agent=agent), backend=None)
+    assert not cfg.run_dir.exists()
+
+
+def test_agent_options_cannot_opt_in_to_api_billing(tmp_path):
+    """Only ``agent.allow_api_billing`` opts in; the same key in ``agent.options`` does not."""
+    cfg = _real_agent_cfg(tmp_path, allow_agent_network_on_macos=True)
+    opencode = replace(cfg.agent, backend="opencode", options={"allow_api_billing": True})
+    with pytest.raises(ValueError, match="allow_api_billing"):
+        Run(replace(cfg, agent=opencode), backend=None)
+    assert not cfg.run_dir.exists()
+
+
+@pytest.mark.slow
+def test_agent_options_cannot_hand_the_backend_api_billing(tmp_path):
+    cfg = _real_agent_cfg(tmp_path, allow_agent_network_on_macos=True)
+    cfg = replace(cfg, agent=replace(cfg.agent, options={"allow_api_billing": True}))
+    with pytest.warns(UserWarning) if sys.platform == "darwin" else _no_warning():
+        opened = Run(cfg, backend=None)
+    assert opened.backend.allow_api_billing is False
+
+
+def test_an_opencode_run_without_the_api_billing_opt_in_is_refused_before_it_starts(tmp_path):
+    cfg = _real_agent_cfg(tmp_path, allow_agent_network_on_macos=True)
+    cfg = replace(cfg, agent=replace(cfg.agent, backend="opencode"))
+    with pytest.raises(ValueError, match="allow_api_billing"):
+        Run(cfg, backend=None)
+    assert not cfg.run_dir.exists()
+
+
 @pytest.mark.slow
 def test_the_run_prices_calls_from_the_config_and_records_the_agent_network_policy(tmp_path):
     prices = {"gemini-4-neon-high": {"input_per_m": 2.0, "output_per_m": 12.0}}
@@ -262,6 +312,65 @@ def test_the_run_prices_calls_from_the_config_and_records_the_agent_network_poli
     stub = Run(replace(load_config(TOY / "config.yaml"), run_dir=tmp_path / "stub"), backend=None)
     assert read_json(tmp_path / "stub/run.json")["agent_network"]["agent_network_unenforceable"] is False
     assert stub.spend.prices == {}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("allow_api_billing", [False, True])
+def test_the_run_hands_the_api_billing_opt_in_to_the_backend(tmp_path, allow_api_billing):
+    with pytest.warns(UserWarning) if sys.platform == "darwin" else _no_warning():
+        opened = Run(_real_agent_cfg(tmp_path, allow_api_billing=allow_api_billing,
+                                     allow_agent_network_on_macos=True), backend=None)
+    assert opened.backend.allow_api_billing is allow_api_billing
+
+
+def test_a_budgeted_run_billing_an_api_still_needs_a_priced_model_and_max_call_usd(tmp_path):
+    """With ``allow_api_billing`` calls cost real money: the fail-closed budget guard stays."""
+    cfg = _real_agent_cfg(tmp_path, allow_api_billing=True, budget_usd=5.0, allow_agent_network_on_macos=True,
+                          max_call_usd=1.0)
+    with pytest.raises(ValueError, match="gemini-4-neon-high"):
+        Run(cfg, backend=None)
+    prices = {"gemini-4-neon-high": {"input_per_m": 2.0, "output_per_m": 12.0}}
+    with pytest.raises(ValueError, match="max_call_usd"):
+        Run(replace(cfg, max_call_usd=None, prices=prices), backend=None)
+    assert not cfg.run_dir.exists()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("budget", [False, True])
+def test_a_subscription_codex_run_that_reports_no_cost_works_with_and_without_a_budget(tmp_path, monkeypatch, budget):
+    """codex reports tokens but no cost. Without a budget an unpriced model's calls are recorded
+    as of unknown cost; with one, the API-equivalent cost comes from the model's price."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-dummy")  # not passed on: no allow_api_billing
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    (codex_home / "auth.json").write_text('{"auth_mode": "chatgpt", "tokens": {}}')
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))  # a ChatGPT login, not the host's
+    fake = tmp_path / "bin" / "codex"
+    fake.parent.mkdir()
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, shutil, sys\n"
+        "sys.stdin.read()\n"
+        "assert 'OPENAI_API_KEY' not in os.environ\n"
+        "assert 'forced_login_method=\"chatgpt\"' in sys.argv\n"
+        f"shutil.copyfile({str(TOY / 'proposals/true_model.py')!r}, 'model.py')\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 1000, 'output_tokens': 100}}))\n"
+    )
+    fake.chmod(0o755)
+    base = load_config(TOY / "config.yaml")
+    agent = replace(base.agent, backend="codex", model="gpt-5" if budget else None,
+                    options={"binary": str(fake), "sandbox": False})
+    cfg = replace(base, run_dir=tmp_path / "run", agent=agent, rounds=1, slots=1, sandbox=False,
+                  allow_agent_network_on_macos=True,
+                  **({"budget_usd": 5.0, "max_call_usd": 1.0} if budget else {}))
+    with pytest.warns(UserWarning) if sys.platform == "darwin" else _no_warning():
+        run(cfg)
+    (record,) = read_jsonl(cfg.run_dir / "token_usage.jsonl")
+    assert record["status"] == "completed" and record["input_tokens"] == 1000
+    if budget:
+        assert record["cost_usd"] == pytest.approx(1000 * 1.25e-6 + 100 * 10e-6)
+    else:
+        assert record["cost_usd"] is None and record["price_unknown"] is True
 
 
 def _no_warning():
