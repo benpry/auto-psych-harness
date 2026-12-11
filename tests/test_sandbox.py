@@ -200,6 +200,54 @@ def test_bwrap_agent_command_passes_the_api_key_with_the_api_billing_opt_in(tmp_
     assert ".credentials.json" not in " ".join(argv)
 
 
+def _codex_home(tmp_path: Path, auth: dict | str | None) -> Path:
+    home = tmp_path / "codex_home"
+    home.mkdir()
+    if auth is not None:
+        (home / "auth.json").write_text(auth if isinstance(auth, str) else json.dumps(auth))
+    return home
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        {"auth_mode": "apikey", "OPENAI_API_KEY": "sk-dummy", "tokens": None},
+        {"OPENAI_API_KEY": "sk-dummy"},  # older auth.json, no auth_mode and no ChatGPT tokens
+        "not json",
+    ],
+)
+def test_a_codex_api_key_login_is_refused_without_the_opt_in_and_never_touched(tmp_path, auth):
+    """codex with ``forced_login_method="chatgpt"`` logs out of an API-key login and deletes its
+    ``auth.json``; the run must refuse before any call, leaving the file as it was."""
+    home = _codex_home(tmp_path, auth)
+    before = (home / "auth.json").read_bytes()
+    with pytest.raises(ValueError, match="allow_api_billing"):
+        sandbox.api_billing_policy("codex", allow_api_billing=False, env={"CODEX_HOME": str(home)})
+    assert (home / "auth.json").read_bytes() == before
+    sandbox.api_billing_policy("codex", allow_api_billing=True, env={"CODEX_HOME": str(home)})
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        {"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "tokens": {"id_token": "x"}},
+        {"OPENAI_API_KEY": "sk-exchanged", "tokens": {"id_token": "x"}},  # older ChatGPT login
+        None,  # logged out: codex fails without touching anything
+    ],
+)
+def test_a_codex_chatgpt_login_passes(tmp_path, auth):
+    home = _codex_home(tmp_path, auth)
+    sandbox.api_billing_policy("codex", allow_api_billing=False, env={"CODEX_HOME": str(home)})
+
+
+def test_the_codex_login_checked_is_the_default_one_without_codex_home(tmp_path):
+    user_home = tmp_path / "user"
+    (user_home / ".codex").mkdir(parents=True)
+    (user_home / ".codex" / "auth.json").write_text(json.dumps({"auth_mode": "apikey"}))
+    with pytest.raises(ValueError, match="allow_api_billing"):
+        sandbox.api_billing_policy("codex", allow_api_billing=False, env={"HOME": str(user_home)})
+
+
 def test_opencode_is_refused_without_the_api_billing_opt_in():
     """opencode keeps API keys and subscription logins in one credential store the harness
     cannot filter, so a subscription-only run cannot use it."""

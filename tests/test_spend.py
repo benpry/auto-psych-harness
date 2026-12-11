@@ -250,6 +250,19 @@ def test_a_real_agent_on_macos_is_refused_without_the_network_opt_in(tmp_path):
     assert not (tmp_path / "run").exists()
 
 
+def test_a_codex_run_on_an_api_key_login_is_refused_before_it_starts(tmp_path, monkeypatch):
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    (codex_home / "auth.json").write_text('{"auth_mode": "apikey", "OPENAI_API_KEY": "sk-dummy"}')
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    cfg = _real_agent_cfg(tmp_path, allow_agent_network_on_macos=True)
+    cfg = replace(cfg, agent=replace(cfg.agent, backend="codex", model="gpt-5"))
+    with pytest.raises(ValueError, match="allow_api_billing"):
+        Run(cfg, backend=None)
+    assert not cfg.run_dir.exists()
+    assert (codex_home / "auth.json").exists()
+
+
 def test_an_opencode_run_without_the_api_billing_opt_in_is_refused_before_it_starts(tmp_path):
     cfg = _real_agent_cfg(tmp_path, allow_agent_network_on_macos=True)
     cfg = replace(cfg, agent=replace(cfg.agent, backend="opencode"))
@@ -300,6 +313,10 @@ def test_a_subscription_codex_run_that_reports_no_cost_works_with_and_without_a_
     """codex reports tokens but no cost. Without a budget an unpriced model's calls are recorded
     as of unknown cost; with one, the API-equivalent cost comes from the model's price."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-dummy")  # not passed on: no allow_api_billing
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    (codex_home / "auth.json").write_text('{"auth_mode": "chatgpt", "tokens": {}}')
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))  # a ChatGPT login, not the host's
     fake = tmp_path / "bin" / "codex"
     fake.parent.mkdir()
     fake.write_text(
