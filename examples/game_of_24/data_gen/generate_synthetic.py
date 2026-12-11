@@ -31,12 +31,12 @@ PROBLEMS = ((1, 2, 3, 4), (1, 3, 4, 6), (2, 3, 4, 6), (1, 5, 5, 5), (3, 3, 8, 8)
 
 @dataclass
 class Args:
-    model: str = "best_first"
+    model: str = "plan_until_habit"
     """The seed that generates the traces (a file in seeds/sequential_step/)."""
-    params: tuple[float, ...] = (0.3, 0.2)
+    params: tuple[float, ...] = (2.0, 0.0, 0.3, 0.2)
     """Its parameters, in PARAM_NAMES order."""
     traces_per_problem: int = 3
-    max_steps: int = 12
+    max_steps: int = 20
     seed: int = 0
     out: Path = EXAMPLE / "synthetic" / "traces.jsonl"
 

@@ -21,7 +21,7 @@ harness against them.
 - `config.yaml`: the real data, with think-aloud's problem split at seed 0 (its `rep_0`); the
   stub agent writes nothing, so a run seeds the zoo and scores the lockbox.
 - `config_synthetic.yaml`, `synthetic/traces.jsonl`, `proposals/`: the fixture (60 traces of 20
-  problems simulated from `best_first` at known parameters by `data_gen/generate_synthetic.py`)
+  problems simulated from `plan_until_habit` at known parameters by `data_gen/generate_synthetic.py`)
   and stub proposals, so the example runs end to end anywhere:
 
       uv run auto-psych-harness run --config examples/game_of_24/config_synthetic.yaml
