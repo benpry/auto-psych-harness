@@ -725,3 +725,21 @@ design.md now states the current design only. Background that used to sit there:
 - **A scoring rule that reproduces the source can still be improper; flag it, don't silently fix
   it.** An action-dependent lapse denominator rewards a model that knows it; the choice between
   parity and propriety belongs to the project owner.
+
+## 2026-12-11: subscription logins by default (branch subscription-only)
+
+- **Stripping API-key variables is not enough to keep a CLI off API billing; check its stored
+  login too.** codex's `auth.json` can hold an API-key login (`auth_mode: apikey`), so the env
+  allowlist alone left a billing route. codex has `-c forced_login_method="chatgpt"`; verified
+  without a model call (`codex -c forced_login_method="api" login status` turns a ChatGPT login
+  into "Not logged in", codex 0.171.0). Claude Code has no equivalent: `forceLoginMethod` does not
+  refuse a saved Console login, so it stays a documented residual.
+- **When a CLI keeps subscription and API-key credentials in one store, refuse it by default
+  rather than filter the store.** opencode's credential store holds `oauth`, `key` and
+  `external` credentials together and its location changed across releases; filtering an
+  unverified format would be speculative, so `opencode` needs `agent.allow_api_billing: true`.
+- **Make a security opt-in reachable from one config key only.** The loop assigns (not
+  `setdefault`) `allow_api_billing` into backend options, so `agent.options` cannot opt in
+  around the run-open checks.
+- **Order run-open refusals before warnings.** Putting `api_billing_policy` before
+  `agent_network_policy` means a refused opencode run does not also emit the macOS warning.
