@@ -431,3 +431,120 @@ def test_the_tasks_for_real_data_read_task_data_with_the_default_models():
     if not plain.data_dir.exists():
         with pytest.raises(sd.RefBankDataError, match="README"):
             plain.load_data()
+
+
+# --- the preprocessing CLI (fake encoders; the real ones are slow tests) -----------------------------
+
+
+def embed_cli():
+    sys.path.insert(0, str(REFBANK / "data_gen"))
+    try:
+        return importlib.import_module("embed_speaker")
+    finally:
+        sys.path.remove(str(REFBANK / "data_gen"))
+
+
+class FakeTextEncoder:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, texts):
+        self.calls.append(list(texts))
+        return fake_embed(texts)
+
+
+def test_the_cli_embeds_every_speaker_trials_utterance_and_reports_the_repeat_rate(tmp_path, capsys):
+    cli = embed_cli()
+    data = copy_tables(tmp_path / "d")
+    encode = FakeTextEncoder()
+    cli.main(cli.Args(data_dir=data, utterance_model="fake/model"), encode_texts=encode)
+    sd = speaker_data()
+    trials = sd.speaker_trials(data)
+    assert encode.calls == [trials["utterance_text"].tolist()]
+    cache = sd.read_cache(sd.cache_path(data, "utterances", "fake/model"))
+    assert cache["model"] == "fake/model" and cache["keys"].tolist() == trials["trial_id"].tolist()
+    loaded = sd.load_speaker_data(data, utterance_model="fake/model")
+    assert len(loaded.rows) > 0
+    out = capsys.readouterr().out
+    assert f"{len(trials)} speaker trials" in out
+    assert f"exact-repeat rate: {sd.exact_repeat_rate(trials):.3f}" in out
+    assert "synthetic2026_fixture" in out   # trials per dataset
+
+
+def test_the_cli_embeds_only_the_named_datasets(tmp_path):
+    cli = embed_cli()
+    data = copy_tables(tmp_path / "d", edit={"trials.csv": lambda t: t.assign(
+        dataset_id=np.where(t["game_id"].astype(int) <= 4, "other2020_dataset", t["dataset_id"]))})
+    encode = FakeTextEncoder()
+    cli.main(cli.Args(data_dir=data, utterance_model="m", datasets=("other2020_dataset",)), encode_texts=encode)
+    sd = speaker_data()
+    assert encode.calls == [sd.speaker_trials(data, datasets=("other2020_dataset",))["utterance_text"].tolist()]
+
+
+def test_the_clip_option_embeds_the_images_found_through_the_metadata_or_by_file_name(tmp_path, capsys):
+    """Images are found through a metadata CSV (``image_id``, ``image_path``
+    relative to the image folder, as in refbank-import's
+    ``image_data/image_metadata.csv``) or, failing that, as a file in the image
+    folder named after the image id; images with neither are reported."""
+    cli = embed_cli()
+    data = copy_tables(tmp_path / "d")
+    images = tmp_path / "images"
+    images.mkdir()
+    (images / "tangram-three.svg").write_text("<svg/>")
+    (images / "img_05.png").write_bytes(b"png")
+    (images / "img_07.jpeg").write_bytes(b"jpeg")
+    meta = tmp_path / "image_metadata.csv"
+    pd.DataFrame({"image_id": ["img_03", "img_05", "img_99"], "image_type": "tangram",
+                  "image_path": ["tangram-three.svg", "NA", "gone.svg"]}).to_csv(meta, index=False)
+    seen = []
+
+    def encode_images(paths):
+        seen.extend(paths)
+        return np.ones((len(paths), 4), dtype=np.float32)
+
+    cli.main(cli.Args(data_dir=data, utterance_model="m", clip=True, clip_model="fake/clip", image_dir=images,
+                      image_metadata=meta), encode_texts=FakeTextEncoder(), encode_images=encode_images)
+    sd = speaker_data()
+    cache = sd.read_cache(sd.cache_path(data, "images", "fake/clip"))
+    assert cache["keys"].tolist() == ["img_03", "img_05", "img_07"]
+    assert seen == [images / "tangram-three.svg", images / "img_05.png", images / "img_07.jpeg"]
+    out = capsys.readouterr().out
+    assert "3 of 12 images" in out and "img_01" in out   # the missing ones are named
+    loaded = sd.load_speaker_data(data, utterance_model="m", image_model="fake/clip")
+    assert set(loaded.image_embeddings) == {"img_03", "img_05", "img_07"}
+
+
+def test_the_clip_option_needs_an_image_folder(tmp_path):
+    cli = embed_cli()
+    data = copy_tables(tmp_path / "d")
+    with pytest.raises(SystemExit, match="--image-dir"):
+        cli.main(cli.Args(data_dir=data, utterance_model="m", clip=True), encode_texts=FakeTextEncoder(),
+                 encode_images=lambda paths: np.ones((len(paths), 4)))
+
+
+def test_the_cli_defaults_to_the_task_data_folder_and_the_default_models():
+    cli = embed_cli()
+    sd = speaker_data()
+    args = cli.Args()
+    assert args.data_dir == TASK_DIR / "data"
+    assert args.utterance_model == sd.DEFAULT_UTTERANCE_MODEL == "sentence-transformers/all-mpnet-base-v2"
+    assert args.clip is False and args.clip_model == sd.DEFAULT_CLIP_MODEL == "openai/clip-vit-base-patch32"
+
+
+@pytest.mark.slow
+def test_the_real_encoders_give_unit_vectors_of_the_documented_sizes(tmp_path):
+    """Downloads public model weights on first use; skipped without the
+    ``refbank-embeddings`` extra (``uv sync --extra refbank-embeddings``)."""
+    pytest.importorskip("sentence_transformers")
+    pytest.importorskip("cairosvg")
+    from PIL import Image
+    cli = embed_cli()
+    texts = cli.sentence_encoder(cli.Args().utterance_model)(["the one like a bird", "bird"])
+    assert texts.shape == (2, 768)
+    np.testing.assert_allclose(np.linalg.norm(texts, axis=1), 1.0, rtol=1e-4)
+    Image.new("RGBA", (40, 40), (0, 0, 0, 0)).save(tmp_path / "a.png")
+    (tmp_path / "b.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">'
+                                    '<polygon points="0,0 40,0 20,40" fill="black"/></svg>')
+    images = cli.clip_encoder(cli.Args().clip_model)([tmp_path / "a.png", tmp_path / "b.svg"])
+    assert images.shape == (2, 512)
+    np.testing.assert_allclose(np.linalg.norm(images, axis=1), 1.0, rtol=1e-4)
