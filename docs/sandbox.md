@@ -113,9 +113,10 @@ cpu compute nodes alike.
 
 - **Suites.** Fast suite on the login node: 568 passed, 2 skipped (both platform skips). Full
   suite on a cpu compute node (`della-h16n2`, 38 min): 776 passed, 16 skipped (macOS-only tests
-  and the non-x86 seccomp check), 3 failed. All 3 failures are tests that call
-  `seatbelt_agent_command` without the macOS skip marker (`tests/test_sandbox.py:709`, `:728`,
-  `:1002`); they fail because `/usr/bin/sandbox-exec` is absent, not because of a Linux sandbox bug.
+  and the non-x86 seccomp check), 3 failed. All 3 failures were tests that called
+  `seatbelt_agent_command` without the macOS skip marker; `/usr/bin/sandbox-exec` is absent on
+  Linux. They are fixed on branch `della-sandbox-check`: two are macOS-only now, and the
+  script-CLI interpreter test is split so its bwrap half runs on Linux (verified on Della).
   The seccomp tests (`tests/test_no_network.py`) ran and passed.
 - **bwrap on compute nodes.** `check_sandbox()` returns `available=True` on the login node and on
   two cpu compute nodes.

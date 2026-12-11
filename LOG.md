@@ -600,6 +600,9 @@ design.md now states the current design only. Background that used to sit there:
   CLI's login needs (a subscription login may use hosts other than the public API).
 - **A login file that exists is not a working login.** Check the CLI's own status on the host
   before you blame the sandbox for a logged-out result.
-- **Import order can hide a cycle.** `runtime.cli_agents` can't be imported before `agents`
-  (`agents.py:111` imports it back while it is half-initialized); code that imports the backend
-  module first fails.
+- **Import order can hide a cycle.** `runtime.cli_agents` couldn't be imported before `agents`
+  (`agents` built its backend registry at import, importing `cli_agents` back while it was
+  half-initialized). Every test imported `agents` first, so none saw it. Test a module's import
+  in a fresh interpreter, and register plug-ins where they are looked up, not at import.
+- **Split a test that covers two platforms rather than skipping it.** A skip marker on the whole
+  test would have dropped its bwrap half on Linux, the reference platform.
