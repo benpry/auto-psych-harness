@@ -10,11 +10,13 @@ the 0-based index of the chosen image in the trial's ``option_set``
 
 The context (:meth:`ListenerTask.context`) is a dict of per-trial lists:
 ``game_id``, ``room_num``, ``trial_num``, ``rep_num``, ``player_id`` (the
-listener), ``option_set``, ``target`` (the image the describer was
-describing), ``messages`` (``[{"role", "text"}, ...]``: by default all the
+listener), ``option_set``, ``messages`` (``[{"role", "text"}, ...]``: by default all the
 trial's messages in recorded order, time stamps unread, including those sent
 after the choice; with ``filter_by_time_stamp=True`` only those time-stamped
 before the trial's first choice, and a missing time stamp is an error) and
+``history``. The current trial's ``target`` (the image the describer was
+describing) is not in the context: the matcher does not know it, so models
+must infer it from the messages and history. Earlier trials' targets are in
 ``history``.
 
 **History is per game, across rooms.** ``validate.R`` makes a trial unique by
@@ -147,7 +149,6 @@ class ListenerTask(_RefBankTask):
             "rep_num": rows["rep_num"].to_numpy(int),
             "player_id": rows["player_id"].astype(str).tolist(),
             "option_set": [list(s) for s in rows["option_set"]],
-            "target": rows["target"].astype(str).tolist(),
             "messages": list(rows["messages"]),
             "history": _prefixes(rows, games),
         }

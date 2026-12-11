@@ -1,12 +1,14 @@
-"""A stub proposal for the fixture run: accuracy that rises with log(rep_num)
-on the target, plus lexical entrainment (Jaccard overlap of the current
-describer words with the earlier describer words for each option)."""
+"""A stub proposal for the fixture run: lexical entrainment (Jaccard overlap
+of the current describer words with the earlier describer words for each
+option) plus elimination: options already a target earlier in the same
+repetition, in the same room, get less weight, since each image is the target
+once per repetition. It reads no current-trial target."""
 
 import re
 
 import numpy as np
 
-PARAMS = {"a": (-5.0, 8.0), "b": (-5.0, 8.0), "beta": (-5.0, 20.0)}
+PARAMS = {"beta": (-5.0, 20.0), "delta": (-5.0, 10.0)}
 STOPWORDS = {"the", "a", "an", "one", "it", "its", "it's", "is", "that", "this", "of", "like", "looks",
              "kind", "and", "with", "to", "on", "in", "ok", "okay", "yes", "no"}
 _cache = [None, None]
@@ -25,22 +27,24 @@ def _features(context):
     if _cache[0] is context:
         return _cache[1]
     features = []
-    for options, target, messages, history in zip(context["option_set"], context["target"],
-                                                  context["messages"], context["history"]):
+    for options, messages, history, rep, room in zip(context["option_set"], context["messages"],
+                                                      context["history"], context["rep_num"], context["room_num"]):
         current = _words(messages)
-        said = {}
+        said, done = {}, set()
         for trial in history:
             said.setdefault(trial["target"], set()).update(_words(trial["messages"]))
+            if trial["rep_num"] == rep and trial["room_num"] == room:
+                done.add(trial["target"])
         overlap = np.array([_overlap(current, said.get(o, set())) for o in options])
-        features.append((overlap, np.array([o == target for o in options], dtype=float)))
+        features.append((overlap, np.array([o in done for o in options], dtype=float)))
     _cache[0], _cache[1] = context, features
     return features
 
 
 def predict(params, context):
     out = []
-    for (overlap, is_target), rep in zip(_features(context), context["rep_num"]):
-        logits = (params["a"] + params["b"] * np.log(rep)) * is_target + params["beta"] * overlap
+    for overlap, done in _features(context):
+        logits = params["beta"] * overlap - params["delta"] * done
         w = np.exp(logits - logits.max())
         out.append(w / w.sum())
     return out

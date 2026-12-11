@@ -1,5 +1,5 @@
 # The RefBank listener task on the synthetic fixture (task/fixture/, no real data),
-# with stub "agents": round 1 proposes accuracy + entrainment (admitted) and a
+# with stub "agents": round 1 proposes entrainment + elimination (admitted) and a
 # uniform model (a duplicate of the chance seed, rejected). No agent is called.
 schema_version: 1
 label: exploratory
@@ -11,7 +11,7 @@ agent:
   backend: stub
   options:
     proposals:
-      round_001/slot_0: proposals/accuracy_and_entrainment.py
+      round_001/slot_0: proposals/entrainment_and_elimination.py
       round_001/slot_1: proposals/uniform.py
 rounds: 1
 slots: 2
