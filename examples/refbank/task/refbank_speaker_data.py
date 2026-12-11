@@ -96,7 +96,7 @@ def cache_path(data_dir: Path, kind: str, model: str) -> Path:
 
 def write_cache(path: Path, keys: Sequence[str], embeddings: np.ndarray, model: str,
                 texts: Sequence[str] | None = None) -> None:
-    """Write a cache of one embedding per key (float32), atomically."""
+    """Write a compressed cache of one embedding per key (float32), atomically."""
     embeddings = np.asarray(embeddings, dtype=np.float32)
     if embeddings.ndim != 2 or len(embeddings) != len(keys):
         raise ValueError(f"expected one embedding row per key; got shape {embeddings.shape} for {len(keys)} keys")
@@ -107,7 +107,7 @@ def write_cache(path: Path, keys: Sequence[str], embeddings: np.ndarray, model: 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp.npz")
-    np.savez(tmp, **arrays)
+    np.savez_compressed(tmp, **arrays)
     tmp.replace(path)
 
 

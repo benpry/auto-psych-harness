@@ -403,8 +403,8 @@ def test_the_clip_option_adds_image_embeddings_and_reference_means_keyed_by_imag
     task = speaker_task(clip=True)
     df = task.load_data()
     ctx = model_data(task, df).context
-    assert set(ctx) == set(model_data(speaker_task(), speaker_task().load_data()).context) | {
-        "image_embeddings", "reference_means"}
+    plain = speaker_task()
+    assert set(ctx) == set(model_data(plain, plain.load_data()).context) | {"image_embeddings", "reference_means"}
     sd = speaker_data()
     img = sd.read_cache(sd.cache_path(SPEAKER_FIXTURE, "images", FIXTURE_IMAGE_MODEL))
     cached = dict(zip(img["keys"].tolist(), img["embeddings"].astype(np.float64)))
