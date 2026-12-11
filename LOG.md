@@ -732,7 +732,7 @@ design.md now states the current design only. Background that used to sit there:
   now ignores time stamps by default (all current-trial messages, `message_num` order) and
   `filter_by_time_stamp=True` keeps pre-choice messages, raising on any missing time stamp. One
   boolean replaced a three-way mode (`error`/`omit`); a lenient "omit" mode silently empties
-  contexts and is worse than either clear choice. Supersedes the 2026-12-0x fail-closed default.
+  contexts and is worse than either clear choice. Supersedes the fail-closed default in "2026-12-10: RefBank review fixes".
 - **When a column is read only under an option, require it only under that option.** Otherwise
   "ignored by default" is false: the export still had to carry `time_stamp`, and the
   message-length loader cast it. Test it by dropping and garbling the column.
