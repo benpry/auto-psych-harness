@@ -1,0 +1,20 @@
+# The Game of 24 on the synthetic fixture (synthetic/traces.jsonl, simulated from best_first by
+# data_gen/generate_synthetic.py): the seven seeds, then stub "agents" that propose a uniform
+# searcher (admitted), a copy of best_first (a duplicate) and a broken model in round 1.
+schema_version: 1
+label: exploratory
+run_dir: runs/synthetic
+task: task_synthetic.py
+contract: sequential_step
+fitter: {name: jax_mle_screened, starts_per_dim: 2, max_starts: 4, polished: 1}
+agent:
+  backend: stub
+  options:
+    proposals:
+      round_001/slot_0: proposals/uniform.py
+      round_001/slot_1: proposals/duplicate.py
+      round_001/slot_2: proposals/broken.py
+rounds: 1
+slots: 3
+split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
+duplicate_tolerance: 0.001
