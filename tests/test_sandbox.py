@@ -216,6 +216,8 @@ def _codex_home(tmp_path: Path, auth: dict | str | None) -> Path:
         # No auth_mode, a key and tokens: codex 0.171.0 reads it as an API key ("API key
         # configured"), and exec with forced_login_method="chatgpt" deletes it.
         {"OPENAI_API_KEY": "sk-dummy", "tokens": {"id_token": "x"}},
+        {"OPENAI_API_KEY": ""},  # an empty key still reads as "API key configured"
+        {"OPENAI_API_KEY": "", "tokens": {"id_token": "x"}},
         "not json",
     ],
 )
@@ -258,6 +260,7 @@ def test_the_codex_login_checked_is_the_default_one_without_codex_home(tmp_path)
         ["--config=forced_login_method=api"],
         ['-cforced_login_method="api"'],
         ["-cmodel_provider=paid"],
+        ['-c=forced_login_method="api"'],
         ["-c", "model_provider=paid"],
         ["-c", 'model_providers.paid.base_url="https://proxy"'],
     ],
