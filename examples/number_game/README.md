@@ -80,8 +80,9 @@ so the fitter is `numpyro_nuts`, not `jax_mle`.
 `tests/test_number_game_parity.py` (slow; skipped without the real data and the reference) checks
 two layers against auto-psych's PyMC seeds, computed read-only by `parity/source_reference.py`:
 
-1. **Likelihood:** at three parameter vectors per seed, the port's pointwise log-likelihood of all
-   272,700 trials equals the PyMC model's to 1e-8.
+1. **Likelihood:** at eight parameter vectors per seed (the middle of (0, 1), random, and extreme
+   quantiles 1e-6, 1e-4 and 1 − 1e-4, where the posteriors sit), the port's pointwise
+   log-likelihood of all 272,700 trials equals the PyMC model's to 1e-8.
 2. **Held-out score:** each seed is fitted by the harness (model workers, `config.yaml`'s
    `numpyro_nuts`) and by auto-psych's `fit_model` (PyMC `warm_start_nuts`, 4 × 1,000 draws) on the
    same visible split, and its summed held-out log posterior predictive on the hidden split must
@@ -100,7 +101,7 @@ On macOS with Apple clang 21, PyTensor needs `PYTENSOR_FLAGS=cxx=<wrapper>`, whe
 calls `clang++` without the `-ld64` flag (auto-psych's `paper/results_update.md` has one).
 
 Results on 2026-12-10 (`config.yaml`'s split: 149 visible, 57 hidden and 49 lockbox sets; 60,780
-hidden trials). Layer 1: the largest pointwise difference was 7.8e-10 (3 seeds × 3 parameter
+hidden trials). Layer 1: the largest pointwise difference was 1.1e-9 (3 seeds × 8 parameter
 vectors × 272,700 trials). Layer 2, summed held-out log posterior predictive ± Monte Carlo SE:
 
 | Seed | Harness (200 draws) | auto-psych PyMC (4,000 draws) | Difference (in combined SEs) | auto-psych, 200 of its draws |

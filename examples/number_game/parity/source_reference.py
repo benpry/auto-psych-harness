@@ -65,7 +65,10 @@ class Args:
     predictive_draws: int = 200
     """The harness's numpyro_nuts predictive draws (``DEFAULT_PREDICTIVE_DRAWS``)."""
     n_random_params: int = 2
-    """Layer 1 checks the all-0.5 vector and this many uniform draws in (0.02, 0.98)."""
+    """Layer 1 checks the all-0.5 vector and this many uniform draws in (0.02, 0.98), ..."""
+    extreme_quantiles: tuple[float, ...] = (1e-6, 1e-4, 1 - 1e-4)
+    """... a vector at each of these, and ``n_random_params`` vectors whose entries are each one of
+    them at random: the posteriors sit at extreme quantiles (q_sigma near 4e-5, weights near 0)."""
     fit: dict = field(default_factory=lambda: {"method": "warm_start_nuts", "tune": 1000, "draws": 1000,
                                                "chains": 4, "cores": 4, "target_accept": 0.9,
                                                "random_seed": 20261210})
@@ -133,7 +136,10 @@ def layer1(args: Args, seeds_dir: Path, rows, sha: str) -> None:
     rng = np.random.default_rng(0)
     for seed in args.seeds:
         names = port_param_names(seed)
-        qs = np.vstack([np.full(len(names), 0.5), rng.uniform(0.02, 0.98, (args.n_random_params, len(names)))])
+        extremes = np.array(args.extreme_quantiles)
+        qs = np.vstack([np.full(len(names), 0.5), rng.uniform(0.02, 0.98, (args.n_random_params, len(names))),
+                        np.repeat(extremes[:, None], len(names), axis=1),
+                        rng.choice(extremes, (args.n_random_params, len(names)))])
         module = load_source_model(seeds_dir, seed)
         loglik = np.stack([pointwise_loglik(module, rows, constrained(seed, dict(zip(names, q)))) for q in qs])
         np.savez(args.out / f"layer1_{seed}.npz", q_names=np.array(names), q=qs, loglik=loglik, data_sha256=sha)

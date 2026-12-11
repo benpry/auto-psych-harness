@@ -607,3 +607,8 @@ design.md now states the current design only. Background that used to sit there:
   directory, never in the repo.
 - **Store a parity reference with the hash of the data it came from, and the split it used,** so
   a test against stale or mismatched references fails rather than passing by accident.
+- **Test a reparameterised model where its posterior lives.** Mid-range parameter vectors
+  missed the extreme quantiles the posteriors sit at (q near 1e-5, weights near 0); the layer-1
+  reference now includes vectors at 1e-6, 1e-4 and 1 − 1e-4.
+- **`pgrep -f <pattern>` in a wait loop matches the loop's own command line,** so it never ends;
+  wait on a PID, or use a pattern the waiting shell's arguments cannot contain.

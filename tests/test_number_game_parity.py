@@ -9,7 +9,7 @@ Two layers (``examples/number_game/README.md``, "Parity"):
    (PyMC NUTS on the same visible trials, all 4,000 draws) within three combined Monte Carlo
    standard errors. The harness scores with 200 draws, so its SE dominates (about 9 nats for the
    45-parameter seed). The source's score from 200 of its draws, thinned as the harness thins, is
-   reported beside it (``layer2_report.json``).
+   reported beside it, in the test's output (``-s``).
 
 The source side is computed by ``examples/number_game/parity/source_reference.py``, run with the
 auto-psych checkout's own environment; it writes ``examples/number_game/data/parity/``. These tests
@@ -125,6 +125,5 @@ def test_layer_2_heldout_scores_match_the_pymc_seeds(real, tmp_path):
                         "source_same_draws": ref["heldout_lpd_thinned"], "source_same_draws_mcse": ref["mcse_thinned"],
                         "n_hidden_trials": len(hidden)}
         print(seed, json.dumps(report[seed]))
-    (PARITY / "layer2_report.json").write_text(json.dumps(report, indent=2))
     for seed, row in report.items():
         assert abs(row["difference"]) <= 3 * row["combined_se"], (seed, row)

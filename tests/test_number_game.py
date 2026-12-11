@@ -112,6 +112,7 @@ def test_the_synthetic_fixture_is_reproduced_by_its_generator(tmp_path):
     assert out.read_bytes() == SYNTHETIC.read_bytes()
 
 
+@pytest.mark.slow  # runs git
 def test_the_data_location_is_ignored_by_git():
     import subprocess
 
