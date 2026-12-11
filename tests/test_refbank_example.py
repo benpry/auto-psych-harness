@@ -89,8 +89,29 @@ def test_the_loader_drops_timed_out_unknown_and_excluded_choices():
     assert len(df) == int((~dropped).sum())
 
 
-def test_the_current_messages_are_those_sent_before_the_trials_first_choice():
+def test_by_default_the_current_messages_are_all_the_trials_messages_in_recorded_order():
     df = refbank_data().load_listener_trials(FIXTURE)
+    late = 0
+    for trial_id, messages in zip(df["trial_id"], df["messages"]):
+        everything = raw_messages(trial_id)
+        assert messages == [m for m, _ in everything]
+        late += sum(ts >= earliest_selection(trial_id) for _, ts in everything)
+    assert late > 0  # messages sent after the choice are included by default
+
+
+def test_by_default_time_stamps_are_not_read(tmp_path):
+    loader = refbank_data()
+    data = copy_fixture(tmp_path / "export", edit={"messages.csv": lambda d: d.drop(columns="time_stamp"),
+                                                   "selections.csv": lambda d: d.drop(columns="time_stamp")})
+    pd.testing.assert_frame_equal(loader.load_listener_trials(data), loader.load_listener_trials(FIXTURE))
+    pd.testing.assert_frame_equal(loader.load_message_lengths(data), loader.load_message_lengths(FIXTURE))
+    garbled = copy_fixture(tmp_path / "garbled", edit={"messages.csv": lambda d: d.assign(time_stamp="soon"),
+                                                       "selections.csv": lambda d: d.assign(time_stamp=None)})
+    pd.testing.assert_frame_equal(loader.load_listener_trials(garbled), loader.load_listener_trials(FIXTURE))
+
+
+def test_the_time_stamp_filter_keeps_only_messages_sent_before_the_trials_first_choice():
+    df = refbank_data().load_listener_trials(FIXTURE, filter_by_time_stamp=True)
     late = 0
     for trial_id, messages in zip(df["trial_id"], df["messages"]):
         first_choice = earliest_selection(trial_id)
@@ -100,9 +121,9 @@ def test_the_current_messages_are_those_sent_before_the_trials_first_choice():
     assert late > 0  # the fixture has chat after a choice, which could reveal the outcome
 
 
-def test_missing_message_or_choice_times_fail_closed(tmp_path):
+def test_with_the_time_stamp_filter_a_missing_message_or_choice_time_is_an_error(tmp_path):
     loader = refbank_data()
-    df = loader.load_listener_trials(FIXTURE)
+    df = loader.load_listener_trials(FIXTURE, filter_by_time_stamp=True)
     trial = df.loc[df["messages"].map(len) >= 2, "trial_id"].iloc[0]
     text = df.loc[df["trial_id"] == trial, "messages"].iloc[0][0]["text"]
 
@@ -111,25 +132,25 @@ def test_missing_message_or_choice_times_fail_closed(tmp_path):
         d.loc[(d["trial_id"] == trial) & (d["text"] == text), "time_stamp"] = None
         return d
 
-    data = copy_fixture(tmp_path / "msg", edit={"messages.csv": blank_message})
-    with pytest.raises(loader.RefBankDataError, match="time_stamp.*untimed_messages"):
-        loader.load_listener_trials(data)
-    omitted = loader.load_listener_trials(data, untimed_messages="omit")
-    shown = omitted.loc[omitted["trial_id"] == trial, "messages"].iloc[0]
-    assert text not in [m["text"] for m in shown] and len(shown) >= 1
-
     def blank_choice(d):
         d = d.copy()
         d.loc[d["trial_id"] == trial, "time_stamp"] = None
         return d
 
-    data = copy_fixture(tmp_path / "sel", edit={"selections.csv": blank_choice})
-    with pytest.raises(loader.RefBankDataError, match="time_stamp.*untimed_messages"):
-        loader.load_listener_trials(data)
-    omitted = loader.load_listener_trials(data, untimed_messages="omit")
-    assert omitted.loc[omitted["trial_id"] == trial, "messages"].iloc[0] == []
-    with pytest.raises(ValueError, match="untimed_messages"):
-        loader.load_listener_trials(FIXTURE, untimed_messages="keep")
+    for name, edit in (("messages.csv", blank_message), ("selections.csv", blank_choice)):
+        data = copy_fixture(tmp_path / name, edit={name: edit})
+        with pytest.raises(loader.RefBankDataError, match=f"time_stamp.*{trial}.*filter_by_time_stamp"):
+            loader.load_listener_trials(data, filter_by_time_stamp=True)
+        loader.load_listener_trials(data)  # without the filter, time stamps are not read
+
+
+@pytest.mark.parametrize("table", ["selections.csv", "messages.csv"])
+def test_with_the_time_stamp_filter_a_missing_time_stamp_column_is_named_with_its_file(tmp_path, table):
+    loader = refbank_data()
+    data = copy_fixture(tmp_path / "export", edit={table: lambda d: d.drop(columns="time_stamp")})
+    with pytest.raises(loader.RefBankDataError) as err:
+        loader.load_listener_trials(data, filter_by_time_stamp=True)
+    assert "time_stamp" in str(err.value) and str(data / table) in str(err.value)
 
 
 def test_a_target_outside_its_option_set_is_an_error(tmp_path):
@@ -221,9 +242,8 @@ def test_a_missing_data_directory_points_to_the_readme(tmp_path):
     ("trials.csv", "round_num"), ("trials.csv", "image_options"), ("trials.csv", "target_image"),
     ("trials.csv", "room_num"), ("trials.csv", "describer"),
     ("selections.csv", "trial_id"), ("selections.csv", "player_id"), ("selections.csv", "selected_image"),
-    ("selections.csv", "time_stamp"),
     ("messages.csv", "trial_id"), ("messages.csv", "role"), ("messages.csv", "text"),
-    ("messages.csv", "message_num"), ("messages.csv", "time_stamp"),
+    ("messages.csv", "message_num"),
 ])
 def test_a_missing_column_is_named_with_its_table_and_file(tmp_path, table, column):
     loader = refbank_data()
@@ -296,6 +316,17 @@ def test_the_context_carries_text_and_the_game_history_but_no_responses():
     assert get_family(task.family).prediction_sizes(ctx, len(df)).tolist() == df["option_set"].map(len).tolist()
     assert ctx["messages"] == df["messages"].tolist()
     assert any(m["text"] for msgs in ctx["messages"] for m in msgs)
+    assert ctx["target"] == df["target"].tolist()  # the image being described is an input to the choice
+
+
+def test_the_listener_task_ignores_time_stamps_unless_asked_to_filter_by_them():
+    refbank_data()  # puts the task directory on sys.path
+    ListenerTask = importlib.import_module("refbank_task").ListenerTask
+    assert fixture_task().filter_by_time_stamp is False
+    assert load_task(TASK_DIR / "task.py").filter_by_time_stamp is False
+    filtered = ListenerTask(FIXTURE, filter_by_time_stamp=True).load_data()
+    pd.testing.assert_frame_equal(filtered, refbank_data().load_listener_trials(FIXTURE, filter_by_time_stamp=True))
+    assert filtered["messages"].map(len).sum() < fixture_task().load_data()["messages"].map(len).sum()
 
 
 def expected_history(game_id, trial_num, kept):
