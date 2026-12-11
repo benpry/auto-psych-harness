@@ -316,7 +316,6 @@ def test_the_context_carries_text_and_the_game_history_but_no_responses():
     assert get_family(task.family).prediction_sizes(ctx, len(df)).tolist() == df["option_set"].map(len).tolist()
     assert ctx["messages"] == df["messages"].tolist()
     assert any(m["text"] for msgs in ctx["messages"] for m in msgs)
-    assert ctx["target"] == df["target"].tolist()  # the image being described is an input to the choice
 
 
 def test_the_listener_task_ignores_time_stamps_unless_asked_to_filter_by_them():

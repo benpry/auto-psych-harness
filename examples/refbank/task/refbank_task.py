@@ -11,8 +11,7 @@ the 0-based index of the chosen image in the trial's ``option_set``
 The context (:meth:`ListenerTask.context`) is a dict of per-trial lists:
 ``game_id``, ``room_num``, ``trial_num``, ``rep_num``, ``player_id`` (the
 listener), ``option_set``, ``target`` (the image the describer was
-describing: the response is which image was selected, not only whether it
-was correct), ``messages`` (``[{"role", "text"}, ...]``: by default all the
+describing), ``messages`` (``[{"role", "text"}, ...]``: by default all the
 trial's messages in recorded order, time stamps unread, including those sent
 after the choice; with ``filter_by_time_stamp=True`` only those time-stamped
 before the trial's first choice, and a missing time stamp is an error) and
