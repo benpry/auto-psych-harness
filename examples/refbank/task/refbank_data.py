@@ -29,8 +29,9 @@ error.
 
 Each table is read from ``<name>.csv`` or ``<name>.parquet`` (Parquet needs
 ``pyarrow``: ``uv sync --extra parquet``). Other columns are ignored. Missing tables or columns, a
-duplicated ``trial_id`` or (``game_id``, ``room_num``, ``trial_num``), or a
-target or choice outside its trial's option set raise
+duplicated ``trial_id`` or (``game_id``, ``room_num``, ``trial_num``), a
+selection of a ``trial_id`` missing from ``trials``, or a target or choice
+outside its trial's option set raise
 :class:`RefBankDataError` naming the file and what is wrong.
 
 The trial table this module returns uses the codebook's vocabulary
@@ -201,6 +202,10 @@ def load_listener_data(data_dir: Path, untimed_messages: str = "error"
     selections["player_id"] = selections["player_id"].astype(str)
     selections["selected_image"] = selections["selected_image"].astype(str)
     selections["time_stamp"] = selections["time_stamp"].astype(float)
+    orphans = sorted(set(selections["trial_id"]) - set(trials["trial_id"]))
+    if orphans:
+        raise RefBankDataError(f"{int(selections['trial_id'].isin(orphans).sum())} selection(s) name a trial_id "
+                               f"not in the trials table, e.g. {orphans[:5]}; export matching tables")
 
     first_choice = selections.groupby("trial_id")["time_stamp"].agg(lambda t: t.min() if t.notna().all() else np.nan)
     excluded = set(trials.loc[trials["excluded"], "trial_id"])

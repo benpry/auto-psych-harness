@@ -622,3 +622,8 @@ design.md now states the current design only. Background that used to sit there:
   stay visible with an unknown outcome, and no response can come from anywhere but `history`.
 - **Say exactly what a filter does to a statistic.** Dropping `unk`, which is always wrong,
   removes only errors; in a dataset that recorded no wrong images, every kept choice is correct.
+- **Check a fail-closed default against the real data's coverage before shipping it.** Several
+  RefBank datasets have no time stamps, so the default refuses the whole export. Say so where
+  users read about the default, with each option's cost, rather than calling it a rare case.
+- **A join that drops unmatched rows hides export mismatches.** Count the orphans and raise,
+  like the loader's other consistency checks.

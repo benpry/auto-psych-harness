@@ -23,7 +23,10 @@ oldest first (then by room), each ``{"trial_num", "room_num", "describer",
 "rep_num", "target", "messages", "choices"}``: all its messages, including
 those after its choices, and ``choices``, ``[{"player_id", "choice_id"}, ...]``
 by player, where ``choice_id`` is ``None`` for a choice that was dropped
-(timed out, ``unk``, or an excluded trial): outcome unknown. Trials whose
+(timed out, ``unk``, or an excluded trial): outcome unknown. History is ordered by
+``trial_num``, so across parallel rooms it is not strictly earlier in
+wall-clock time; it cannot leak the listener's own outcome, because a player
+is in one room per ``trial_num``. Trials whose
 choices were all dropped stay in the history. The trial records come from
 ``load_data``, so call it before ``context``; the kept choices come only from
 ``history``.

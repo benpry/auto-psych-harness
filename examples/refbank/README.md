@@ -118,11 +118,23 @@ described in `task/description_<kind>.md`.
 **Only messages sent before the choice.** A listener trial's context holds only the messages
 whose `time_stamp` is earlier than every selection of that trial. Chat after a choice, such as
 "no, the other one" or a co-matcher's "got it", can reveal the outcome. Those messages appear
-only in later trials' history. `validate.R` requires the `time_stamp` columns but allows
-missing values. When a message's or a selection's time is missing, the loader stops and names
-the trials. You can drop those trials, or build the task with
-`ListenerTask(..., untimed_messages="omit")` in `task/task.py`. With that option, the context
-shows no message whose timing is unknown.
+only in later trials' history.
+
+**This refuses the full real export as it stands.** `validate.R` requires the `time_stamp`
+columns but allows missing values, and several datasets lack them:
+- `hawkins2023_frompartners`: every time stamp is missing;
+- `hawkins2021_respect`: selection times are missing, except for timed-out choices;
+- `bangerter2000_reuse`: time stamps are missing;
+- `dale2011_tangram`: message times are missing.
+
+There are two options today:
+- **The default, `untimed_messages="error"`.** The loader stops and names the trials. You then
+  drop those datasets from your export, and lose their data.
+- **`ListenerTask(..., untimed_messages="omit")` in `task/task.py`.** The context shows no
+  message whose timing is unknown. Those datasets stay, but their listeners get no current-trial
+  messages at all. Their history still has all messages.
+
+Whether a fallback such as `message_num` order should be trusted is an open question (below).
 
 **History is per game, across rooms.** Some designs run several rooms of one game in parallel.
 They share trial numbers, and players can change rooms between stages. A trial's history
@@ -183,6 +195,10 @@ Message length (`task/seeds/length/predictive/`):
   the describer was describing. With the target known, the task is mostly predicting whether
   the choice is correct, and which wrong image is chosen when it is not. A model of a listener
   who never learns the target should ignore it. Whether to keep it is Ben's decision.
+- **An open design choice: datasets without time stamps.** See "Only messages sent before the
+  choice" above. As it stands, those datasets are either dropped or shown without current-trial
+  messages. Whether to fall back on another order (such as `message_num`), and how much leakage
+  risk to accept, is Ben's decision.
 - **Not modelled yet.** The `conditions` table is not joined, so feedback, modality, group size
   and population are not in the context. `order_match` datasets ("order" tasks) are not told
   apart from "match" tasks. `simulate` is not implemented (the harness does not use it yet).
