@@ -1,7 +1,8 @@
 """Compute and cache the RefBank speaker task's embeddings (run once, before the task).
 
 Reads a local RefBank export (``--data-dir``, default ``examples/refbank/task/data``)
-and writes, in ``<data-dir>/embeddings/`` (``refbank_speaker_data.cache_path``):
+and writes, in ``<data-dir>/embeddings/`` (``refbank_speaker_data.cache_path``; with
+``--datasets``, the file names add the subset, so the full caches stay):
 
 - ``utterances__<model>.npz``: one sentence embedding per speaker trial (all
   the describer's messages of the trial, joined in order; see
@@ -124,10 +125,19 @@ def clip_encoder(model: str, batch_size: int = 64, device: str | None = None
 
 def find_images(image_ids: Sequence[str], image_dir: Path, metadata: Path | None = None
                 ) -> tuple[dict[str, Path], list[str]]:
-    """Each image id's file, through ``metadata`` or by file name, and the ids with none."""
+    """Each image id's file, through ``metadata`` or by file name, and the ids with none.
+    A missing folder or metadata file, or metadata without ``image_id`` and
+    ``image_path`` columns, exits with a message naming them."""
+    if not Path(image_dir).is_dir():
+        raise SystemExit(f"--image-dir {image_dir} is not a folder")
     listed: dict[str, str] = {}
     if metadata is not None:
+        if not Path(metadata).is_file():
+            raise SystemExit(f"--image-metadata {metadata} does not exist")
         table = pd.read_csv(metadata, dtype=str, keep_default_na=False)
+        absent = [c for c in ("image_id", "image_path") if c not in table.columns]
+        if absent:
+            raise SystemExit(f"--image-metadata {metadata} lacks column(s) {absent}; it has {list(table.columns)}")
         listed = {i: p for i, p in zip(table["image_id"], table["image_path"]) if p not in ("", "NA")}
     by_name = {p.stem: p for p in sorted(Path(image_dir).iterdir()) if p.suffix.lower() in IMAGE_SUFFIXES}
     found, missing = {}, []
@@ -149,7 +159,7 @@ def main(args: Args, encode_texts: Callable[[Sequence[str]], np.ndarray] | None 
     trials = speaker_trials(args.data_dir, args.datasets)
     encode_texts = encode_texts or sentence_encoder(args.utterance_model, args.batch_size, args.device)
     embeddings = encode_texts(trials["utterance_text"].tolist())
-    path = cache_path(args.data_dir, "utterances", args.utterance_model)
+    path = cache_path(args.data_dir, "utterances", args.utterance_model, args.datasets)
     write_cache(path, keys=trials["trial_id"].tolist(), embeddings=embeddings, model=args.utterance_model,
                 texts=trials["utterance_text"].tolist())
     print(f"{len(trials)} speaker trials, {np.shape(embeddings)[1]}-D embeddings of {args.utterance_model} -> {path}")
@@ -163,7 +173,7 @@ def main(args: Args, encode_texts: Callable[[Sequence[str]], np.ndarray] | None 
     image_ids = sorted({i for s in trials["option_set"] for i in s} | set(trials["target"]))
     found, missing = find_images(image_ids, args.image_dir, args.image_metadata)
     encode_images = encode_images or clip_encoder(args.clip_model, args.batch_size, args.device)
-    path = cache_path(args.data_dir, "images", args.clip_model)
+    path = cache_path(args.data_dir, "images", args.clip_model, args.datasets)
     write_cache(path, keys=list(found), embeddings=encode_images(list(found.values())), model=args.clip_model)
     print(f"{len(found)} of {len(image_ids)} images embedded with {args.clip_model} -> {path}")
     if missing:

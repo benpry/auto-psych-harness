@@ -15,7 +15,9 @@ included: no time stamp is read.
 
 **Caches** (:func:`cache_path`, :func:`write_cache`, :func:`read_cache`):
 ``<data_dir>/embeddings/<kind>__<model>.npz``, with ``/`` in the model name
-written as ``--``. ``kind`` is ``utterances`` (keys are ``trial_id``, with the
+written as ``--``; a cache of a dataset subset adds ``__<datasets>`` (sorted,
+joined by ``+``), so it never overwrites the full cache. A subset reads its own
+cache if there is one, else the full cache. ``kind`` is ``utterances`` (keys are ``trial_id``, with the
 text that was embedded) or ``images`` (keys are image ids). The arrays are
 plain (``keys``, ``embeddings``, ``model``, optional ``texts``), so they load
 without pickle.
@@ -89,9 +91,17 @@ def speaker_trials(data_dir: Path, datasets: Sequence[str] | None = None) -> pd.
     return out.sort_values(["game_id", "trial_num", "room_num"], kind="stable").reset_index(drop=True)
 
 
-def cache_path(data_dir: Path, kind: str, model: str) -> Path:
-    """Where the ``kind`` (``utterances`` or ``images``) cache of ``model`` lives."""
-    return Path(data_dir) / "embeddings" / f"{kind}__{model.replace('/', '--')}.npz"
+def cache_path(data_dir: Path, kind: str, model: str, datasets: Sequence[str] | None = None) -> Path:
+    """Where the ``kind`` (``utterances`` or ``images``) cache of ``model`` lives,
+    for all datasets or (``datasets``) for that subset."""
+    subset = f"__{'+'.join(sorted(datasets))}" if datasets is not None else ""
+    return Path(data_dir) / "embeddings" / f"{kind}__{model.replace('/', '--')}{subset}.npz"
+
+
+def _find_cache(data_dir: Path, kind: str, model: str, datasets: Sequence[str] | None) -> Path:
+    """The subset's own cache if it exists, else the full cache."""
+    own = cache_path(data_dir, kind, model, datasets)
+    return own if own.is_file() or datasets is None else cache_path(data_dir, kind, model)
 
 
 def write_cache(path: Path, keys: Sequence[str], embeddings: np.ndarray, model: str,
@@ -128,14 +138,16 @@ def is_reference_game(game_id: str, fraction: float) -> bool:
 
 def _cached(path: Path, what: str, flag: str) -> dict[str, Any]:
     if not path.is_file():
-        raise RefBankDataError(f"no cached {what} at {path}: compute them first with `uv run --extra "
+        raise RefBankDataError(f"no cached {what} at {path} (or a dataset subset's cache): compute them first with "
+                               f"`uv run --extra "
                                f"refbank-embeddings python {CLI} --data-dir {path.parent.parent}{flag}` "
                                f"(see examples/refbank/README.md)")
     return read_cache(path)
 
 
-def _utterance_embeddings(data_dir: Path, model: str, trials: pd.DataFrame) -> list[np.ndarray]:
-    path = cache_path(data_dir, "utterances", model)
+def _utterance_embeddings(data_dir: Path, model: str, trials: pd.DataFrame,
+                          datasets: Sequence[str] | None) -> list[np.ndarray]:
+    path = _find_cache(data_dir, "utterances", model, datasets)
     cache = _cached(path, f"utterance embeddings of {model}", f" --utterance-model {model}")
     index = {k: i for i, k in enumerate(cache["keys"].tolist())}
     missing = [t for t in trials["trial_id"] if t not in index]
@@ -153,8 +165,8 @@ def _utterance_embeddings(data_dir: Path, model: str, trials: pd.DataFrame) -> l
     return [embeddings[i] for i in rows]
 
 
-def _image_embeddings(data_dir: Path, model: str) -> dict[str, np.ndarray]:
-    cache = _cached(cache_path(data_dir, "images", model), f"image embeddings of {model}",
+def _image_embeddings(data_dir: Path, model: str, datasets: Sequence[str] | None) -> dict[str, np.ndarray]:
+    cache = _cached(_find_cache(data_dir, "images", model, datasets), f"image embeddings of {model}",
                     f" --clip --clip-model {model} --image-dir <folder of image files>")
     embeddings = np.asarray(cache["embeddings"], dtype=np.float64)
     return {k: embeddings[i] for i, k in enumerate(cache["keys"].tolist())}
@@ -218,7 +230,7 @@ def load_speaker_data(data_dir: Path, utterance_model: str = DEFAULT_UTTERANCE_M
     :class:`RefBankDataError` says to rerun the preprocessing CLI."""
     data_dir = _export_dir(data_dir)
     trials = speaker_trials(data_dir, datasets)
-    trials["utterance_embedding"] = _utterance_embeddings(data_dir, utterance_model, trials)
+    trials["utterance_embedding"] = _utterance_embeddings(data_dir, utterance_model, trials, datasets)
     reference = trials["game_id"].map(lambda g: is_reference_game(g, reference_fraction)).to_numpy(bool)
     ref, rows = trials[reference], trials[~reference].reset_index(drop=True)
     means = {str(img): np.mean(np.stack(g["utterance_embedding"]), axis=0) for img, g in ref.groupby("target")}
@@ -240,7 +252,7 @@ def load_speaker_data(data_dir: Path, utterance_model: str = DEFAULT_UTTERANCE_M
             "option_set": list(t.option_set), "messages": by_trial.get(t.trial_id, []),
             "choices": choices.get(t.trial_id, []),
         })
-    images = _image_embeddings(data_dir, image_model) if image_model is not None else None
+    images = _image_embeddings(data_dir, image_model, datasets) if image_model is not None else None
     return SpeakerData(rows, records, means, counts, global_mean, images)
 
 
