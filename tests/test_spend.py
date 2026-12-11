@@ -250,6 +250,14 @@ def test_a_real_agent_on_macos_is_refused_without_the_network_opt_in(tmp_path):
     assert not (tmp_path / "run").exists()
 
 
+def test_an_opencode_run_without_the_api_billing_opt_in_is_refused_before_it_starts(tmp_path):
+    cfg = _real_agent_cfg(tmp_path, allow_agent_network_on_macos=True)
+    cfg = replace(cfg, agent=replace(cfg.agent, backend="opencode"))
+    with pytest.raises(ValueError, match="allow_api_billing"):
+        Run(cfg, backend=None)
+    assert not cfg.run_dir.exists()
+
+
 @pytest.mark.slow
 def test_the_run_prices_calls_from_the_config_and_records_the_agent_network_policy(tmp_path):
     prices = {"gemini-4-neon-high": {"input_per_m": 2.0, "output_per_m": 12.0}}

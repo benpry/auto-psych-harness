@@ -200,6 +200,33 @@ def test_bwrap_agent_command_passes_the_api_key_with_the_api_billing_opt_in(tmp_
     assert ".credentials.json" not in " ".join(argv)
 
 
+def test_opencode_is_refused_without_the_api_billing_opt_in():
+    """opencode keeps API keys and subscription logins in one credential store the harness
+    cannot filter, so a subscription-only run cannot use it."""
+    with pytest.raises(ValueError, match=r"subscription.*allow_api_billing"):
+        sandbox.api_billing_policy("opencode", allow_api_billing=False, env={})
+    sandbox.api_billing_policy("opencode", allow_api_billing=True, env={})
+
+
+@pytest.mark.parametrize(
+    "backend, env, allow, notice",
+    [
+        ("codex", {"OPENAI_API_KEY": "sk"}, False, "OPENAI_API_KEY"),
+        ("agy", {"GEMINI_API_KEY": "g", "GOOGLE_API_KEY": "g"}, False, "GEMINI_API_KEY, GOOGLE_API_KEY"),
+        ("claude_code", {"OPENAI_API_KEY": "sk"}, False, None),   # not claude's key
+        ("claude_code", {"ANTHROPIC_API_KEY": "sk"}, True, None),  # opted in: passed on
+        ("stub", {"ANTHROPIC_API_KEY": "sk"}, False, None),
+    ],
+)
+def test_a_host_api_key_that_is_not_passed_on_gets_a_one_line_notice(capsys, backend, env, allow, notice):
+    sandbox.api_billing_policy(backend, allow_api_billing=allow, env=env)
+    err = capsys.readouterr().err
+    if notice is None:
+        assert err == ""
+    else:
+        assert err.count("\n") == 1 and notice in err and "allow_api_billing" in err
+
+
 def test_agent_environment_rejects_unknown_backend():
     with pytest.raises(ValueError, match="allowlist"):
         agent_environment(_DIRTY_ENV, "mystery_agent")
