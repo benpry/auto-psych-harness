@@ -35,14 +35,19 @@ uv sync
 uv run auto-psych-harness check --config examples/toy_binary/config.yaml    # sandbox, task, splits, seeds; writes nothing
 uv run auto-psych-harness run --config examples/toy_binary/config.yaml      # writes examples/toy_binary/runs/toy
 uv run auto-psych-harness status --config examples/toy_binary/config.yaml   # or report, for a Markdown summary
-uv run pytest -m "not slow"   # the fast suite: 554 tests in about 6 s
-uv run pytest                 # everything: 220 more tests, about 18 min (model workers, the sandbox, the CLI, the loop and MCMC)
+uv run pytest -m "not slow"   # the fast suite: 630 tests in about 20 s
+uv run pytest                 # everything: 236 more tests, about 20 min (model workers, the sandbox, the CLI, the loop and MCMC)
 ```
 
 The toy task (`examples/toy_binary/`) has synthetic binary choices generated from a known model,
 two seed models, and stub proposals: the true model (admitted), a duplicate of a seed and a broken
 model (both rejected). `config_critic.yaml` runs it with the critic on and a stub critic
 (`critic_stats/`) whose statistics show that the seeds ignore the feature `z`.
+
+**Reference ports.** `examples/number_game/` ports auto-psych's number game: three literature
+seeds checked against the PyMC originals (pointwise likelihood and held-out score), fitted with
+`numpyro_nuts`. Its participant data are not in the repository; its README says where to get them
+and how to run it on its synthetic fixture.
 
 **Calling `run()` from a script.** Model workers are fresh interpreters started as
 `python -m auto_psych_harness.worker`, not `multiprocessing` children, so they never re-import

@@ -1,0 +1,19 @@
+# The number game with stub "agents": the three literature seeds, then a stub that proposes a
+# nearest-example similarity model (admitted) and one that proposes a broken model (rejected).
+# The data come from $NUMBER_GAME_DATA or data/numbergame_data.csv (README.md).
+schema_version: 1
+label: exploratory
+run_dir: runs/number_game
+task: task.py
+contract: predictive
+fitter: {name: numpyro_nuts, num_warmup: 1000, num_samples: 1000, num_chains: 4}
+agent:
+  backend: stub
+  options:
+    proposals:
+      round_001/slot_0: proposals/nearest_example.py
+      round_001/slot_1: proposals/broken.py
+rounds: 1
+slots: 2
+split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
+duplicate_tolerance: 0.001

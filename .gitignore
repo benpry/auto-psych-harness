@@ -224,3 +224,6 @@ __marimo__/
 
 # Harness run directories
 runs/
+
+# The number game example's real data (participant data: never commit)
+examples/number_game/data/

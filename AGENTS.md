@@ -15,9 +15,9 @@ are the RefBank developers. Read `docs/design.md` before changing an interface.
   `docs/design.md` if an interface changes) in the same change.
 - Plots use plotnine. CLIs use tyro. Paths in scripts and tests are relative to the project root via
   pyprojroot (`here(...)`); paths inside a run config resolve against the config file.
-- Python 3.12, managed with uv: `uv sync`. Run the fast suite, `uv run pytest -m "not slow"` (554
-  tests, about 6 s), after every change, and the whole suite, `uv run pytest` (220 more tests, about
-  18 min), before committing a change to the worker, loop, sandbox, CLI or fitters, and before a
+- Python 3.12, managed with uv: `uv sync`. Run the fast suite, `uv run pytest -m "not slow"` (630
+  tests, about 20 s), after every change, and the whole suite, `uv run pytest` (236 more tests, about
+  20 min), before committing a change to the worker, loop, sandbox, CLI or fitters, and before a
   merge. Mark any new test that spawns a process (a model worker, the sandbox, a CLI, git), runs the
   loop or runs MCMC `@pytest.mark.slow`.
 - Don't edit the worktree while the slow suite runs: `code_commit` hashes a dirty tree, so resume
@@ -44,6 +44,8 @@ are the RefBank developers. Read `docs/design.md` before changing an interface.
 - `examples/toy_binary/`: the toy task, also the end-to-end test fixture.
 - `examples/refbank/`: RefBank listener choice and message length from a local Redivis export,
   with a synthetic fixture in the real schema; its README is for outside users.
+- `examples/number_game/`: a reference port of auto-psych's number game (seeds checked against the
+  PyMC originals); its real data are git-ignored, and a synthetic fixture runs in tests.
 - `tests/`: `tests/tasks/` holds test tasks (`local_code` keeps code beside `task.py` and a
   dataclass context; `refbank_mini` is RefBank-shaped), `tests/models/` adversarial models.
 - `docs/design.md` is the current design; `docs/sandbox.md` the sandbox; `LOG.md` the history.
