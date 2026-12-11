@@ -741,6 +741,17 @@ design.md now states the current design only. Background that used to sit there:
   path (with a dummy credential in a temp home), not only the success path.
 - **Flags the harness adds for safety must not be overridable by user `extra_args`.** They are
   appended after the harness's own, so check them at run open for the keys that matter.
+- **Classify a CLI's credential file by how the CLI reads it, not by what its fields suggest.**
+  A codex `auth.json` with no `auth_mode`, an `OPENAI_API_KEY` and ChatGPT tokens looked like an
+  older ChatGPT login, but codex 0.171.0 reports "API key configured" and, forced to ChatGPT,
+  deletes it. Without a mode, any key now means an API-key login; `codex login` rewrites the
+  file in the current form.
+- **Parse CLI flags in every spelling the CLI accepts.** codex takes `-ckey=value` as well as
+  `-c key=value`, `--config key=value` and `--config=key=value`; a check that misses one is no
+  check.
+- **Compare a full run's results with the collected test ids (`--junitxml` against
+  `--collect-only`) before trusting counts.** At fdbd32f they match exactly (976); an earlier
+  run reported 2 more results than were collected, a gap not reproduced.
 - **When a CLI keeps subscription and API-key credentials in one store, refuse it by default
   rather than filter the store.** opencode's credential store holds `oauth`, `key` and
   `external` credentials together and its location changed across releases; filtering an
