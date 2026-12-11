@@ -213,6 +213,9 @@ def _codex_home(tmp_path: Path, auth: dict | str | None) -> Path:
     [
         {"auth_mode": "apikey", "OPENAI_API_KEY": "sk-dummy", "tokens": None},
         {"OPENAI_API_KEY": "sk-dummy"},  # older auth.json, no auth_mode and no ChatGPT tokens
+        # No auth_mode, a key and tokens: codex 0.171.0 reads it as an API key ("API key
+        # configured"), and exec with forced_login_method="chatgpt" deletes it.
+        {"OPENAI_API_KEY": "sk-dummy", "tokens": {"id_token": "x"}},
         "not json",
     ],
 )
@@ -221,7 +224,7 @@ def test_a_codex_api_key_login_is_refused_without_the_opt_in_and_never_touched(t
     ``auth.json``; the run must refuse before any call, leaving the file as it was."""
     home = _codex_home(tmp_path, auth)
     before = (home / "auth.json").read_bytes()
-    with pytest.raises(ValueError, match="allow_api_billing"):
+    with pytest.raises(ValueError, match=r"codex login.*allow_api_billing"):
         sandbox.api_billing_policy("codex", allow_api_billing=False, env={"CODEX_HOME": str(home)})
     assert (home / "auth.json").read_bytes() == before
     sandbox.api_billing_policy("codex", allow_api_billing=True, env={"CODEX_HOME": str(home)})
@@ -231,7 +234,6 @@ def test_a_codex_api_key_login_is_refused_without_the_opt_in_and_never_touched(t
     "auth",
     [
         {"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "tokens": {"id_token": "x"}},
-        {"OPENAI_API_KEY": "sk-exchanged", "tokens": {"id_token": "x"}},  # older ChatGPT login
         None,  # logged out: codex fails without touching anything
     ],
 )
@@ -254,6 +256,8 @@ def test_the_codex_login_checked_is_the_default_one_without_codex_home(tmp_path)
         ["-c", 'forced_login_method="api"'],
         ["--config", "forced_login_method=api"],
         ["--config=forced_login_method=api"],
+        ['-cforced_login_method="api"'],
+        ["-cmodel_provider=paid"],
         ["-c", "model_provider=paid"],
         ["-c", 'model_providers.paid.base_url="https://proxy"'],
     ],
