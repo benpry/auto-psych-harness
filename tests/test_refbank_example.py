@@ -474,3 +474,16 @@ def test_the_message_length_seeds_pass_the_predictive_contract():
     for path in seeds.values():
         get_contract("predictive").validate(path, data, get_family(task.family))
     assert set(fixture_task().seed_models("predictive")) == {"chance", "accuracy_by_rep", "lexical_entrainment"}
+
+
+def test_selections_of_unknown_trials_are_an_error(tmp_path):
+    loader = refbank_data()
+
+    def orphan(d):
+        extra = d.iloc[:2].copy()
+        extra["trial_id"] = ["999001", "999002"]
+        return pd.concat([d, extra])
+
+    data = copy_fixture(tmp_path / "export", edit={"selections.csv": orphan})
+    with pytest.raises(loader.RefBankDataError, match=r"2 selection.*999001"):
+        loader.load_listener_trials(data)
