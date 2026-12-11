@@ -91,13 +91,13 @@ def test_worker_environment_strips_all_secrets_and_api_keys():
 @pytest.mark.parametrize(
     "backend, kept, stripped",
     [
-        ("claude_code", {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}, {"OPENAI_API_KEY", "GEMINI_API_KEY", "AGY_API_KEY"}),
-        ("codex", {"OPENAI_API_KEY", "CODEX_HOME"}, {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "GEMINI_API_KEY"}),
-        ("agy", {"GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_API_KEY"}, {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}),
-        ("opencode", {"GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"}, {"CLAUDE_CODE_OAUTH_TOKEN", "AGY_API_KEY"}),
+        ("claude_code", {"CLAUDE_CODE_OAUTH_TOKEN"}, {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "AGY_API_KEY"}),
+        ("codex", {"CODEX_HOME"}, {"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "GEMINI_API_KEY"}),
+        ("agy", set(), {"GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}),
+        ("opencode", set(), {"GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "AGY_API_KEY"}),
     ],
 )
-def test_agent_environment_keeps_only_own_backend_credentials(backend, kept, stripped):
+def test_agent_environment_keeps_only_own_backend_subscription_credentials(backend, kept, stripped):
     clean = agent_environment(_DIRTY_ENV, backend)
     assert clean["LANG"] == "C.UTF-8"
     assert clean["LC_ALL"] == "C.UTF-8"
@@ -126,6 +126,42 @@ def test_agent_environment_passes_named_variables_only_not_whole_prefixes(backen
     }
     clean = agent_environment(host, backend)
     assert set(clean) == own, backend
+
+
+# Variables that bill an API or route a CLI to a paid provider or proxy.
+_BILLING_ENV = {
+    name: "billing-secret"
+    for name in (
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL",
+        "ANTHROPIC_VERTEX_PROJECT_ID", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY", "AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+        "AWS_PROFILE", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "AZURE_OPENAI_API_KEY",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "AGY_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
+        "OPENROUTER_API_KEY", "LITELLM_API_KEY",
+    )
+}
+
+
+@pytest.mark.parametrize("backend", ["claude_code", "codex", "agy", "opencode"])
+def test_agent_environment_passes_no_api_billing_variable_by_default(backend):
+    """Subscription logins only: whatever the host holds, no API key, paid-provider switch or
+    proxy URL reaches the CLI unless the run opts in to API billing."""
+    clean = agent_environment({**_BILLING_ENV, "CLAUDE_CODE_OAUTH_TOKEN": "oauth", "LANG": "C"}, backend)
+    assert set(clean) & set(_BILLING_ENV) == set(), backend
+    assert clean["LANG"] == "C"
+
+
+@pytest.mark.parametrize("platform, rel", [("darwin", "Library/Keychains"), ("linux", ".claude/.credentials.json")])
+def test_claude_subscription_login_is_exposed_even_when_the_host_has_an_api_key(tmp_path, platform, rel):
+    """A host ``ANTHROPIC_API_KEY`` is not passed on, so it must not stop claude's own login
+    from being exposed; only a subscription token (``CLAUDE_CODE_OAUTH_TOKEN``) replaces it."""
+    home = _fake_user_home(tmp_path)
+    links = sandbox._credential_links("claude_code", user_home=home, sandbox_home=home,
+                                      env={"ANTHROPIC_API_KEY": "sk"}, platform=platform)
+    assert links == [((home / rel).resolve(), home / rel)]
+    assert sandbox._credential_links("claude_code", user_home=home, sandbox_home=home,
+                                     env={"CLAUDE_CODE_OAUTH_TOKEN": "tok"}, platform=platform) == []
 
 
 def test_agent_environment_rejects_unknown_backend():
@@ -202,7 +238,8 @@ def test_bwrap_agent_command_builds_isolated_workspace_and_private_home(tmp_path
     assert f"--ro-bind {shell_dir.resolve()} {AGENT_SHELL_MOUNT}" in joined
     assert "PROLIFIC_API_TOKEN" not in env
     assert "OPENAI_API_KEY" not in env
-    assert env["ANTHROPIC_API_KEY"] == "sk-ant-secret"
+    assert "ANTHROPIC_API_KEY" not in env
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-secret"
     assert env["TMPDIR"] == "/tmp"
 
 
