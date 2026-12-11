@@ -605,3 +605,20 @@ design.md now states the current design only. Background that used to sit there:
 - **Pure-Python seeds can cache features by context identity.** Fitters call `predict` many times
   on one context object. A one-slot cache holding the object (so its id cannot be reused) keeps
   `mle` fits on 33k trials to a few seconds.
+
+## 2026-12-10: RefBank review fixes
+
+- **Find the key that makes a row unique in the writer's validation, not in the column names.**
+  `validate.R` makes trials unique by (game_id, room_num, trial_num). Grouping history by
+  `trial_num` silently merged parallel rooms: one room's choices got attached to the other
+  room's target. Key records on `trial_id`, and test against the raw tables with a fixture that
+  has the case.
+- **Anything time-stamped after the response is outcome information.** Chat after a choice
+  ("no, the other one") gives the answer away. The current trial gets only messages strictly
+  before its earliest selection; later ones reach later trials only. When timing is missing,
+  fail closed with an explicit opt-out, because the schema allows missing values.
+- **Static per-trial records keep trials that have no response row in the history.** Build the
+  records once in `load_data` and fill in kept choices from `history` alone, so dropped trials
+  stay visible with an unknown outcome, and no response can come from anywhere but `history`.
+- **Say exactly what a filter does to a statistic.** Dropping `unk`, which is always wrong,
+  removes only errors; in a dataset that recorded no wrong images, every kept choice is correct.
