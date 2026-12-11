@@ -259,7 +259,7 @@ def test_opencode_is_refused_without_the_api_billing_opt_in():
 @pytest.mark.parametrize(
     "backend, env, allow, notice",
     [
-        ("codex", {"OPENAI_API_KEY": "sk"}, False, "OPENAI_API_KEY"),
+        ("codex", {"OPENAI_API_KEY": "sk", "CODEX_HOME": "/nonexistent"}, False, "OPENAI_API_KEY"),
         ("agy", {"GEMINI_API_KEY": "g", "GOOGLE_API_KEY": "g"}, False, "GEMINI_API_KEY, GOOGLE_API_KEY"),
         ("claude_code", {"OPENAI_API_KEY": "sk"}, False, None),   # not claude's key
         ("claude_code", {"ANTHROPIC_API_KEY": "sk"}, True, None),  # opted in: passed on
