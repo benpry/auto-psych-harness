@@ -56,6 +56,28 @@ worker) with its hidden-split score. Put the result beside the traces as
 checks that the harness scores every real step as think-aloud does and that its fit and
 held-out score match. Without the data these tests skip.
 
+## Open design question: the lapse rule (Ben's decision)
+
+The family scores a step `log((1 - lapse) * p + lapse / n_lapse)`, with think-aloud's `n_lapse`,
+which depends on the action taken (a subgoal's lapse spreads over its goal's subgoals too; an
+illegal action adds one). That reproduces think-aloud exactly, but it is not a strictly proper
+scoring rule: a model that knew each candidate's `n_lapse` could gain by shifting up to about
+`lapse / n` of probability toward candidates the lapse covers thinly. The seeds cannot (they
+never see `n_lapse`), and agents' models see only the candidate arrays, but the rule is left
+open. The fresh reviewer's alternative, for agent models: a lapse that depends only on the
+context, for example uniform over the step's `n_options` candidates (with actions off the list
+still scored by the lapse alone), which is proper but no longer reproduces think-aloud's numbers.
+
+## Where the parity reference came from
+
+`data/parity_reference.json` was made on 2026-12-10 by `data_prep/parity_reference.py` in
+think-aloud at commit 62c68ec9b (jax 0.12.0.1, numpy 2.4.4, scipy 1.17.1), with the rep_0 seed
+fits from `data/cog-models/human/full-dataset-run/rep_0/model_zoo/seed__*/fit.json` on SC and
+fit seed 0. In the harness's environment (jax 0.12.1, numpy 2.5.5, scipy 1.18.1), held-out
+scores after refitting agree to 4.2e-8 nats or better except `value_tree_search` (2.4e-6) and
+`capacity_limited` (0.0126, a flat ridge); in think-aloud's versions those two agree to 4.4e-11
+and 5.2e-10. Pointwise scores agree to 2.1e-10 (`capacity_limited`) and 4e-15 (the rest).
+
 ## Differences from think-aloud
 
 None changes a seed's score. An action outside a step's candidate list (a slip, a subgoal of

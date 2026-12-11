@@ -304,7 +304,11 @@ phase 1, held-out step by step in phase 2) is the filtered distribution over a t
 candidates, which the `sequential_step` family checks (it sums to 1 or 0) and scores. The filter
 state is recomputed in the worker from the context's earlier steps, so a held-out prediction
 never sees its own action. An action outside the candidates gets probability 0. The Game of 24
-(`examples/game_of_24/`) is its first task. `no_hand_set_numbers` reads `PARAMS`, so it would flag
+(`examples/game_of_24/`) is its first task. *Open question (for Ben):* think-aloud's
+`n_lapse` depends on the action taken, so the rule is not strictly proper: a model that knew each
+candidate's `n_lapse` could gain about `lapse / n` of mass. The alternative for agent models is a
+lapse that depends only on the context (uniform over `n_options`), which no longer reproduces
+think-aloud's scores. `no_hand_set_numbers` reads `PARAMS`, so it would flag
 this contract's bounds; it is not meant for it. The critic needs `predictive`.
 
 *Planned:* `pymc_full` (the agent writes `build_model(data)` with an observed `y`; a data

@@ -612,3 +612,20 @@ design.md now states the current design only. Background that used to sit there:
   richest model and long enough traces that the seeds stay distinguishable.
 - **Do not name a task module `task`.** Two task files sharing code must import it from a
   uniquely named module; `import task` would collide across tasks in one process.
+
+## 2026-12-10: Game-of-24 review fixes
+
+- **Set parity tolerances per case, from the evidence, and say where the evidence came from.**
+  One loose bound sized for the worst seed hid regressions in the six that agree to 1e-6; tight
+  defaults plus one commented exception (with the pinned-environment gap that explains it) keep
+  the test sensitive. The reference was made in think-aloud 62c68ec9b (jax 0.12.0.1, numpy 2.4.4,
+  scipy 1.17.1); there the two loose seeds agree to 4.4e-11 and 5.2e-10 nats.
+- **Bound every enumeration a model controls, and refuse it as the model's fault before fitting.**
+  A product of integer ranges grows without limit, and a time limit is a poor gate: it reports a
+  slow model, not a mis-declared one. `jax_mle_screened` caps the grid at 64 and the contract
+  refuses wider grids when the file loads.
+- **Keep data a test depends on where a reboot cannot remove it.** Symlinks into a scratch
+  directory make the parity tests skip after a reboot; a skip looks like a pass.
+- **A scoring rule that reproduces the source can still be improper; flag it, don't silently fix
+  it.** An action-dependent lapse denominator rewards a model that knows it; the choice between
+  parity and propriety belongs to the project owner.
