@@ -252,7 +252,7 @@ def _codex_api_key_login(env: Mapping[str, str]) -> str | None:
     if not isinstance(data, dict):
         return f"{auth} is not a JSON object"
     mode = data.get("auth_mode")
-    if mode == "apikey" or (mode is None and data.get("OPENAI_API_KEY") and not data.get("tokens")):
+    if mode == "apikey" or (mode is None and data.get("OPENAI_API_KEY")):  # codex reads a key without a mode as an API key
         return f"{auth} holds an API-key login"
     return None
 
@@ -266,6 +266,7 @@ def _codex_billing_overrides(extra_args: Sequence[str]) -> list[str]:
     """The ``-c``/``--config`` overrides in ``extra_args`` that set a :data:`CODEX_BILLING_KEYS` key."""
     values = [b for a, b in zip(extra_args, extra_args[1:]) if a in ("-c", "--config")]
     values += [a.split("=", 1)[1] for a in extra_args if a.startswith("--config=")]
+    values += [a[2:] for a in extra_args if a.startswith("-c") and a != "-c"]  # -ckey=value
     return [v for v in values if v.split("=", 1)[0].strip().split(".")[0] in CODEX_BILLING_KEYS]
 
 
@@ -302,8 +303,8 @@ def api_billing_policy(
     if backend == "codex" and (reason := _codex_api_key_login(env)):
         raise ValueError(
             f"agent backend 'codex': {reason}, but the harness uses subscription logins only by "
-            f"default; log codex in with ChatGPT (`codex login`), or set agent.allow_api_billing: "
-            f"true to bill the API"
+            f"default; run `codex login` and sign in with ChatGPT, which rewrites the file as a "
+            f"ChatGPT login, or set agent.allow_api_billing: true to bill the API"
         )
     held = sorted(name for name in BACKEND_API_ENV[backend] if env.get(name))
     if held:
