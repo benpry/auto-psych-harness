@@ -169,3 +169,22 @@ def test_a_broken_model_fails_with_its_own_error(synthetic, write_model):
     path = write_model(textwrap.dedent((EXAMPLE / "proposals" / "broken.py").read_text()))
     with pytest.raises(KeyError, match="largest_number"):
         get_contract("sequential_step").validate(path, visible, family())
+
+
+def test_load_rejects_an_integer_grid_over_the_fitters_cap(write_model):
+    from auto_psych_harness.fitting import MAX_INT_COMBINATIONS
+
+    source = GOOD.replace('PARAM_NAMES = ["a"]', 'PARAM_NAMES = ["a", "b"]').replace(
+        'PARAM_BOUNDS = [(0.0, 1.0)]', f'PARAM_BOUNDS = [(0, {MAX_INT_COMBINATIONS}), (0, 1)]').replace(
+        'PARAM_TYPES = ["float"]', 'PARAM_TYPES = ["int", "int"]').replace(
+        'INITIAL_PARAMS = [0.5]', 'INITIAL_PARAMS = [0, 0]')
+    with pytest.raises(ContractViolation, match="integer"):
+        get_contract("sequential_step").load(write_model(source), family())
+
+
+@pytest.mark.slow
+def test_a_seed_fits_identically_twice_with_the_same_seed(synthetic):
+    _, visible, _ = synthetic
+    model = get_contract("sequential_step").validate(SEEDS / "dfs.py", visible, family())
+    fitter = get_fitter("jax_mle_screened", starts_per_dim=2, max_starts=4)
+    assert fitter.fit(model, visible, seed=3) == fitter.fit(model, visible, seed=3)

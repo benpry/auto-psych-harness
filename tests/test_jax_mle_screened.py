@@ -97,3 +97,20 @@ def test_every_start_in_one_corner_fails_the_model():
     with pytest.raises(ModelFailure, match="same corner"):
         get_fitter("jax_mle_screened").fit(Wall([(0.0, 1.0), (0.0, 1.0)], ["float", "float"], [0, 0]), data(),
                                            seed=0)
+
+
+def test_the_same_seed_gives_an_identical_fit():
+    def fit():
+        model = _Model([(-5.0, 5.0), (1.0, 4.0), (0.1, 100.0)], ["float", "int", "float"], [1.25, 2.8, 7.0])
+        return get_fitter("jax_mle_screened", starts_per_dim=2).fit(model, data(), seed=7)
+    first, second = fit(), fit()
+    assert first == second
+
+
+def test_an_integer_grid_over_the_cap_fails_the_model():
+    from auto_psych_harness.fitting import MAX_INT_COMBINATIONS
+
+    side = int(np.ceil(np.sqrt(MAX_INT_COMBINATIONS))) + 1
+    model = _Model([(1.0, float(side)), (1.0, float(side))], ["int", "int"], [1, 1])
+    with pytest.raises(ModelFailure, match="integer"):
+        get_fitter("jax_mle_screened").fit(model, data(), seed=0)
