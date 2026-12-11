@@ -13,23 +13,29 @@ error.
 
 - the choices table is ``selections`` (export, ``refbankr``) or ``choices``
   (codebook): ``trial_id``, ``player_id``, ``selected_image`` (codebook
-  ``choice_id``): an image id, ``timed_out`` or ``unk``;
-- ``trials``: ``trial_id``, ``game_id``, ``trial_num``, ``round_num``
-  (codebook ``rep_num``), ``image_options`` (codebook ``option_set``: image ids
-  joined by ``;``, or a list), ``target_image`` (codebook ``target``), and
-  optionally ``exclude``;
+  ``choice_id``): an image id, ``timed_out`` or ``unk``; ``time_stamp``;
+- ``trials``: ``trial_id``, ``game_id``, ``room_num``, ``trial_num``,
+  ``round_num`` (codebook ``rep_num``), ``image_options`` (codebook
+  ``option_set``: image ids joined by ``;``, or a list), ``target_image``
+  (codebook ``target``), ``describer``, and optionally ``exclude``. A trial
+  is unique by (``game_id``, ``room_num``, ``trial_num``): parallel rooms of
+  one game share trial numbers (``validate.R``);
 - ``messages``: ``trial_id``, ``role`` (``describer`` or ``matcher``),
-  ``text``, ``message_num`` (codebook ``message_number``), and optionally
-  ``message_irrelevant``.
+  ``text``, ``message_num`` (codebook ``message_number``), ``time_stamp``, and
+  optionally ``message_irrelevant``.
+
+``time_stamp`` (seconds into the trial) must be present in both tables, but
+``validate.R`` lets its values be missing; see :func:`load_listener_data`.
 
 Each table is read from ``<name>.csv`` or ``<name>.parquet`` (Parquet needs
 ``pyarrow``: ``uv sync --extra parquet``). Other columns are ignored. Missing tables or columns, a
-duplicated ``trial_id``, or a choice outside its trial's option set raise
+duplicated ``trial_id`` or (``game_id``, ``room_num``, ``trial_num``), or a
+target or choice outside its trial's option set raise
 :class:`RefBankDataError` naming the file and what is wrong.
 
 The trial table this module returns uses the codebook's vocabulary
 (``rep_num``, ``option_set``, ``target``, ``choice_id``); see
-:func:`load_listener_trials` and :func:`load_message_lengths`.
+:func:`load_listener_data` and :func:`load_message_lengths`.
 """
 
 from __future__ import annotations
@@ -41,11 +47,13 @@ import pandas as pd
 
 CHOICE_TABLE_NAMES = ("selections", "choices")   # the export's name first, then the codebook's
 DROPPED_CHOICES = ("timed_out", "unk")           # no choice made; an unrecorded wrong choice
+UNTIMED_MODES = ("error", "omit")
 
 REQUIRED_COLUMNS = {
-    "trials": ("trial_id", "game_id", "trial_num", "round_num", "image_options", "target_image"),
-    "selections": ("trial_id", "player_id", "selected_image"),
-    "messages": ("trial_id", "role", "text", "message_num"),
+    "trials": ("trial_id", "game_id", "room_num", "trial_num", "round_num", "image_options", "target_image",
+               "describer"),
+    "selections": ("trial_id", "player_id", "selected_image", "time_stamp"),
+    "messages": ("trial_id", "role", "text", "message_num", "time_stamp"),
 }
 CODEBOOK_NAMES = {   # codebook name -> export name, per table
     "trials": {"rep_num": "round_num", "option_set": "image_options", "target": "target_image"},
@@ -121,71 +129,137 @@ def _export_dir(data_dir: Path) -> Path:
 
 
 def _trials(data_dir: Path) -> pd.DataFrame:
-    """The trials table without excluded trials, ``trial_id`` as strings, checked for repeats."""
+    """The whole trials table (excluded trials too), checked: ``trial_id``,
+    ``game_id``, ``describer`` as strings, ``room_num``, ``trial_num``,
+    ``round_num`` as ints, ``option_set`` as lists, an ``excluded`` flag."""
     trials = read_table(data_dir, "trials")
-    trials["trial_id"] = trials["trial_id"].astype(str)
+    for column in ("trial_id", "game_id", "describer", "target_image"):
+        trials[column] = trials[column].astype(str)
+    for column in ("room_num", "trial_num", "round_num"):
+        trials[column] = trials[column].astype(float).astype(int)
     duplicated = trials["trial_id"][trials["trial_id"].duplicated()]
     if len(duplicated):
         raise RefBankDataError(f"the trials table repeats trial_id {sorted(set(duplicated))[:5]}")
-    if "exclude" in trials.columns:
-        trials = trials[~_is_true(trials["exclude"])]
+    clash = trials.duplicated(["game_id", "room_num", "trial_num"], keep=False)
+    if clash.any():
+        raise RefBankDataError(f"trials must be unique by (game_id, room_num, trial_num); trial_id "
+                               f"{sorted(trials.loc[clash, 'trial_id'])[:5]} share one")
+    trials["option_set"] = [_option_list(v) for v in trials["image_options"]]
+    outside = [(t, g) for t, g, opts in zip(trials["trial_id"], trials["target_image"], trials["option_set"])
+               if g not in opts]
+    if outside:
+        raise RefBankDataError(f"{len(outside)} target(s) are not in their trial's option set, e.g. "
+                               f"(trial_id, target) {outside[:3]}")
+    trials["excluded"] = _is_true(trials["exclude"]) if "exclude" in trials.columns else False
     return trials
 
 
 def _messages(data_dir: Path) -> pd.DataFrame:
-    """The messages with text, in ``message_num`` order within each trial."""
+    """The messages with text, in ``message_num`` order within each trial,
+    ``time_stamp`` as floats (NaN when missing)."""
     messages = read_table(data_dir, "messages")
     messages["trial_id"] = messages["trial_id"].astype(str)
-    messages = messages.dropna(subset=["text"]).assign(message_num=lambda m: m["message_num"].astype(float))
+    messages = messages.dropna(subset=["text"]).assign(message_num=lambda m: m["message_num"].astype(float),
+                                                       time_stamp=lambda m: m["time_stamp"].astype(float))
     return messages.sort_values(["trial_id", "message_num"], kind="stable")
 
 
-def load_listener_trials(data_dir: Path) -> pd.DataFrame:
-    """One row per listener choice, for the listener task.
+def load_listener_data(data_dir: Path, untimed_messages: str = "error"
+                       ) -> tuple[pd.DataFrame, dict[str, list[dict]]]:
+    """The listener task's rows and its trial records.
 
-    Joins each selection to its trial and the trial's messages. Drops
-    selections of excluded trials (``exclude`` true, when the column exists)
-    and those recorded as ``timed_out`` or ``unk`` (no option to index), so
-    such trials are also missing from later trials' game history.
+    **Rows**, one per listener choice. Drops selections of excluded trials
+    (``exclude`` true, when the column exists) and those recorded as
+    ``timed_out`` or ``unk`` (no option to index). Columns: ``game_id``,
+    ``trial_id``, ``player_id`` (strings); ``room_num``, ``trial_num``,
+    ``rep_num`` (ints); ``option_set`` (list of image ids); ``target``;
+    ``messages``; ``choice_id`` (the chosen image); ``choice_index`` (its
+    0-based index in ``option_set``); ``correct``. Sorted by game, trial
+    number, room and player.
 
-    Columns: ``game_id``, ``trial_id``, ``player_id`` (strings);
-    ``trial_num``, ``rep_num`` (ints); ``option_set`` (list of image ids);
-    ``target``; ``messages`` (the trial's messages in ``message_num`` order,
-    each ``{"role", "text"}``); ``choice_id`` (the chosen image);
-    ``choice_index`` (its 0-based index in ``option_set``); ``correct``.
-    Sorted by game, trial number and player.
+    ``messages`` holds only the messages sent **before the trial's first
+    choice** (strictly earlier ``time_stamp`` than every selection of the
+    trial, ``timed_out`` and ``unk`` ones included), in ``message_num`` order,
+    each ``{"role", "text"}``. Later chat ("no, the other one") can reveal the
+    outcome, so it reaches only later trials, through the records. When a
+    message's or a selection's time stamp is missing, ``untimed_messages``
+    decides: ``"error"`` (the default) raises; ``"omit"`` shows no message
+    whose time relative to the first choice is unknown.
+
+    **Records**: per game, every trial (all rooms; excluded ones and ones
+    whose choices were all dropped included) sorted by trial number and room,
+    each ``{"trial_id", "trial_num", "room_num", "describer", "rep_num",
+    "target", "messages", "dropped"}``: all its messages, and the players
+    whose choice was dropped (outcome unknown).
     """
+    if untimed_messages not in UNTIMED_MODES:
+        raise ValueError(f"untimed_messages must be one of {UNTIMED_MODES}; got {untimed_messages!r}")
     data_dir = _export_dir(data_dir)
     trials, messages = _trials(data_dir), _messages(data_dir)
     selections = read_table(data_dir, "selections")
     selections["trial_id"] = selections["trial_id"].astype(str)
-    by_trial = {t: [{"role": str(r), "text": str(x)} for r, x in zip(g["role"], g["text"])]
-                for t, g in messages.groupby("trial_id", sort=False)}
+    selections["player_id"] = selections["player_id"].astype(str)
+    selections["selected_image"] = selections["selected_image"].astype(str)
+    selections["time_stamp"] = selections["time_stamp"].astype(float)
 
-    selections = selections[~selections["selected_image"].astype(str).isin(DROPPED_CHOICES)]
-    df = selections[["trial_id", "player_id", "selected_image"]].merge(
-        trials[["trial_id", "game_id", "trial_num", "round_num", "image_options", "target_image"]],
+    first_choice = selections.groupby("trial_id")["time_stamp"].agg(lambda t: t.min() if t.notna().all() else np.nan)
+    excluded = set(trials.loc[trials["excluded"], "trial_id"])
+    dropped = selections["selected_image"].isin(DROPPED_CHOICES) | selections["trial_id"].isin(excluded)
+    kept = selections[~dropped].merge(
+        trials[["trial_id", "game_id", "room_num", "trial_num", "round_num", "option_set", "target_image"]],
         on="trial_id", how="inner")
-    option_set = [_option_list(v) for v in df["image_options"]]
-    choice_id = df["selected_image"].astype(str).tolist()
-    outside = [(t, c) for t, c, opts in zip(df["trial_id"], choice_id, option_set) if c not in opts]
+
+    before = messages["trial_id"].map(first_choice)
+    untimed = messages["time_stamp"].isna() | before.isna()
+    untimed_trials = set(messages.loc[untimed, "trial_id"]) & set(kept["trial_id"])
+    if untimed_trials and untimed_messages == "error":
+        raise RefBankDataError(
+            f"{len(untimed_trials)} trial(s) have a message or choice without a time_stamp, e.g. trial_id "
+            f"{sorted(untimed_trials)[:5]}, so it is unknown which messages came before the choice (later ones "
+            f"can reveal the outcome). Drop those trials, or build the task with untimed_messages=\"omit\" to "
+            f"show none of those messages")
+    shown = messages[~untimed & (messages["time_stamp"] < before)]
+
+    def by_trial(m: pd.DataFrame) -> dict[str, list[dict[str, str]]]:
+        return {t: [{"role": str(r), "text": str(x)} for r, x in zip(g["role"], g["text"])]
+                for t, g in m.groupby("trial_id", sort=False)}
+
+    shown_by_trial, all_by_trial = by_trial(shown), by_trial(messages)
+    choice_id = kept["selected_image"].tolist()
+    outside = [(t, c) for t, c, opts in zip(kept["trial_id"], choice_id, kept["option_set"]) if c not in opts]
     if outside:
         raise RefBankDataError(f"{len(outside)} choice(s) are not in their trial's option set, e.g. "
                                f"(trial_id, choice) {outside[:3]}")
-    out = pd.DataFrame({
-        "game_id": df["game_id"].astype(str),
-        "trial_id": df["trial_id"],
-        "trial_num": df["trial_num"].astype(float).astype(int),
-        "rep_num": df["round_num"].astype(float).astype(int),
-        "player_id": df["player_id"].astype(str),
-        "option_set": option_set,
-        "target": df["target_image"].astype(str),
-        "messages": [by_trial.get(t, []) for t in df["trial_id"]],
+    rows = pd.DataFrame({
+        "game_id": kept["game_id"],
+        "trial_id": kept["trial_id"],
+        "room_num": kept["room_num"],
+        "trial_num": kept["trial_num"],
+        "rep_num": kept["round_num"],
+        "player_id": kept["player_id"],
+        "option_set": list(kept["option_set"]),
+        "target": kept["target_image"],
+        "messages": [shown_by_trial.get(t, []) for t in kept["trial_id"]],
         "choice_id": choice_id,
-        "choice_index": np.array([opts.index(c) for c, opts in zip(choice_id, option_set)], dtype=int),
+        "choice_index": np.array([opts.index(c) for c, opts in zip(choice_id, kept["option_set"])], dtype=int),
     })
-    out["correct"] = out["choice_id"] == out["target"]
-    return out.sort_values(["game_id", "trial_num", "player_id"], kind="stable").reset_index(drop=True)
+    rows["correct"] = rows["choice_id"] == rows["target"]
+    rows = rows.sort_values(["game_id", "trial_num", "room_num", "player_id"], kind="stable").reset_index(drop=True)
+
+    dropped_by_trial = selections[dropped].groupby("trial_id")["player_id"].agg(list).to_dict()
+    records: dict[str, list[dict]] = {}
+    for t in trials.sort_values(["game_id", "trial_num", "room_num"], kind="stable").itertuples():
+        records.setdefault(t.game_id, []).append({
+            "trial_id": t.trial_id, "trial_num": t.trial_num, "room_num": t.room_num, "describer": t.describer,
+            "rep_num": t.round_num, "target": t.target_image, "messages": all_by_trial.get(t.trial_id, []),
+            "dropped": dropped_by_trial.get(t.trial_id, []),
+        })
+    return rows, records
+
+
+def load_listener_trials(data_dir: Path, untimed_messages: str = "error") -> pd.DataFrame:
+    """The rows of :func:`load_listener_data`."""
+    return load_listener_data(data_dir, untimed_messages)[0]
 
 
 def load_message_lengths(data_dir: Path) -> pd.DataFrame:
@@ -197,9 +271,9 @@ def load_message_lengths(data_dir: Path) -> pd.DataFrame:
     word counts do. Drops excluded trials and trials with no such message
     (no transcript to count).
 
-    Columns: ``game_id``, ``trial_id`` (strings); ``trial_num``, ``rep_num``
-    (ints); ``option_set`` (list of image ids); ``target``;
-    ``message_length``. Sorted by game and trial number.
+    Columns: ``game_id``, ``trial_id`` (strings); ``room_num``,
+    ``trial_num``, ``rep_num`` (ints); ``option_set`` (list of image ids);
+    ``target``; ``message_length``. Sorted by game, trial number and room.
     """
     data_dir = _export_dir(data_dir)
     trials, messages = _trials(data_dir), _messages(data_dir)
@@ -207,14 +281,15 @@ def load_message_lengths(data_dir: Path) -> pd.DataFrame:
     if "message_irrelevant" in messages.columns:
         describer &= ~_is_true(messages["message_irrelevant"])
     words = messages[describer].groupby("trial_id")["text"].apply(lambda t: sum(len(str(x).split()) for x in t))
-    trials = trials[trials["trial_id"].isin(words.index)]
+    trials = trials[~trials["excluded"] & trials["trial_id"].isin(words.index)]
     out = pd.DataFrame({
-        "game_id": trials["game_id"].astype(str),
+        "game_id": trials["game_id"],
         "trial_id": trials["trial_id"],
-        "trial_num": trials["trial_num"].astype(float).astype(int),
-        "rep_num": trials["round_num"].astype(float).astype(int),
-        "option_set": [_option_list(v) for v in trials["image_options"]],
-        "target": trials["target_image"].astype(str),
+        "room_num": trials["room_num"],
+        "trial_num": trials["trial_num"],
+        "rep_num": trials["round_num"],
+        "option_set": list(trials["option_set"]),
+        "target": trials["target_image"],
         "message_length": words.loc[trials["trial_id"]].to_numpy(int),
     })
-    return out.sort_values(["game_id", "trial_num"], kind="stable").reset_index(drop=True)
+    return out.sort_values(["game_id", "trial_num", "room_num"], kind="stable").reset_index(drop=True)

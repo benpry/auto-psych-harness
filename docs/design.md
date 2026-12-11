@@ -635,11 +635,15 @@ licence stay with the user. The export's names (written by `refbank-import`, rea
 `refbankr`) are `selections`, `round_num`, `image_options`, `target_image` and
 `selected_image`. The codebook's names, `choices`, `rep_num`, `option_set`, `target` and
 `choice_id`, are accepted too. The loader's table uses the codebook's names. One Task per
-modeled response, with `game_id` groups and trial order within a game; each context holds the
-game's earlier trials. `refbank_listener` predicts the index of `choice_id` in `option_set`
-(`categorical_varying`, one row per listener choice; `choice_id` and `correct` are
-response-derived; `timed_out` and `unk` choices and excluded trials are dropped in
-`load_data`). `refbank_message_length` predicts the describer's word count per trial
+modeled response, with `game_id` groups and trial order within a game. Each context holds the
+game's earlier trials in every room: a trial is unique by (game_id, room_num, trial_num), and
+parallel rooms share trial numbers. `refbank_listener` predicts the index of `choice_id` in
+`option_set` (`categorical_varying`, one row per listener choice; `choice_id` and `correct` are
+response-derived). `timed_out` and `unk` choices and excluded trials are dropped in
+`load_data`; their trials stay in later history, with the choice unknown. The current trial
+shows only the messages time-stamped before its first selection, because later chat can reveal
+the outcome. Missing time stamps fail closed unless the task opts into
+`untimed_messages="omit"`. `refbank_message_length` predicts the describer's word count per trial
 (`negative_binomial`) without the current trial's messages or choices.
 `tests/tasks/refbank_mini` is an older synthetic stand-in. `tests/tasks/refbank_embeddings` is
 a Hawkins-2020-style utterance-embedding stand-in for the `torch_distribution` contract.

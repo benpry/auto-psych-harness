@@ -2,12 +2,11 @@
 probability whose log-odds grow linearly in log(rep_num), and otherwise picks
 uniformly among the other options.
 
-A descriptive baseline for convention formation: across repetitions of the
-same referents, pairs become more accurate (Krauss & Weinheimer, 1964,
-Psychonomic Science 1:113-114; Clark & Wilkes-Gibbs, 1986, Cognition 22:1-39;
-Hawkins, Frank & Goodman, 2020, Cognitive Science 44:e12845, who report
-accuracy curves over repetition blocks in iterated reference games). It reads
-the target and rep_num only, never the text."""
+A descriptive baseline for convention formation in the repeated-reference
+paradigm of Clark & Wilkes-Gibbs (1986, Cognition 22:1-39): across
+repetitions of the same referents, pairs become more accurate (Hawkins, Frank
+& Goodman, 2020, Cognitive Science 44:e12845, report accuracy rising over
+repetition blocks). It reads the target and rep_num only, never the text."""
 
 import numpy as np
 

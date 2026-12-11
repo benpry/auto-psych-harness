@@ -14,10 +14,10 @@ marked irrelevant), as the mean of a negative binomial count.
 **What a model can read,** per trial (lists of equal length in the context):
 
 - `rep_num` (1 = first time through the images), `trial_num` (order in the
-  game), `game_id`;
+  game), `room_num` (some games run several rooms in parallel), `game_id`;
 - `n_options`: how many images were shown; `target`: the image id being
   described (ids name images; they carry no meaning about what it looks like);
-- `history`: the game's earlier trials, oldest first, each with its
-  `trial_num`, `rep_num`, `target` and `message_length`.
+- `history`: the game's earlier trials in every room, oldest first, each with
+  its `trial_num`, `room_num`, `rep_num`, `target` and `message_length`.
 
 The current trial's messages and choices are not in the context.

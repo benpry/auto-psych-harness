@@ -45,20 +45,27 @@ use (the `datasets` table has `full_cite` for each).
 server, generate an API token in your Redivis settings and `export REDIVIS_API_TOKEN=...`
 instead (treat it like a password):
 
+Run these from the repository's root. `refbank:2zy7` is the dataset reference `refbankr` uses.
+
 ```python
+from pathlib import Path
 import redivis
 
-dataset = redivis.organization("datapages").dataset("refbank")
+out = Path("examples/refbank/task/data")
+out.mkdir(parents=True, exist_ok=True)
+dataset = redivis.organization("datapages").dataset("refbank:2zy7")
 for name in ("trials", "selections", "messages"):
-    dataset.table(name).to_pandas_dataframe().to_csv(f"examples/refbank/task/data/{name}.csv", index=False)
+    dataset.table(name).to_pandas_dataframe().to_csv(out / f"{name}.csv", index=False)
 ```
 
 **R**, with [`refbankr`](https://github.com/refbank/refbankr) or the `redivis` package directly:
 
 ```r
+out <- "examples/refbank/task/data"
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
 ds <- redivis::redivis$organization("datapages")$dataset("refbank:2zy7")
 for (name in c("trials", "selections", "messages")) {
-  readr::write_csv(ds$table(name)$to_tibble(), file.path("examples/refbank/task/data", paste0(name, ".csv")))
+  readr::write_csv(ds$table(name)$to_tibble(), file.path(out, paste0(name, ".csv")))
 }
 ```
 
@@ -89,13 +96,15 @@ disagree on some names. Either name works, but a table that holds both is an err
 | messages | `message_num` | `message_number` |
 
 The loader needs these columns:
-- `trials`: `trial_id`, `game_id`, `trial_num`, `round_num`, `image_options`, `target_image`,
-  and optionally `exclude`;
-- `selections`: `trial_id`, `player_id`, `selected_image`;
-- `messages`: `trial_id`, `role`, `text`, `message_num`, and optionally `message_irrelevant`.
+- `trials`: `trial_id`, `game_id`, `room_num`, `trial_num`, `round_num`, `image_options`,
+  `target_image`, `describer`, and optionally `exclude`;
+- `selections`: `trial_id`, `player_id`, `selected_image`, `time_stamp`;
+- `messages`: `trial_id`, `role`, `text`, `message_num`, `time_stamp`, and optionally
+  `message_irrelevant`.
 
-It ignores other columns. A missing table or column, a repeated `trial_id`, or a choice
-outside its trial's options stops it with an error that names the file. It never downloads
+It ignores other columns. It stops with an error that names the file for any of these: a
+missing table or column; a repeated `trial_id`; two trials at one (`game_id`, `room_num`,
+`trial_num`); or a target or choice outside its trial's options. It never downloads
 anything and needs no token.
 
 **What the loader keeps.** For the listener task it returns one row per listener choice. It
@@ -105,6 +114,21 @@ number of whitespace-separated words in the describer's messages, leaving out th
 `message_irrelevant`. It drops excluded trials and trials with no such message. Its tables use
 the codebook's names: `rep_num`, `option_set`, `target`, `choice_id`. Each task's context is
 described in `task/description_<kind>.md`.
+
+**Only messages sent before the choice.** A listener trial's context holds only the messages
+whose `time_stamp` is earlier than every selection of that trial. Chat after a choice, such as
+"no, the other one" or a co-matcher's "got it", can reveal the outcome. Those messages appear
+only in later trials' history. `validate.R` requires the `time_stamp` columns but allows
+missing values. When a message's or a selection's time is missing, the loader stops and names
+the trials. You can drop those trials, or build the task with
+`ListenerTask(..., untimed_messages="omit")` in `task/task.py`. With that option, the context
+shows no message whose timing is unknown.
+
+**History is per game, across rooms.** Some designs run several rooms of one game in parallel.
+They share trial numbers, and players can change rooms between stages. A trial's history
+therefore holds every earlier trial of its game, from every room, each with its `room_num` and
+`describer`. Trials of other rooms at the same trial number count as simultaneous and stay
+out. The split unit is still the game.
 
 ## 3. Check, then run
 
@@ -135,7 +159,7 @@ The seeds cite their sources in their docstrings. Listener choice (`task/seeds/l
 - `chance`: uniform over the options. No parameters.
 - `accuracy_by_rep`: the target's log-odds grow linearly in `log(rep_num)`, and the remaining
   probability is spread evenly over the other options. A descriptive convention-formation
-  baseline (Krauss & Weinheimer 1964; Clark & Wilkes-Gibbs 1986; Hawkins, Frank & Goodman 2020).
+  baseline (Clark & Wilkes-Gibbs 1986; Hawkins, Frank & Goodman 2020).
 - `lexical_entrainment`: options whose earlier descriptions in the game share content words with
   the current description get more weight. It does not read the target. Based on conceptual
   pacts (Brennan & Clark 1996).
@@ -148,16 +172,20 @@ Message length (`task/seeds/length/predictive/`):
 
 ## Known limits
 
-- **Dropped choices leave gaps.** Timed-out, `unk` and excluded choices are dropped, so their
-  trials (and those trials' messages) are missing from later trials' history. Dropping `unk`
-  (always a wrong choice) inflates accuracy slightly.
+- **Dropping `unk` biases accuracy upward.** In the schema, `unk` marks a choice that was wrong
+  but whose image went unrecorded, so every `unk` is an error. Dropping them removes only
+  errors. In a dataset that never recorded which wrong image was chosen, every kept choice is
+  correct. Check the share of `unk` per dataset before trusting accuracy there.
+- **Dropped choices are predicted by nobody.** Timed-out, `unk` and excluded choices are not
+  rows. Their trials stay in later trials' history, with all their messages and
+  `choice_id: None` (outcome unknown).
+- **An open design choice: the target is in the context.** Models may condition on the image
+  the describer was describing. With the target known, the task is mostly predicting whether
+  the choice is correct, and which wrong image is chosen when it is not. A model of a listener
+  who never learns the target should ignore it. Whether to keep it is Ben's decision.
 - **Not modelled yet.** The `conditions` table is not joined, so feedback, modality, group size
   and population are not in the context. `order_match` datasets ("order" tasks) are not told
-  apart from "match" tasks. `room_num` is ignored, so in network designs a game's history spans
-  its rooms. Message timing relative to the selection is ignored. `simulate` is not implemented
-  (the harness does not use it yet).
-- **The target is in the context.** Models may condition on the image the describer was
-  describing. A model of a listener who never learns the target should ignore it.
+  apart from "match" tasks. `simulate` is not implemented (the harness does not use it yet).
 - **Image ids carry no image content.** Without image features, first-repetition descriptions
   cannot be matched to images except through the target.
 - **Speed.** On a 33,000-choice synthetic export, loading takes about 1 s, building the context
