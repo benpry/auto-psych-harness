@@ -344,8 +344,9 @@ class Fitter(Protocol):               # runs in the model worker
   `SEARCH_SPACING`, or for positive bounds spanning 10× or more) take `screen_iters` L-BFGS-B
   iterations on a screen of whole groups (`screen_share`, drawn by the seed from the sorted
   group ids), and the `polished` best run to convergence on all visible data, minimizing the
-  negative mean log-likelihood per step. Every start in one corner fails the model. Defaults
-  8, 32, 15, 0.15, 3. S = 1.
+  negative mean log-likelihood per step. Every start in one corner fails the model, and so does an
+  integer grid of more than `MAX_INT_COMBINATIONS` (64) level combinations (refused when the
+  model loads). The same seed gives the same fit. Defaults 8, 32, 15, 0.15, 3. S = 1.
 - `numpyro_nuts` (optional `jax` extra): NUTS with `Uniform` priors over `all_param_bounds`.
   Convergence gate: R-hat ≤ 1.05, rank-normalized bulk ESS ≥ 100, divergences ≤ 0.1%, with one
   refit at `target_accept_prob = 0.95` on a near miss (R-hat ≤ 1.2, ESS ≥ 20, divergences ≤

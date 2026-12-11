@@ -7,7 +7,8 @@ A model file defines
 - a module docstring stating the hypothesis;
 - ``PARAM_NAMES`` (a list literal of unique strings, read without running the file),
   ``PARAM_BOUNDS`` (finite ``(low, high)`` pairs), ``INITIAL_PARAMS`` (within the bounds) and
-  optionally ``PARAM_TYPES`` (``"int"`` or ``"float"`` per parameter; ints need integer bounds)
+  optionally ``PARAM_TYPES`` (``"int"`` or ``"float"`` per parameter; ints need integer bounds,
+  and span at most ``fitting.MAX_INT_COMBINATIONS`` combinations of levels)
   and ``SEARCH_SPACING`` (``{name: "log" | "linear"}``);
 - ``step_prob(step, values, params, tables)``: in JAX, for one step, the probability of the step's
   action under each of L latent components (``params`` is the canonical parameter vector);
@@ -481,6 +482,9 @@ class SequentialStepContract:
         for name, (lo, hi), kind in zip(names, clean, types):
             if kind == "int" and not (lo.is_integer() and hi.is_integer()):
                 raise ContractViolation(f"{name} is an int parameter, so its bounds must be integers")
+        from auto_psych_harness.fitting import check_int_grid
+
+        check_int_grid(clean, types)
         spacing = getattr(module, "SEARCH_SPACING", {})
         if not isinstance(spacing, Mapping) or any(v not in ("log", "linear") for v in spacing.values()):
             raise ContractViolation('SEARCH_SPACING must map parameter names to "log" or "linear"')

@@ -574,6 +574,25 @@ def assess(train_loglik: float, converged: bool, note: str,
     return True, "", ""
 
 
+# The most combinations of integer-parameter levels `jax_mle_screened` enumerates (think-aloud's
+# int seeds have 4); a wider grid is the model's failure, refused when the model loads.
+MAX_INT_COMBINATIONS = 64
+
+
+def int_combinations(bounds, types) -> int:
+    """How many combinations of integer levels the bounds of the ``"int"`` parameters span."""
+    return math.prod(int(round(hi)) - int(round(lo)) + 1 for (lo, hi), t in zip(bounds, types) if t == "int")
+
+
+def check_int_grid(bounds, types) -> None:
+    """Raise ``ContractViolation`` if the integer grid exceeds ``MAX_INT_COMBINATIONS``."""
+    n = int_combinations(bounds, types)
+    if n > MAX_INT_COMBINATIONS:
+        raise ContractViolation(
+            f"the integer parameters span {n} combinations of levels, and the fit is repeated for each; "
+            f"at most {MAX_INT_COMBINATIONS} are allowed: narrow their bounds or make one a float")
+
+
 class _Coordinates:
     """Float parameters mapped to [0, 1] across their bounds: linearly, or by log where
     ``spacing`` says ``"log"`` (``None``: log where a parameter is positive and its bounds span a
@@ -606,8 +625,9 @@ class ScreenedJaxMLEFitter:
     L-BFGS-B iterations on a screen of whole groups (``screen_share`` of them, drawn by the
     seed from the groups in sorted order), the ``polished`` best then run to convergence on all
     the data. The objective is the negative mean log-likelihood per step. If every start of a
-    model with two or more float parameters ends in the same corner of the box, the fit fails.
-    One draw: the estimate. Converged: the winning polish's L-BFGS-B reported success.
+    model with two or more float parameters ends in the same corner of the box, the fit fails, as
+    does one whose integer grid exceeds ``MAX_INT_COMBINATIONS`` (64). Deterministic: the same
+    seed and data give the same fit. One draw: the estimate. Converged: the winning polish's L-BFGS-B reported success.
 
     The model provides ``param_names``, ``param_bounds`` (a list), ``param_types``,
     ``search_spacing``, ``canonicalize(values)`` and ``objective(train, groups=None)``, whose
@@ -639,6 +659,7 @@ class ScreenedJaxMLEFitter:
 
         _require_jax(self.name)
         bounds, types = list(model.param_bounds), list(model.param_types)
+        check_int_grid(bounds, types)
         full = model.objective(train)
         screen = model.objective(train, groups=self.screen_groups(train.groups, seed))
 

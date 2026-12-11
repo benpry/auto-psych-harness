@@ -36,7 +36,7 @@ Rules:
 - Every float parameter must change the likelihood smoothly: the fit follows exact gradients, so
   a hard threshold on a parameter stalls it; use a softmax or sigmoid. Declare discrete
   parameters (a beam size) `"int"` with integer bounds: the fit is repeated for every
-  combination of integer levels, so keep their ranges small.
+  combination of integer levels, so keep their ranges small (at most 64 combinations).
 
 The harness fits the parameters by maximum likelihood on the visible traces and scores each
 model on held-out traces, revealed one step at a time.
