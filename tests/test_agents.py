@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import pytest
 
 from auto_psych_harness.agents import AccountLimit, AgentCall, AgentOutcome, TokenUsage, get_backend
@@ -56,3 +59,11 @@ def test_unknown_backend():
 def test_all_step2_backends_are_registered(name):
     backend = get_backend(name)
     assert backend.name == name
+
+
+@pytest.mark.slow
+def test_cli_agents_imports_first_in_a_fresh_interpreter():
+    """Importing the CLI backends before ``agents`` must not hit an import cycle."""
+    res = subprocess.run([sys.executable, "-c", "import auto_psych_harness.runtime.cli_agents"],
+                         capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stderr[-1000:]
