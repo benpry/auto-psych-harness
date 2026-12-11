@@ -203,7 +203,8 @@ class Run:
         prices = {model: ModelPrice(**price) for model, price in cfg.prices.items()}
         require_priced_model(cfg.agent.backend, cfg.agent.model, cfg.budget_usd, prices,
                              max_call_usd=cfg.max_call_usd)
-        api_billing_policy(cfg.agent.backend, allow_api_billing=cfg.agent.allow_api_billing)
+        api_billing_policy(cfg.agent.backend, allow_api_billing=cfg.agent.allow_api_billing,
+                           extra_args=cfg.agent.options.get("extra_args", ()))
         self.agent_network = agent_network_policy(
             cfg.agent.backend, allow_agent_network_on_macos=cfg.allow_agent_network_on_macos)
         self.task = load_task(cfg.task)

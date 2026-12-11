@@ -257,15 +257,34 @@ def _codex_api_key_login(env: Mapping[str, str]) -> str | None:
     return None
 
 
-def api_billing_policy(backend: str, *, allow_api_billing: bool, env: Mapping[str, str] = os.environ) -> None:
+# codex config keys (``-c key=value``) that pick its login or provider: set in ``extra_args``,
+# they could override ``forced_login_method="chatgpt"`` or route calls to a paid provider.
+CODEX_BILLING_KEYS = ("forced_login_method", "model_provider", "model_providers")
+
+
+def _codex_billing_overrides(extra_args: Sequence[str]) -> list[str]:
+    """The ``-c``/``--config`` overrides in ``extra_args`` that set a :data:`CODEX_BILLING_KEYS` key."""
+    values = [b for a, b in zip(extra_args, extra_args[1:]) if a in ("-c", "--config")]
+    values += [a.split("=", 1)[1] for a in extra_args if a.startswith("--config=")]
+    return [v for v in values if v.split("=", 1)[0].strip().split(".")[0] in CODEX_BILLING_KEYS]
+
+
+def api_billing_policy(
+    backend: str,
+    *,
+    allow_api_billing: bool,
+    env: Mapping[str, str] = os.environ,
+    extra_args: Sequence[str] = (),
+) -> None:
     """Check at run open that agent ``backend`` may run on subscription logins alone.
 
     Without ``allow_api_billing``, ``opencode`` is refused (``ValueError``): it keeps API keys
     and subscription logins in one credential store that the harness cannot filter. So is
     ``codex`` when its ``auth.json`` holds an API-key login (or cannot be read): codex, run with
-    ``forced_login_method="chatgpt"``, would log out of it and delete the file. A host API key
-    of the backend's (:data:`BACKEND_API_ENV`) that will not be passed on gets a one-line notice
-    on stderr."""
+    ``forced_login_method="chatgpt"``, would log out of it and delete the file; and so is
+    ``codex`` with ``extra_args`` that set its login or provider (:data:`CODEX_BILLING_KEYS`).
+    A host API key of the backend's (:data:`BACKEND_API_ENV`) that will not be passed on gets a
+    one-line notice on stderr."""
     if allow_api_billing or backend not in BACKEND_API_ENV:
         return
     if backend == "opencode":
@@ -273,6 +292,12 @@ def api_billing_policy(backend: str, *, allow_api_billing: bool, env: Mapping[st
             "agent backend 'opencode': the harness uses subscription logins only by default, and "
             "opencode keeps API keys and subscription logins in one credential store it cannot "
             "filter; set agent.allow_api_billing: true to use opencode (its calls may bill an API)"
+        )
+    if backend == "codex" and (overrides := _codex_billing_overrides(list(extra_args))):
+        raise ValueError(
+            f"agent backend 'codex': agent.options.extra_args set {overrides}, which pick codex's "
+            f"login or provider; the harness uses the ChatGPT login only by default; drop them, or "
+            f"set agent.allow_api_billing: true"
         )
     if backend == "codex" and (reason := _codex_api_key_login(env)):
         raise ValueError(
