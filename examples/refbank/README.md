@@ -36,9 +36,9 @@ RefBank lives in the Redivis organization `datapages`, in the dataset `refbank`.
 Redivis account with access to it. The loader reads three tables: `trials`, `selections` and
 `messages` (the message-length task needs only `trials` and `messages`). Never commit them.
 
-**Licence.** The RefBank data are released under CC BY-NC: attribution required,
-non-commercial use only. Check the terms on the Redivis dataset page and cite the datasets you
-use (the `datasets` table has `full_cite` for each).
+**Licence.** The [RefBank about page](https://refbank.github.io/about.html) states: "Data are
+available under a CC-BY-NC license." CC BY-NC requires attribution and allows only
+non-commercial use. Cite the datasets you use (the `datasets` table has `full_cite` for each).
 
 **Python**, with the [Redivis client](https://docs.redivis.com/api/client-libraries/redivis-python/getting-started)
 (`pip install redivis`). The client asks you to authorize it in a browser the first time. On a
@@ -98,9 +98,9 @@ disagree on some names. Either name works, but a table that holds both is an err
 The loader needs these columns:
 - `trials`: `trial_id`, `game_id`, `room_num`, `trial_num`, `round_num`, `image_options`,
   `target_image`, `describer`, and optionally `exclude`;
-- `selections`: `trial_id`, `player_id`, `selected_image`, `time_stamp`;
-- `messages`: `trial_id`, `role`, `text`, `message_num`, `time_stamp`, and optionally
-  `message_irrelevant`.
+- `selections`: `trial_id`, `player_id`, `selected_image`;
+- `messages`: `trial_id`, `role`, `text`, `message_num`, and optionally `message_irrelevant`;
+- `time_stamp` in `selections` and `messages`, only with the time-stamp filter (below).
 
 It ignores other columns. It stops with an error that names the file for any of these: a
 missing table or column; a repeated `trial_id`; two trials at one (`game_id`, `room_num`,
@@ -115,26 +115,23 @@ number of whitespace-separated words in the describer's messages, leaving out th
 the codebook's names: `rep_num`, `option_set`, `target`, `choice_id`. Each task's context is
 described in `task/description_<kind>.md`.
 
-**Only messages sent before the choice.** A listener trial's context holds only the messages
-whose `time_stamp` is earlier than every selection of that trial. Chat after a choice, such as
-"no, the other one" or a co-matcher's "got it", can reveal the outcome. Those messages appear
-only in later trials' history.
+**Current-trial messages, and time stamps.** By default the loader ignores time stamps. A
+listener trial's context holds all of that trial's messages, in `message_num` order. This
+includes messages sent after the matcher's selection, which can carry feedback about the
+outcome, such as "no, the other one" or a co-matcher's "got it". The default works on every
+dataset, including those without time stamps.
 
-**This refuses the full real export as it stands.** `validate.R` requires the `time_stamp`
-columns but allows missing values, and several datasets lack them:
+The time-stamp filter is opt-in: `ListenerTask(..., filter_by_time_stamp=True)` in
+`task/task.py`. It keeps only the messages whose `time_stamp` is earlier than every selection
+of the trial, so messages sent after the selection are excluded; they still appear in later
+trials' history. The filter needs the `time_stamp` columns. If a kept trial has a message or a
+selection without a time stamp, the loader stops and names the trials. There is no fallback.
+`validate.R` allows missing time stamps, and several datasets lack them, so with the filter on
+you must drop these datasets from your export:
 - `hawkins2023_frompartners`: every time stamp is missing;
 - `hawkins2021_respect`: selection times are missing, except for timed-out choices;
 - `bangerter2000_reuse`: time stamps are missing;
 - `dale2011_tangram`: message times are missing.
-
-There are two options today:
-- **The default, `untimed_messages="error"`.** The loader stops and names the trials. You then
-  drop those datasets from your export, and lose their data.
-- **`ListenerTask(..., untimed_messages="omit")` in `task/task.py`.** The context shows no
-  message whose timing is unknown. Those datasets stay, but their listeners get no current-trial
-  messages at all. Their history still has all messages.
-
-Whether a fallback such as `message_num` order should be trusted is an open question (below).
 
 **History is per game, across rooms.** Some designs run several rooms of one game in parallel.
 They share trial numbers, and players can change rooms between stages. A trial's history
@@ -195,10 +192,6 @@ Message length (`task/seeds/length/predictive/`):
   the describer was describing. With the target known, the task is mostly predicting whether
   the choice is correct, and which wrong image is chosen when it is not. A model of a listener
   who never learns the target should ignore it. Whether to keep it is Ben's decision.
-- **An open design choice: datasets without time stamps.** See "Only messages sent before the
-  choice" above. As it stands, those datasets are either dropped or shown without current-trial
-  messages. Whether to fall back on another order (such as `message_num`), and how much leakage
-  risk to accept, is Ben's decision.
 - **Not modelled yet.** The `conditions` table is not joined, so feedback, modality, group size
   and population are not in the context. `order_match` datasets ("order" tasks) are not told
   apart from "match" tasks. `simulate` is not implemented (the harness does not use it yet).

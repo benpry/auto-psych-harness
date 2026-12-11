@@ -19,8 +19,10 @@ probability vector over that trial's options.
 - `option_set`: the image ids shown (ids name images; they carry no meaning
   about what the image looks like); the number of options varies across trials;
 - `target`: the image the describer was describing;
-- `messages`: the trial's chat sent before the first choice, in order, each
-  `{"role": "describer" or "matcher", "text": ...}`;
+- `messages`: the trial's chat, in the order it was recorded, each
+  `{"role": "describer" or "matcher", "text": ...}`. Unless the task was built
+  to filter by time stamp, this includes chat sent after the matcher's
+  selection, which can carry feedback about the outcome;
 - `rep_num` (1 = first time through the images), `trial_num` (order in the
   game), `room_num` (some games run several rooms in parallel, sharing trial
   numbers), `game_id`, `player_id` (the matcher);
