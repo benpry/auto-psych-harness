@@ -31,7 +31,7 @@ from scipy.optimize import minimize
 from scipy.stats import norm, rankdata
 
 from auto_psych_harness.data import ModelData
-from auto_psych_harness.errors import ContractViolation
+from auto_psych_harness.errors import ContractViolation, ModelFailure
 
 # The objective at a point where the log-likelihood is not finite.
 NON_FINITE_PENALTY = 1e10
@@ -574,9 +574,134 @@ def assess(train_loglik: float, converged: bool, note: str,
     return True, "", ""
 
 
+class _Coordinates:
+    """Float parameters mapped to [0, 1] across their bounds: linearly, or by log where
+    ``spacing`` says ``"log"`` (``None``: log where a parameter is positive and its bounds span a
+    factor of 10 or more). Only the search moves this way; the model gets the value."""
+
+    def __init__(self, bounds, spacing=None):
+        lo, hi = np.array([b[0] for b in bounds], float), np.array([b[1] for b in bounds], float)
+        default = (lo > 0) & (hi >= 10 * np.where(lo > 0, lo, 1.0))
+        spacing = spacing or [None] * len(bounds)
+        self.log = np.array([d if s is None else s == "log" for d, s in zip(default, spacing)], dtype=bool)
+        if (self.log & (lo <= 0)).any():
+            raise ValueError(f"log spacing needs a positive lower bound; bounds {bounds}, spacing {spacing}")
+        self.lo = np.where(self.log, np.log(np.where(self.log, lo, 1.0)), lo)
+        self.width = np.where(self.log, np.log(np.where(self.log, hi, 1.0)), hi) - self.lo
+
+    def to_x(self, u):
+        z = self.lo + np.asarray(u) * self.width
+        return np.where(self.log, np.exp(z), z)
+
+    def jacobian(self, u):
+        """dx/du, per coordinate."""
+        return self.width * np.where(self.log, self.to_x(u), 1.0)
+
+
+class ScreenedJaxMLEFitter:
+    """Think-aloud's maximum likelihood (``disco_loop/fitting.py`` at commit 62c68ec9b, run with
+    one worker): exact JAX gradients, every combination of integer parameters enumerated, and per
+    combination ``min(max_starts, starts_per_dim * n_float)`` uniform starts in normalized
+    coordinates (log spacing per ``model.search_spacing``) that each take ``screen_iters``
+    L-BFGS-B iterations on a screen of whole groups (``screen_share`` of them, drawn by the
+    seed from the groups in sorted order), the ``polished`` best then run to convergence on all
+    the data. The objective is the negative mean log-likelihood per step. If every start of a
+    model with two or more float parameters ends in the same corner of the box, the fit fails.
+    One draw: the estimate. Converged: the winning polish's L-BFGS-B reported success.
+
+    The model provides ``param_names``, ``param_bounds`` (a list), ``param_types``,
+    ``search_spacing``, ``canonicalize(values)`` and ``objective(train, groups=None)``, whose
+    ``value_and_grad(params)`` gives the summed log-likelihood and its gradient,
+    ``per_trace(params)`` the log-likelihood per trace and ``n_steps`` the steps it averages over
+    (the ``sequential_step`` contract's models)."""
+
+    name = "jax_mle_screened"
+    predictive_draws = 1
+
+    def __init__(self, starts_per_dim: int = 8, max_starts: int = 32, screen_iters: int = 15,
+                 screen_share: float = 0.15, polished: int = 3) -> None:
+        self.starts_per_dim = _positive_int("starts_per_dim", starts_per_dim)
+        self.max_starts = _positive_int("max_starts", max_starts)
+        self.screen_iters = _positive_int("screen_iters", screen_iters)
+        self.polished = _positive_int("polished", polished)
+        if not (isinstance(screen_share, (int, float)) and 0 < float(screen_share) <= 1):
+            raise ValueError(f"screen_share must lie in (0, 1]; got {screen_share!r}")
+        self.screen_share = float(screen_share)
+
+    def screen_groups(self, groups, seed: int) -> list:
+        """The screen: ``screen_share`` of the groups (at least one), drawn by ``seed``."""
+        ordered = sorted(set(np.asarray(groups).tolist()))
+        order = np.random.default_rng(seed).permutation(len(ordered))
+        return [ordered[i] for i in order[:max(1, math.ceil(self.screen_share * len(ordered)))]]
+
+    def fit(self, model: Any, train: ModelData, *, seed: int) -> Fit:
+        import itertools
+
+        _require_jax(self.name)
+        bounds, types = list(model.param_bounds), list(model.param_types)
+        full = model.objective(train)
+        screen = model.objective(train, groups=self.screen_groups(train.groups, seed))
+
+        def value_and_gradient(objective, x, dims):
+            value, grad = objective.value_and_grad(model.canonicalize([float(v) for v in np.atleast_1d(x)]))
+            return -value / objective.n_steps, -np.asarray(grad, float)[list(dims)] / objective.n_steps
+
+        int_dims = [i for i, t in enumerate(types) if t == "int"]
+        cont_dims = [i for i, t in enumerate(types) if t == "float"]
+        combos = list(itertools.product(*[range(int(round(bounds[i][0])), int(round(bounds[i][1])) + 1)
+                                          for i in int_dims]))
+
+        def assemble(combo, cont) -> list[float]:
+            x = np.zeros(len(bounds))
+            x[int_dims], x[cont_dims] = combo, cont
+            return x.tolist()
+
+        coords = _Coordinates([bounds[i] for i in cont_dims], model.search_spacing)
+        unit = [(0.0, 1.0)] * len(cont_dims)
+        rng = np.random.default_rng(seed)
+        candidates = []   # (value, x, success, message)
+        for combo in combos:
+            if not cont_dims:
+                x = assemble(combo, [])
+                candidates.append((value_and_gradient(full, x, [])[0], x, True, ""))
+                continue
+
+            def on(objective):
+                def f(w):
+                    value, grad = value_and_gradient(objective, assemble(combo, coords.to_x(w)), cont_dims)
+                    return value, grad * coords.jacobian(w)
+                return f
+
+            n_starts = min(self.max_starts, self.starts_per_dim * len(cont_dims))
+            screened = [minimize(on(screen), u, jac=True, method="L-BFGS-B", bounds=unit,
+                                 options={"maxiter": self.screen_iters})
+                        for u in rng.uniform(size=(n_starts, len(cont_dims)))]
+            ends = np.array([r.x for r in screened])
+            if len(cont_dims) > 1 and np.ptp(ends, axis=0).max() < 1e-9 and \
+                    np.minimum(ends[0], 1 - ends[0]).max() < 1e-9:
+                corner = dict(zip([model.param_names[i] for i in cont_dims], coords.to_x(ends[0]).tolist()))
+                raise ModelFailure(
+                    f"the fit's screen threw every start to the same corner of the parameter box ({corner}): a "
+                    "gradient that steep is a wall in the likelihood at a bound, not an optimum. Reparametrize the "
+                    "parameter that approaches a limit, e.g. fit its distance from the limit on a log scale")
+            for start in sorted(screened, key=lambda r: r.fun)[:self.polished]:
+                result = minimize(on(full), start.x, jac=True, method="L-BFGS-B", bounds=unit)
+                candidates.append((result.fun, assemble(combo, coords.to_x(result.x)), bool(result.success),
+                                   str(result.message)))
+        _, x, success, message = min(candidates, key=lambda c: c[0])
+        best = model.canonicalize(x)
+        train_ll = math.fsum(full.per_trace(best).tolist())
+        note = "" if success else f"the optimizer did not converge: {message}"
+        return Fit(dict(zip(model.param_names, best)), train_ll, success, note)
+
+    def predict(self, model: Any, params: Mapping[str, float], context: Any, n: int) -> Any:
+        return model.predict(params, context, n)
+
+
 FITTERS = {
     "mle": MLEFitter,
     "jax_mle": JaxMLEFitter,
+    "jax_mle_screened": ScreenedJaxMLEFitter,
     "numpyro_nuts": NumPyroNUTSFitter,
     "torch_mle": TorchMLEFitter,
 }
