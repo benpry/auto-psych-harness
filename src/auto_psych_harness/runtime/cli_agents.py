@@ -6,7 +6,7 @@ All four backends share :class:`CliAgentBackend`:
   kill the CLI and all its subprocesses via ``os.killpg(..., SIGKILL)``.
 - Streams stdout (and stderr) directly to ``<call_dir>/agent.jsonl`` (next to
   ``workspace/``) so partial logs survive timeouts and crashes.
-- Passes the CLI subscription logins only, never an API key, unless ``allow_api_billing=True``
+- Passes the CLI its subscription login only, never an API key, unless ``allow_api_billing=True``
   (:func:`~auto_psych_harness.runtime.sandbox.agent_environment`).
 - Wraps execution in the OS sandbox (:mod:`auto_psych_harness.runtime.sandbox`) when
   ``sandbox=True``, and optionally wraps the agent's shell with the Linux seccomp

@@ -6,6 +6,8 @@ When a CLI reports ``cost_usd`` directly, that reported value is used;
 otherwise the cost is estimated from the run's own ``prices`` (if given) and then
 :data:`MODEL_PRICES`. Unknown models are explicitly flagged with
 ``price_unknown: True`` and ``cost_usd: None`` rather than silently recorded as ``$0``.
+On subscription logins (the default; ``agent.allow_api_billing`` off) nothing is charged, and
+costs and budgets are API-equivalent usage: what the calls would cost on the API.
 
 Budgets fail closed. :func:`require_priced_model` refuses to start a budgeted run
 whose real agent model has no known price or that sets no ``max_call_usd`` (a bound
