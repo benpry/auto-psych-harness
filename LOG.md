@@ -746,3 +746,29 @@ design.md now states the current design only. Background that used to sit there:
 - **Worktrees lack gitignored data, so data-gated tests skip there.** The full suite in a
   worktree skips 18 more tests (Game-of-24 and number-game parity) than in the main checkout.
   Read the skip reasons before comparing counts; a skip looks like a pass.
+## 2026-12-11: RefBank speaker task (utterance embeddings, CLIP option)
+
+- **A contract whose parameters are scalars cannot learn vector quantities; give them to the
+  model as data that no split contains.** A per-image 768-D population mean cannot be a `PARAMS`
+  entry, and held-out contexts never show other games, so the speaker task sets aside hashed
+  reference games, in no split, whose means enter every context. Deriving such statistics from
+  all games (or from the task's own guess at the split) would leak held-out responses.
+- **Share, don't copy, large per-trial objects in history.** Pickle stores an object once however
+  many lists refer to it; building each earlier trial's record and embedding once per context call
+  keeps a context linear in trials instead of quadratic. Test it with `is`, not timing.
+- **The worker's reply byte cap, not `max_dist_elements`, bounds embedding tasks.** It allows 4,096
+  floats per trial, at least 64 MiB and at most 512 MiB, and serializes parameters at their
+  broadcast shape: a 768-D `Normal` fits at most 43,690 trials per reply, a two-component mixture
+  21,831, a three-component one 1,819 (under the 64 MiB floor only). All of RefBank does not fit;
+  a dataset subset does. Compute such limits from the cap function, not by hand: the first draft
+  got two of three wrong.
+- **A seed that can reach another seed's predictions at a bound becomes its duplicate.** A CLIP
+  kernel that includes the target itself converged to the population mean and was rejected as a
+  duplicate; excluding the target and shrinking by reference count made it a distinct model.
+- **Libraries that fetch in background threads can hang a process at exit.** transformers starts a
+  safetensors-conversion download for PyTorch-only checkpoints (openai/clip-vit-*); it hung on
+  this machine. `DISABLE_SAFETENSORS_CONVERSION=1` stops it. `faulthandler.dump_traceback_later`
+  found it in one run.
+- **System libraries behind optional Python packages fail with OSError, not ImportError.**
+  cairosvg raises OSError when libcairo is off the loader path (uv's Python does not search
+  /opt/homebrew/lib); skip on both in tests and document `DYLD_FALLBACK_LIBRARY_PATH`.

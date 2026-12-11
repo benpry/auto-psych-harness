@@ -24,6 +24,14 @@ torch = [
 parquet = [
     "pyarrow>=15",
 ]
+# The RefBank speaker task's preprocessing (examples/refbank/data_gen/embed_speaker.py) only
+refbank-embeddings = [
+    "torch>=2.2",
+    "sentence-transformers>=3.0",
+    "transformers>=4.40",
+    "pillow>=10",
+    "cairosvg>=2.7",
+]
 
 [project.scripts]
 auto-psych-harness = "auto_psych_harness.cli:main"

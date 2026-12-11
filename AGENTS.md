@@ -15,8 +15,8 @@ are the RefBank developers. Read `docs/design.md` before changing an interface.
   `docs/design.md` if an interface changes) in the same change.
 - Plots use plotnine. CLIs use tyro. Paths in scripts and tests are relative to the project root via
   pyprojroot (`here(...)`); paths inside a run config resolve against the config file.
-- Python 3.12, managed with uv: `uv sync`. Run the fast suite, `uv run pytest -m "not slow"` (675
-  tests, about 20 s), after every change, and the whole suite, `uv run pytest` (259 more tests, about
+- Python 3.12, managed with uv: `uv sync`. Run the fast suite, `uv run pytest -m "not slow"` (716
+  tests, about 20 s), after every change, and the whole suite, `uv run pytest` (264 more tests, about
   40 min), before committing a change to the worker, loop, sandbox, CLI or fitters, and before a
   merge. Mark any new test that spawns a process (a model worker, the sandbox, a CLI, git), runs the
   loop or runs MCMC `@pytest.mark.slow`.
@@ -42,8 +42,10 @@ are the RefBank developers. Read `docs/design.md` before changing an interface.
   `zoo.py`, `ledger.py`, `records.py`, `attribution.py`, `prompts/`, `cli.py`, and `runtime/`
   (sandbox, CLI agents, limits, spend, provenance).
 - `examples/toy_binary/`: the toy task, also the end-to-end test fixture.
-- `examples/refbank/`: RefBank listener choice and message length from a local Redivis export,
-  with a synthetic fixture in the real schema; its README is for outside users.
+- `examples/refbank/`: RefBank listener choice, message length and the speaker task (utterance
+  embeddings, optional CLIP image embeddings; embeddings cached by `data_gen/embed_speaker.py`)
+  from a local Redivis export, with synthetic fixtures in the real schema; its README is for
+  outside users.
 - `examples/number_game/`: a reference port of auto-psych's number game (seeds checked against the
   PyMC originals); its real data are git-ignored, and a synthetic fixture runs in tests.
 - `examples/game_of_24/`: think-aloud's Game of 24 (`sequential_step`); real data stay out of git (its README).

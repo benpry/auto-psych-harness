@@ -286,7 +286,9 @@ far smaller than its elements, so no useful lower bound exists.
 repeats break their scores. In the `refbank_embeddings` fixture 65% of trials repeat an earlier
 message exactly; a model that predicts a repeat pins its sigma at `min_scale`, and at real
 embedding dimensionality each repeat would score about 1,000 nats, which dominates the ranking.
-Not fixed yet.
+Not fixed yet. The RefBank speaker task (below) keeps `min_scale` as a fixed floor in its configs
+(0.01 at 768 dimensions, where a copied repeat can gain up to about 2,800 nats) and reports the
+exact-repeat rate (`refbank_speaker_data.exact_repeat_rate`; 0.31 on its fixture).
 
 The `sequential_step` contract (`contracts/sequential_step.py`; fitted by `jax_mle_screened`)
 is think-aloud's `step_prob` contract for sequential tasks, where a trial is one step of a trace.
@@ -679,5 +681,21 @@ the selection, which can reveal the outcome, is included. With `filter_by_time_s
 shows only the messages time-stamped before its first selection, and a missing time stamp fails
 closed (no fallback). `refbank_message_length` predicts the describer's word count per trial
 (`negative_binomial`) without the current trial's messages or choices.
+`refbank_speaker` (`task/refbank_speaker_task.py`, `task/refbank_speaker_data.py`) is the main
+modelling task: it predicts the embedding of the describer's utterance (all their messages of the
+trial, joined) per speaker trial (`torch_distribution`), from the current trial's target, options,
+repetition and describer and the game's earlier trials (all messages, choices, correctness and
+utterance embeddings, the embeddings taken only from the revealed `history`). Embeddings are
+computed once by `data_gen/embed_speaker.py` (sentence-transformers, default all-mpnet-base-v2;
+the `refbank-embeddings` extra) and cached as npz in the data folder; the task never runs a model.
+A hashed fifth of games are reference games, in no split, whose utterances give per-image
+population means: scalar `PARAMS` cannot learn a 768-D mean, and held-out contexts never show
+other games. This set-aside is a design addition awaiting Ben's sign-off; the alternative is means
+from the visible split's games only, which needs the task or the harness to know the split. The
+utterance includes describer messages marked irrelevant and those sent after the choice, also
+pending Ben's decision. The CLIP option adds image embeddings (default `openai/clip-vit-base-patch32`) keyed
+by image id. A `datasets` subset keeps replies under the element and byte caps: all of RefBank at
+768 dimensions exceeds the worker's 512 MiB reply cap, so the real-data task files model
+`hawkins2020_characterizing` (README, "Speaker task: size").
 `tests/tasks/refbank_mini` is an older synthetic stand-in. `tests/tasks/refbank_embeddings` is
 a Hawkins-2020-style utterance-embedding stand-in for the `torch_distribution` contract.

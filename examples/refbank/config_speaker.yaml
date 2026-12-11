@@ -1,0 +1,27 @@
+# The RefBank speaker task on your own export in task/data/, with utterance
+# embeddings cached by data_gen/embed_speaker.py (README, "Speaker task"). The task
+# file models hawkins2020_characterizing only. As written it runs the seeds only,
+# with a stub agent that proposes nothing, so `check` and `run` cost nothing.
+schema_version: 1
+label: exploratory
+run_dir: runs/speaker
+task: task/task_speaker.py
+# min_scale: a fixed floor on every Normal scale, about a quarter of the spread of
+# one dimension of a 768-D unit vector (1/sqrt(768) = 0.036).
+# max_dist_elements: hawkins2020_characterizing has 12,376 trials; with a fifth of
+# its games kept for reference means and 60% of the rest visible, about 5,900
+# visible trials. One 768-D Normal spans 768 elements per trial (4.6 million in
+# all, over the 2^22 default) and a two-component mixture 1,538 (9.1 million).
+# 12 million allows that with room, at about 0.5 GB peak (README, "Speaker task").
+contract: {name: torch_distribution, is_discrete: false, min_scale: 0.01, max_dist_elements: 12000000}
+fitter: {name: torch_mle, n_starts: 2}
+agent: {backend: stub}
+# For a real search, replace the agent line with a real backend and a budget, and
+# run on Linux (macOS cannot cut a real agent's network; see docs/design.md):
+# agent: {backend: claude_code, model: claude-sonnet-4-5, timeout_s: 1800}
+# budget_usd: 20.0
+# max_call_usd: 2.0
+rounds: 3
+slots: 3
+split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
+duplicate_tolerance: 0.001
