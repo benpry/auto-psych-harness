@@ -606,3 +606,47 @@ design.md now states the current design only. Background that used to sit there:
   in a fresh interpreter, and register plug-ins where they are looked up, not at import.
 - **Split a test that covers two platforms rather than skipping it.** A skip marker on the whole
   test would have dropped its bwrap half on Linux, the reference platform.
+
+## 2026-12-10: RefBank example (examples/refbank)
+
+- **When a codebook and the code that writes the data disagree, trust the writer.** RefBank's
+  codebook differs from the tables `refbank-import` uploads (`validate.R`, `merge_and_export.Rmd`)
+  in five column names as well as the choices table's name (`rep_num`/`round_num`,
+  `option_set`/`image_options`, `target`/`target_image`, `choice_id`/`selected_image`,
+  `message_number`/`message_num`). Accept both, map them to one vocabulary, and raise an error
+  when a table holds both.
+- **A run config cannot pass options to a task, so each data source gets its own thin task file.**
+  `task.py` (the user's data) and `task_fixture.py` (synthetic) each import the shared class from
+  a sibling module. Sibling modules are copied as task code; a module in a subdirectory would not be.
+- **Read task-directory files lazily.** Workers import the task code but cannot read the task
+  directory, so `description_*.md` and `lenses_*.md` are read in methods, never at import.
+- **Read exported CSVs as strings.** Ids that look numeric would otherwise stop matching the
+  `;`-split option strings, or turn into floats when a column has gaps.
+- **Build game histories once per call, not with a filter per row.** Group the history by game,
+  then slice each row's prefix with `searchsorted`. A filter per row is O(N^2), and the context is
+  rebuilt at every held-out step.
+- **Pure-Python seeds can cache features by context identity.** Fitters call `predict` many times
+  on one context object. A one-slot cache holding the object (so its id cannot be reused) keeps
+  `mle` fits on 33k trials to a few seconds.
+
+## 2026-12-10: RefBank review fixes
+
+- **Find the key that makes a row unique in the writer's validation, not in the column names.**
+  `validate.R` makes trials unique by (game_id, room_num, trial_num). Grouping history by
+  `trial_num` silently merged parallel rooms: one room's choices got attached to the other
+  room's target. Key records on `trial_id`, and test against the raw tables with a fixture that
+  has the case.
+- **Anything time-stamped after the response is outcome information.** Chat after a choice
+  ("no, the other one") gives the answer away. The current trial gets only messages strictly
+  before its earliest selection; later ones reach later trials only. When timing is missing,
+  fail closed with an explicit opt-out, because the schema allows missing values.
+- **Static per-trial records keep trials that have no response row in the history.** Build the
+  records once in `load_data` and fill in kept choices from `history` alone, so dropped trials
+  stay visible with an unknown outcome, and no response can come from anywhere but `history`.
+- **Say exactly what a filter does to a statistic.** Dropping `unk`, which is always wrong,
+  removes only errors; in a dataset that recorded no wrong images, every kept choice is correct.
+- **Check a fail-closed default against the real data's coverage before shipping it.** Several
+  RefBank datasets have no time stamps, so the default refuses the whole export. Say so where
+  users read about the default, with each option's cost, rather than calling it a rare case.
+- **A join that drops unmatched rows hides export mismatches.** Count the orphans and raise,
+  like the loader's other consistency checks.

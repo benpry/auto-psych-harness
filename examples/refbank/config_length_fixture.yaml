@@ -1,0 +1,13 @@
+# The RefBank message-length task on the synthetic fixture (task/fixture/, no real
+# data). Seeds only: the stub agent proposes nothing. No agent is called.
+schema_version: 1
+label: exploratory
+run_dir: runs/length_fixture
+task: task/task_length_fixture.py
+contract: predictive
+fitter: {name: mle, n_starts: 4}
+agent: {backend: stub}
+rounds: 1
+slots: 1
+split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
+duplicate_tolerance: 0.001

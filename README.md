@@ -53,6 +53,8 @@ your script starts processes of its own, or if it may be imported.
 
 Write a `task.py` that defines `TASK` (see `src/auto_psych_harness/task.py`), a `description.md`,
 seed models under `seeds/<contract>/`, and a `config.yaml`. Copy `examples/toy_binary/` to start.
+`examples/refbank/` is a real-data example: a loader of a local RefBank export, listener-choice and
+message-length tasks, and a synthetic fixture (see its README).
 
 - Modules beside `task.py` (a family named `module:attribute`, helpers) import by name. Model
   workers and agents never see the task directory; they get a copy of the task code: `task.py`,

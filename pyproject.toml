@@ -21,6 +21,9 @@ jax = [
 torch = [
     "torch>=2.2",
 ]
+parquet = [
+    "pyarrow>=15",
+]
 
 [project.scripts]
 auto-psych-harness = "auto_psych_harness.cli:main"
@@ -35,6 +38,7 @@ dev = [
     "jax>=0.4.30",
     "numpyro>=0.15",
     "torch>=2.2",
+    "pyarrow>=15",
 ]
 
 [tool.pytest.ini_options]

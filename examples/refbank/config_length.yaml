@@ -1,0 +1,19 @@
+# The RefBank message-length task on your own export of the RefBank tables, in task/data/
+# (see README.md). As written it runs the seeds only, with a stub agent that
+# proposes nothing, so `check` and `run` work on any machine without API spend.
+schema_version: 1
+label: exploratory
+run_dir: runs/length
+task: task/task_length.py
+contract: predictive
+fitter: {name: mle, n_starts: 4}
+agent: {backend: stub}
+# For a real search, replace the agent line with a real backend and a budget, and
+# run on Linux (macOS cannot cut a real agent's network; see docs/design.md):
+# agent: {backend: claude_code, model: claude-sonnet-4-5, timeout_s: 1800}
+# budget_usd: 20.0
+# max_call_usd: 2.0
+rounds: 3
+slots: 3
+split: {visible: 0.6, hidden: 0.2, lockbox: 0.2, seed: 1, lockbox_seed: 0}
+duplicate_tolerance: 0.001
