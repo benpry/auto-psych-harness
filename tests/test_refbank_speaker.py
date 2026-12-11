@@ -409,11 +409,14 @@ def test_the_clip_option_adds_image_embeddings_and_reference_means_keyed_by_imag
     img = sd.read_cache(sd.cache_path(SPEAKER_FIXTURE, "images", FIXTURE_IMAGE_MODEL))
     cached = dict(zip(img["keys"].tolist(), img["embeddings"].astype(np.float64)))
     shown = {i for s in ctx["option_set"] for i in s} | set(ctx["target"])
-    assert set(ctx["image_embeddings"]) == shown & set(cached)
+    data = task._data
+    # the images shown, and the reference images (so a model can compare the target with them)
+    assert set(ctx["image_embeddings"]) == (shown | set(data.reference_means)) & set(cached)
     assert "img_12" in shown and "img_12" not in ctx["image_embeddings"]
+    few = model_data(task, df[df["game_id"] == df["game_id"].iloc[0]]).context
+    assert set(few["reference_means"]) <= set(few["image_embeddings"])
     for k, v in ctx["image_embeddings"].items():
         np.testing.assert_array_equal(v, cached[k])
-    data = task._data
     assert set(ctx["reference_means"]) == set(data.reference_means) & set(cached)
     for k, v in ctx["reference_means"].items():
         np.testing.assert_array_equal(v, data.reference_means[k])
@@ -552,3 +555,51 @@ def test_the_real_encoders_give_unit_vectors_of_the_documented_sizes(tmp_path):
     images = cli.clip_encoder(cli.Args().clip_model)([tmp_path / "a.png", tmp_path / "b.svg"])
     assert images.shape == (2, 512)
     np.testing.assert_allclose(np.linalg.norm(images, axis=1), 1.0, rtol=1e-4)
+
+
+# --- seeds and configs ---------------------------------------------------------------------------------
+
+SPEAKER_CONFIGS = ("config_speaker.yaml", "config_speaker_clip.yaml", "config_speaker_fixture.yaml",
+                   "config_speaker_clip_fixture.yaml")
+
+
+@pytest.mark.parametrize("clip", [False, True])
+def test_the_speaker_seeds_pass_the_torch_distribution_contract(clip):
+    pytest.importorskip("torch")
+    from auto_psych_harness.config import load_config
+    from auto_psych_harness.contracts import get_contract
+    from auto_psych_harness.families import get_family
+    from auto_psych_harness.task import model_data
+    task = speaker_task(clip)
+    data = model_data(task, task.load_data())
+    seeds = task.seed_models("torch_distribution")
+    want = {"population_mean", "repeat_or_population"} | ({"clip_kernel"} if clip else set())
+    assert set(seeds) == want
+    options = load_config(REFBANK / ("config_speaker_clip_fixture.yaml" if clip else "config_speaker_fixture.yaml"))
+    contract = get_contract("torch_distribution", **{k: v for k, v in options.contract_options.items()})
+    for path in seeds.values():
+        contract.validate(path, data, get_family(task.family))
+    assert task.seed_models("predictive") == {}
+
+
+@pytest.mark.parametrize("name", SPEAKER_CONFIGS)
+def test_the_speaker_configs_fix_a_minimum_scale_and_use_the_torch_fitter(name):
+    from auto_psych_harness.config import load_config
+    cfg = load_config(REFBANK / name)
+    assert cfg.contract == "torch_distribution"
+    assert cfg.contract_options["is_discrete"] is False and cfg.contract_options["min_scale"] == 0.01
+    assert cfg.fitter.name == "torch_mle"
+    assert cfg.task.name == ("task_speaker" + ("_clip" if "clip" in name else "")
+                             + ("_fixture" if "fixture" in name else "") + ".py")
+
+
+@pytest.mark.parametrize("name", ["config_speaker.yaml", "config_speaker_clip.yaml"])
+def test_the_real_data_configs_raise_the_element_cap_for_the_default_subset(name):
+    """hawkins2020_characterizing has 12,376 trials (RefBank paper, Table 2);
+    with a fifth of games kept for reference means and 60% of the rest
+    visible, about 5,900 visible trials at 768 dimensions, and a two-component
+    mixture spans 2 x 768 + 2 elements per trial."""
+    from auto_psych_harness.config import load_config
+    cap = load_config(REFBANK / name).contract_options["max_dist_elements"]
+    visible = 12_376 * 0.8 * 0.6
+    assert cap >= 1.1 * visible * (2 * 768 + 2)
