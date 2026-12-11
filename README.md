@@ -44,6 +44,11 @@ two seed models, and stub proposals: the true model (admitted), a duplicate of a
 model (both rejected). `config_critic.yaml` runs it with the critic on and a stub critic
 (`critic_stats/`) whose statistics show that the seeds ignore the feature `z`.
 
+**Reference ports.** `examples/number_game/` ports auto-psych's number game: three literature
+seeds checked against the PyMC originals (pointwise likelihood and held-out score), fitted with
+`numpyro_nuts`. Its participant data are not in the repository; its README says where to get them
+and how to run it on its synthetic fixture.
+
 **Calling `run()` from a script.** Model workers are fresh interpreters started as
 `python -m auto_psych_harness.worker`, not `multiprocessing` children, so they never re-import
 your script: it works without an `if __name__ == "__main__":` guard. Keep the guard anyway if

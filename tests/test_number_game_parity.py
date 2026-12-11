@@ -6,7 +6,10 @@ Two layers (``examples/number_game/README.md``, "Parity"):
    trial equals the PyMC model's to 1e-8.
 2. **Held-out score.** Each seed's summed held-out log posterior predictive on the harness's
    hidden split, fitted by the harness (``numpyro_nuts``, model workers), agrees with the source's
-   (PyMC NUTS on the same visible trials) within three combined Monte Carlo standard errors.
+   (PyMC NUTS on the same visible trials, all 4,000 draws) within three combined Monte Carlo
+   standard errors. The harness scores with 200 draws, so its SE dominates (about 9 nats for the
+   45-parameter seed). The source's score from 200 of its draws, thinned as the harness thins, is
+   reported beside it (``layer2_report.json``).
 
 The source side is computed by ``examples/number_game/parity/source_reference.py``, run with the
 auto-psych checkout's own environment; it writes ``examples/number_game/data/parity/``. These tests
@@ -111,10 +114,12 @@ def test_layer_2_heldout_scores_match_the_pymc_seeds(real, tmp_path):
                                            np.ones(len(hidden), int), {}) for d in draws])
         lpd = float(np.sum(logsumexp(loglik, axis=0) - math.log(len(draws))))
         assert lpd == pytest.approx(fit.score, abs=1e-6), "the worker's score differs from the draws' score"
+        assert ref["predictive_draws"] == len(draws)
         se = math.hypot(mcse_of_lpd(loglik, n_chains), ref["mcse"])
-        report[seed] = {"harness": fit.score, "harness_mcse": mcse_of_lpd(loglik, n_chains),
+        report[seed] = {"harness": fit.score, "harness_mcse": mcse_of_lpd(loglik, n_chains), "draws": len(draws),
                         "source": ref["heldout_lpd"], "source_mcse": ref["mcse"],
                         "difference": fit.score - ref["heldout_lpd"], "combined_se": se,
+                        "source_same_draws": ref["heldout_lpd_thinned"], "source_same_draws_mcse": ref["mcse_thinned"],
                         "n_hidden_trials": len(hidden)}
         print(seed, json.dumps(report[seed]))
     (PARITY / "layer2_report.json").write_text(json.dumps(report, indent=2))

@@ -583,3 +583,27 @@ design.md now states the current design only. Background that used to sit there:
   Lowering it shows one layer enforces it; raising it shows no layer still applies the old constant.
 - **Limits on one path stack.** The worker's byte cap on a reply buffer still binds after the element
   cap is raised; document every ceiling on the path together.
+
+## 2026-12-10: number game reference port
+
+- **A JAX model's precision is set by its caller, not by the model.** `jnp` code runs in float32
+  unless the call is under `jax.enable_x64()`. The fitters fitted under x64 but predicted
+  without it, so P(yes) = 1 − 1e-9 became 1 and a "no" scored −inf. Every path that evaluates
+  model code for a score (fit, predict, check) must set the precision itself.
+- **Match a fixed-prior fitter by reparameterising, not by changing the fitter.** With uniform
+  priors over `PARAMS`, a parameter that is a prior quantile (pushed through the inverse CDF)
+  has exactly the source's prior. Use the tail where floats are dense for the direction the
+  data push: an upper-tail quantile for a scale that grows (the near-1 end of (0, 1) is coarse).
+- **Merge hypotheses the data cannot tell apart, with their summed prior.** Two concepts that
+  are the same set leave only their summed weight identified; one concept with the sum's prior
+  (Gamma(2) + Gamma(2) = Gamma(4)) predicts the same and drops a direction that mixes slowly.
+- **Estimate the Monte Carlo SE on both sides before calling a parity gap a bug.** A held-out
+  score from 200 posterior draws had an SE of about 9 nats for a 45-parameter model on 61k trials
+  (0.2 for 1–2 parameters); a 13.5-nat gap to a 4,000-draw reference looked systematic but was
+  1.5 SE. A suspected O(1/S) bias of log mean_s p was not the cause: the reference's own
+  200-draw estimate was higher than its 4,000-draw one, not lower.
+- **Pointwise log-likelihoods are participant data.** log p versus log(1 − p) reveals each
+  binary response, so parity references derived from real trials go in the git-ignored data
+  directory, never in the repo.
+- **Store a parity reference with the hash of the data it came from, and the split it used,** so
+  a test against stale or mismatched references fails rather than passing by accident.
