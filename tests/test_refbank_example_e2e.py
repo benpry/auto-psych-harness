@@ -15,7 +15,7 @@ from auto_psych_harness.records import read_json
 pytestmark = pytest.mark.slow  # runs sandboxed model workers and the loop
 
 REFBANK = here("examples/refbank")
-SEEDS = {"seed__chance", "seed__accuracy_by_rep", "seed__lexical_entrainment"}
+SEEDS = {"seed__chance", "seed__lexical_entrainment"}
 
 
 def test_check_passes_on_the_fixture_config(capsys):

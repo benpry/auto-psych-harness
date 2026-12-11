@@ -675,10 +675,11 @@ game's earlier trials in every room: a trial is unique by (game_id, room_num, tr
 parallel rooms share trial numbers. `refbank_listener` predicts the index of `choice_id` in
 `option_set` (`categorical_varying`, one row per listener choice; `choice_id` and `correct` are
 response-derived). `timed_out` and `unk` choices and excluded trials are dropped in
-`load_data`; their trials stay in later history, with the choice unknown. The current trial
-shows only the messages time-stamped before its first selection, because later chat can reveal
-the outcome. Missing time stamps fail closed unless the task opts into
-`untimed_messages="omit"`. `refbank_message_length` predicts the describer's word count per trial
+`load_data`; their trials stay in later history, with the choice unknown. By default the current
+trial shows all its messages in `message_num` order and no time stamp is read, so chat after
+the selection, which can reveal the outcome, is included. With `filter_by_time_stamp=True` it
+shows only the messages time-stamped before its first selection, and a missing time stamp fails
+closed (no fallback). `refbank_message_length` predicts the describer's word count per trial
 (`negative_binomial`) without the current trial's messages or choices.
 `refbank_speaker` (`task/refbank_speaker_task.py`, `task/refbank_speaker_data.py`) is the main
 modelling task: it predicts the embedding of the describer's utterance (all their messages of the
