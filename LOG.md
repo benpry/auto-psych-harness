@@ -583,3 +583,32 @@ design.md now states the current design only. Background that used to sit there:
   Lowering it shows one layer enforces it; raising it shows no layer still applies the old constant.
 - **Limits on one path stack.** The worker's byte cap on a reply buffer still binds after the element
   cap is raised; document every ceiling on the path together.
+
+## 2026-12-10: Game of 24 port and the sequential_step contract
+
+- **A likelihood that only scores the observed action cannot run on held-out data under the
+  invariant.** Fit on observed steps (visible responses may reach the model), but predict every
+  step, visible and held out, as a full distribution over the task's candidates and let the
+  family check it sums to 1 and score it. The candidate distribution reproduced the observed-step
+  scores to 1e-15, so nothing was lost by the stricter route.
+- **When a scoring rule depends on the observed action beyond its index, carry that in the
+  response, never in the context.** Think-aloud's lapse denominator depends on the action (its
+  goal's subgoal count, its legality, the participant's stated results); the response is
+  `(index, n_lapse)`, so the harness scores it and no context reveals it.
+- **Filter state can be recomputed from the context's earlier steps instead of living in the
+  worker.** A padded History of each trace's known steps gives the state before any step, for
+  visible and held-out trials alike; padding needs an explicit real-step mask, since padded steps
+  collide with real ones in scatters.
+- **Frozen code meets inputs its source never gave it.** Think-aloud built candidate lists only for
+  simulated traces; people's subgoals hold fractions, which its decomposition cannot take. Run a
+  port over all the real data before trusting it, and record each guard added.
+- **Optimizer parity holds only to the objective's last bits.** The same objective computed with a
+  different reduction layout or jax/scipy version differs by ulps, and L-BFGS-B stops anywhere
+  within its tolerance, so on flat ridges fitted parameters differ in the sixth digit (held-out
+  score: 0.013 nats of 74,000). Compare fits by objective value and relative held-out score, and
+  pin the source's environment to show the residual is the environment.
+- **A synthetic fixture from a nested model makes its nest duplicates.** Data simulated from
+  best_first made plan_until_habit fit to it within the duplicate tolerance; simulate from the
+  richest model and long enough traces that the seeds stay distinguishable.
+- **Do not name a task module `task`.** Two task files sharing code must import it from a
+  uniquely named module; `import task` would collide across tasks in one process.
