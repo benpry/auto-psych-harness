@@ -263,6 +263,16 @@ def test_a_codex_run_on_an_api_key_login_is_refused_before_it_starts(tmp_path, m
     assert (codex_home / "auth.json").exists()
 
 
+def test_a_codex_run_whose_extra_args_override_the_chatgpt_login_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))  # no auth.json
+    cfg = _real_agent_cfg(tmp_path, allow_agent_network_on_macos=True)
+    agent = replace(cfg.agent, backend="codex", model="gpt-5",
+                    options={"extra_args": ["-c", 'forced_login_method="api"']})
+    with pytest.raises(ValueError, match="extra_args"):
+        Run(replace(cfg, agent=agent), backend=None)
+    assert not cfg.run_dir.exists()
+
+
 def test_an_opencode_run_without_the_api_billing_opt_in_is_refused_before_it_starts(tmp_path):
     cfg = _real_agent_cfg(tmp_path, allow_agent_network_on_macos=True)
     cfg = replace(cfg, agent=replace(cfg.agent, backend="opencode"))

@@ -248,6 +248,27 @@ def test_the_codex_login_checked_is_the_default_one_without_codex_home(tmp_path)
         sandbox.api_billing_policy("codex", allow_api_billing=False, env={"HOME": str(user_home)})
 
 
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["-c", 'forced_login_method="api"'],
+        ["--config", "forced_login_method=api"],
+        ["--config=forced_login_method=api"],
+        ["-c", "model_provider=paid"],
+        ["-c", 'model_providers.paid.base_url="https://proxy"'],
+    ],
+)
+def test_codex_extra_args_that_change_its_login_or_provider_are_refused_without_the_opt_in(tmp_path, extra_args):
+    """``extra_args`` follow the harness's ``-c forced_login_method="chatgpt"``, so they could
+    override it or route codex to another provider."""
+    env = {"CODEX_HOME": str(tmp_path)}
+    with pytest.raises(ValueError, match=r"extra_args.*allow_api_billing"):
+        sandbox.api_billing_policy("codex", allow_api_billing=False, env=env, extra_args=extra_args)
+    sandbox.api_billing_policy("codex", allow_api_billing=True, env=env, extra_args=extra_args)
+    sandbox.api_billing_policy("codex", allow_api_billing=False, env=env,
+                               extra_args=["-c", 'model_reasoning_effort="high"'])
+
+
 def test_opencode_is_refused_without_the_api_billing_opt_in():
     """opencode keeps API keys and subscription logins in one credential store the harness
     cannot filter, so a subscription-only run cannot use it."""
