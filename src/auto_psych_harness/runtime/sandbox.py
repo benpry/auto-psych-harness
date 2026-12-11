@@ -167,31 +167,22 @@ AGENT_ENV_PREFIXES = ("LC_", "XDG_")
 
 # Backend-specific variables, by exact name only: a host app's own session variables (Claude
 # Code sets ``CLAUDE_CODE_*`` for itself) must not reach a nested agent. Each list holds the
-# CLI's login (API key or token) and the variables the harness itself sets for that CLI
-# (``CliAgentBackend._prepare_env``); ``CODEX_HOME`` says where codex keeps its login.
+# CLI's subscription login, if it has one in a variable (``CLAUDE_CODE_OAUTH_TOKEN``, from
+# ``claude setup-token``), and the variables the harness itself sets for that CLI
+# (``CliAgentBackend._prepare_env``); ``CODEX_HOME`` says where codex keeps its login. No API
+# key, paid-provider switch or proxy URL is listed: agents use subscription logins only.
 BACKEND_ENV: dict[str, frozenset[str]] = {
     "claude_code": frozenset(
         {
             "CLAUDE_CODE_OAUTH_TOKEN",
-            "ANTHROPIC_API_KEY",
             "DISABLE_AUTOUPDATER",
             "CLAUDE_CODE_SHELL",
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
         }
     ),
-    "codex": frozenset({"OPENAI_API_KEY", "CODEX_HOME"}),
-    "agy": frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "AGY_API_KEY"}),
-    "opencode": frozenset(
-        {
-            "GOOGLE_API_KEY",
-            "GEMINI_API_KEY",
-            "GOOGLE_GENERATIVE_AI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "OPENAI_API_KEY",
-            "OPENROUTER_API_KEY",
-            "OPENCODE_PERMISSION",
-        }
-    ),
+    "codex": frozenset({"CODEX_HOME"}),
+    "agy": frozenset(),
+    "opencode": frozenset({"OPENCODE_PERMISSION"}),
 }
 
 
@@ -364,8 +355,8 @@ def _credential_links(
     """``(host path, path inside the sandbox)`` for the files a CLI's subscription login
     needs, and only those (``docs/sandbox.md``). Missing host paths are left out.
 
-    - ``claude_code``: nothing when ``CLAUDE_CODE_OAUTH_TOKEN`` or ``ANTHROPIC_API_KEY`` is
-      set; else the login keychain directory (macOS) or ``~/.claude/.credentials.json``.
+    - ``claude_code``: nothing when ``CLAUDE_CODE_OAUTH_TOKEN`` is set; else the login
+      keychain directory (macOS) or ``~/.claude/.credentials.json``.
     - ``codex``: ``$CODEX_HOME/auth.json`` (default ``~/.codex``), at ``~/.codex/auth.json``.
     - ``agy``: the login keychain directory (macOS only).
     - ``opencode``: ``~/.local/share/opencode/auth.json``, under the agent's ``XDG_DATA_HOME``.
@@ -373,7 +364,7 @@ def _credential_links(
     links: list[tuple[Path, Path]] = []
     keychains = Path("Library") / "Keychains"
     if backend == "claude_code":
-        if not (env.get("CLAUDE_CODE_OAUTH_TOKEN") or env.get("ANTHROPIC_API_KEY")):
+        if not env.get("CLAUDE_CODE_OAUTH_TOKEN"):
             rel = keychains if platform == "darwin" else Path(".claude") / ".credentials.json"
             links.append((user_home / rel, sandbox_home / rel))
     elif backend == "agy" and platform == "darwin":
