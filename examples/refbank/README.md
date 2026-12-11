@@ -125,7 +125,7 @@ The time-stamp filter is opt-in: `ListenerTask(..., filter_by_time_stamp=True)` 
 `task/task.py`. It keeps only the messages whose `time_stamp` is earlier than every selection
 of the trial, so messages sent after the selection are excluded; they still appear in later
 trials' history. The filter needs the `time_stamp` columns. If a kept trial has a message or a
-selection without a time stamp, the loader stops and names the trials. There is no fallback.
+selection without a numeric time stamp, the loader stops and names the trials. There is no fallback.
 `validate.R` allows missing time stamps, and several datasets lack them, so with the filter on
 you must drop these datasets from your export:
 - `hawkins2023_frompartners`: every time stamp is missing;

@@ -159,12 +159,12 @@ def _trials(data_dir: Path) -> pd.DataFrame:
 def _messages(data_dir: Path, timed: bool = False) -> pd.DataFrame:
     """The messages with text, in ``message_num`` order within each trial.
     With ``timed``, ``time_stamp`` is required and read as floats (NaN when
-    missing); otherwise it is not read."""
+    missing or non-numeric); otherwise it is not read."""
     messages = read_table(data_dir, "messages", ("time_stamp",) if timed else ())
     messages["trial_id"] = messages["trial_id"].astype(str)
     messages = messages.dropna(subset=["text"]).assign(message_num=lambda m: m["message_num"].astype(float))
     if timed:
-        messages["time_stamp"] = messages["time_stamp"].astype(float)
+        messages["time_stamp"] = pd.to_numeric(messages["time_stamp"], errors="coerce")
     return messages.sort_values(["trial_id", "message_num"], kind="stable")
 
 
@@ -190,7 +190,8 @@ def load_listener_data(data_dir: Path, filter_by_time_stamp: bool = False
     selection of the trial, ``timed_out`` and ``unk`` ones included); later
     chat then reaches only later trials, through the records. The filter
     needs the ``time_stamp`` columns, and a missing message or selection time
-    stamp on a kept trial raises :class:`RefBankDataError`.
+    stamp (missing or non-numeric) on a kept trial raises
+    :class:`RefBankDataError`.
 
     **Records**: per game, every trial (all rooms; excluded ones and ones
     whose choices were all dropped included) sorted by trial number and room,
@@ -257,15 +258,15 @@ def load_listener_data(data_dir: Path, filter_by_time_stamp: bool = False
 def _before_first_choice(messages: pd.DataFrame, selections: pd.DataFrame, kept: set[str]) -> pd.DataFrame:
     """The messages with a strictly earlier ``time_stamp`` than every selection
     of their trial; raises if a kept trial has a message or a selection
-    without one."""
-    first_choice = selections["time_stamp"].astype(float).groupby(selections["trial_id"]).agg(
+    without one (missing or non-numeric)."""
+    first_choice = pd.to_numeric(selections["time_stamp"], errors="coerce").groupby(selections["trial_id"]).agg(
         lambda t: t.min() if t.notna().all() else np.nan)
     before = messages["trial_id"].map(first_choice)
     untimed = messages["time_stamp"].isna() | before.isna()
     untimed_trials = set(messages.loc[untimed, "trial_id"]) & kept
     if untimed_trials:
         raise RefBankDataError(
-            f"{len(untimed_trials)} trial(s) have a message or choice without a time_stamp, e.g. trial_id "
+            f"{len(untimed_trials)} trial(s) have a message or choice without a numeric time_stamp, e.g. trial_id "
             f"{sorted(untimed_trials)[:5]}, so it is unknown which messages came before the choice. Drop those "
             f"trials, or build the task without filter_by_time_stamp to show all of each trial's messages")
     return messages[messages["time_stamp"] < before]
