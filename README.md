@@ -38,7 +38,7 @@ uv sync
 uv run auto-psych-harness check --config examples/toy_binary/config.yaml    # sandbox, task, splits, seeds; writes nothing
 uv run auto-psych-harness run --config examples/toy_binary/config.yaml      # writes examples/toy_binary/runs/toy
 uv run auto-psych-harness status --config examples/toy_binary/config.yaml   # or report, for a Markdown summary
-uv run pytest -m "not slow"   # the fast suite: 673 tests in about 20 s
+uv run pytest -m "not slow"   # the fast suite: 674 tests in about 20 s
 uv run pytest                 # everything: 259 more tests, about 40 min (model workers, the sandbox, the CLI, the loop and MCMC)
 ```
 

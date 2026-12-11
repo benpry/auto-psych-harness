@@ -166,12 +166,8 @@ unless you opt in (`allow_agent_network_on_macos`).
 The seeds cite their sources in their docstrings. Listener choice (`task/seeds/listener/predictive/`):
 
 - `chance`: uniform over the options. No parameters.
-- `accuracy_by_rep`: the target's log-odds grow linearly in `log(rep_num)`, and the remaining
-  probability is spread evenly over the other options. A descriptive convention-formation
-  baseline (Clark & Wilkes-Gibbs 1986; Hawkins, Frank & Goodman 2020).
 - `lexical_entrainment`: options whose earlier descriptions in the game share content words with
-  the current description get more weight. It does not read the target. Based on conceptual
-  pacts (Brennan & Clark 1996).
+  the current description get more weight. Based on conceptual pacts (Brennan & Clark 1996).
 
 Message length (`task/seeds/length/predictive/`):
 
@@ -188,15 +184,15 @@ Message length (`task/seeds/length/predictive/`):
 - **Dropped choices are predicted by nobody.** Timed-out, `unk` and excluded choices are not
   rows. Their trials stay in later trials' history, with all their messages and
   `choice_id: None` (outcome unknown).
-- **An open design choice: the target is in the context.** Models may condition on the image
-  the describer was describing. With the target known, the task is mostly predicting whether
-  the choice is correct, and which wrong image is chosen when it is not. A model of a listener
-  who never learns the target should ignore it. Whether to keep it is Ben's decision.
+- **The current trial's target is not in the listener's context.** The matcher does not know
+  which image is meant, so models must infer it from the messages and the game's history.
+  Earlier trials' targets are in the history.
 - **Not modelled yet.** The `conditions` table is not joined, so feedback, modality, group size
   and population are not in the context. `order_match` datasets ("order" tasks) are not told
   apart from "match" tasks. `simulate` is not implemented (the harness does not use it yet).
-- **Image ids carry no image content.** Without image features, first-repetition descriptions
-  cannot be matched to images except through the target.
+- **Image ids carry no image content.** Without image features, and without the target,
+  first-repetition descriptions cannot be matched to images, so models predict
+  first-repetition choices near chance.
 - **Speed.** On a 33,000-choice synthetic export, loading takes about 1 s, building the context
   about 1 s, and fitting a seed with `mle` 4 to 7 s. The seeds are plain Python loops.
 - **Embeddings (`torch_distribution` contract).** Continuous models of message embeddings are
