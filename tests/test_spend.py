@@ -228,9 +228,10 @@ def test_check_budget_counts_a_call_of_unknown_cost_at_the_estimate(tmp_path):
     tracker.check_budget(1.25)
 
 
-def _real_agent_cfg(tmp_path, **changes):
+def _real_agent_cfg(tmp_path, allow_api_billing=False, **changes):
     base = load_config(TOY / "config.yaml")
-    agent = replace(base.agent, backend="agy", model="gemini-4-neon-high", options={})
+    agent = replace(base.agent, backend="agy", model="gemini-4-neon-high", options={},
+                    allow_api_billing=allow_api_billing)
     return replace(base, run_dir=tmp_path / "run", agent=agent, **changes)
 
 
@@ -262,6 +263,27 @@ def test_the_run_prices_calls_from_the_config_and_records_the_agent_network_poli
     stub = Run(replace(load_config(TOY / "config.yaml"), run_dir=tmp_path / "stub"), backend=None)
     assert read_json(tmp_path / "stub/run.json")["agent_network"]["agent_network_unenforceable"] is False
     assert stub.spend.prices == {}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("allow_api_billing", [False, True])
+def test_the_run_hands_the_api_billing_opt_in_to_the_backend(tmp_path, allow_api_billing):
+    with pytest.warns(UserWarning) if sys.platform == "darwin" else _no_warning():
+        opened = Run(_real_agent_cfg(tmp_path, allow_api_billing=allow_api_billing,
+                                     allow_agent_network_on_macos=True), backend=None)
+    assert opened.backend.allow_api_billing is allow_api_billing
+
+
+def test_a_budgeted_run_billing_an_api_still_needs_a_priced_model_and_max_call_usd(tmp_path):
+    """With ``allow_api_billing`` calls cost real money: the fail-closed budget guard stays."""
+    cfg = _real_agent_cfg(tmp_path, allow_api_billing=True, budget_usd=5.0, allow_agent_network_on_macos=True,
+                          max_call_usd=1.0)
+    with pytest.raises(ValueError, match="gemini-4-neon-high"):
+        Run(cfg, backend=None)
+    prices = {"gemini-4-neon-high": {"input_per_m": 2.0, "output_per_m": 12.0}}
+    with pytest.raises(ValueError, match="max_call_usd"):
+        Run(replace(cfg, max_call_usd=None, prices=prices), backend=None)
+    assert not cfg.run_dir.exists()
 
 
 def _no_warning():

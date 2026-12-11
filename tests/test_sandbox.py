@@ -164,6 +164,42 @@ def test_claude_subscription_login_is_exposed_even_when_the_host_has_an_api_key(
                                      env={"CLAUDE_CODE_OAUTH_TOKEN": "tok"}, platform=platform) == []
 
 
+@pytest.mark.parametrize(
+    "backend, api_keys",
+    [
+        ("claude_code", {"ANTHROPIC_API_KEY"}),
+        ("codex", {"OPENAI_API_KEY"}),
+        ("agy", {"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "AGY_API_KEY"}),
+        ("opencode", {"GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "ANTHROPIC_API_KEY",
+                      "OPENAI_API_KEY", "OPENROUTER_API_KEY"}),
+    ],
+)
+def test_agent_environment_passes_own_api_keys_only_with_the_api_billing_opt_in(backend, api_keys):
+    """``allow_api_billing`` passes the backend's own API keys, and nothing else that bills."""
+    clean = agent_environment(_BILLING_ENV, backend, allow_api_billing=True)
+    assert set(clean) & set(_BILLING_ENV) == api_keys, backend
+
+
+def test_claude_api_key_replaces_its_login_only_with_the_api_billing_opt_in(tmp_path):
+    home = _fake_user_home(tmp_path)
+    links = sandbox._credential_links("claude_code", user_home=home, sandbox_home=home,
+                                      env={"ANTHROPIC_API_KEY": "sk"}, platform="linux",
+                                      allow_api_billing=True)
+    assert links == []
+
+
+def test_bwrap_agent_command_passes_the_api_key_with_the_api_billing_opt_in(tmp_path):
+    agent_dir, workspace = _agent_dirs(tmp_path)
+    home = _fake_user_home(tmp_path)
+    argv, env = bwrap_agent_command(
+        ["/bin/echo"], backend="claude_code", workspace=workspace, agent_dir=agent_dir,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(home), "ANTHROPIC_API_KEY": "sk"},
+        bwrap_path="/usr/bin/bwrap", allow_api_billing=True,
+    )
+    assert env["ANTHROPIC_API_KEY"] == "sk"
+    assert ".credentials.json" not in " ".join(argv)
+
+
 def test_agent_environment_rejects_unknown_backend():
     with pytest.raises(ValueError, match="allowlist"):
         agent_environment(_DIRTY_ENV, "mystery_agent")

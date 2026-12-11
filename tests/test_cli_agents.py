@@ -192,6 +192,26 @@ for ev in {events!r}:
     assert len(log_path.read_text(encoding="utf-8").strip().splitlines()) == len(events)
 
 
+@pytest.mark.parametrize("allow_api_billing", [False, True])
+def test_cli_backend_passes_a_host_api_key_only_with_the_api_billing_opt_in(tmp_path, monkeypatch, allow_api_billing):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-dummy")
+    fake_bin = _write_fake_bin(
+        tmp_path,
+        "fake_codex",
+        """
+import json, os, sys
+_ = sys.stdin.read()
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": os.environ.get("OPENAI_API_KEY", "none")}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))
+""",
+    )
+    backend = get_backend("codex", binary=str(fake_bin), sandbox=False, allow_api_billing=allow_api_billing)
+    call = _make_call(tmp_path)
+    assert backend.run(call).status == "completed"
+    seen = json.loads((call.workspace.parent / "agent.jsonl").read_text().splitlines()[0])["item"]["text"]
+    assert seen == ("sk-dummy" if allow_api_billing else "none")
+
+
 def test_cli_backend_timeout_kills_process_group_and_keeps_partial_usage(tmp_path):
     pid_file = tmp_path / "grandchild.pid"
     fake_bin = _write_fake_bin(
