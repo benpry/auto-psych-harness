@@ -251,3 +251,183 @@ def test_the_exact_repeat_rate_counts_utterances_identical_to_an_earlier_one_for
     })
     # g/3 repeats g/1 (same target); g/2 matches g/1's text but another target; h has no repeat
     assert sd.exact_repeat_rate(rows) == pytest.approx(1 / 6)
+
+
+# --- the speaker task on the committed fixture ------------------------------------------------------
+
+SPEAKER_FIXTURE = TASK_DIR / "fixture_speaker"
+FIXTURE_UTTERANCE_MODEL = "synthetic-bow16"
+FIXTURE_IMAGE_MODEL = "synthetic-image8"
+
+
+def speaker_task(clip=False):
+    from auto_psych_harness.task import load_task
+    return load_task(TASK_DIR / ("task_speaker_clip_fixture.py" if clip else "task_speaker_fixture.py"))
+
+
+def test_the_fixture_generator_reproduces_the_committed_embedding_caches(tmp_path):
+    sys.path.insert(0, str(REFBANK / "data_gen"))
+    try:
+        make = importlib.import_module("make_speaker_fixture")
+    finally:
+        sys.path.remove(str(REFBANK / "data_gen"))
+    out = tmp_path / "fixture_speaker"
+    make.main(make.Args(out=out))
+    for name in TABLE_FILES:
+        assert (out / name).read_bytes() == (SPEAKER_FIXTURE / name).read_bytes(), name
+    for kind, model in (("utterances", FIXTURE_UTTERANCE_MODEL), ("images", FIXTURE_IMAGE_MODEL)):
+        sd = speaker_data()
+        got, want = sd.read_cache(sd.cache_path(out, kind, model)), sd.read_cache(sd.cache_path(SPEAKER_FIXTURE, kind, model))
+        assert got["model"] == want["model"] == model
+        assert got["keys"].tolist() == want["keys"].tolist()
+        np.testing.assert_array_equal(got["embeddings"], want["embeddings"])
+
+
+def test_the_fixture_caches_are_small_and_leave_one_image_without_a_file():
+    sd = speaker_data()
+    utt = sd.read_cache(sd.cache_path(SPEAKER_FIXTURE, "utterances", FIXTURE_UTTERANCE_MODEL))
+    img = sd.read_cache(sd.cache_path(SPEAKER_FIXTURE, "images", FIXTURE_IMAGE_MODEL))
+    assert utt["embeddings"].shape == (len(sd.speaker_trials(SPEAKER_FIXTURE)), 16)
+    np.testing.assert_allclose(np.linalg.norm(utt["embeddings"], axis=1), 1.0, rtol=1e-5)
+    images = set(raw("trials.csv")["target_image"])
+    assert set(img["keys"]) == images - {"img_12"}
+    assert img["embeddings"].shape == (len(images) - 1, 8)
+
+
+def test_the_speaker_fixture_is_the_listener_fixture_with_some_descriptions_repeated_exactly():
+    """The listener fixture's describers always shorten their description,
+    so it has no exact repeat; the speaker fixture copies a target's previous
+    describer messages now and then, as real describers often do."""
+    for name in ("trials.csv", "selections.csv"):
+        assert (SPEAKER_FIXTURE / name).read_bytes() == (FIXTURE / name).read_bytes()
+    sd = speaker_data()
+    assert sd.exact_repeat_rate(sd.speaker_trials(FIXTURE)) == 0.0
+    rate = sd.exact_repeat_rate(sd.speaker_trials(SPEAKER_FIXTURE))
+    assert 0.0 < rate < 0.5
+
+
+def test_the_speaker_task_predicts_the_utterance_embedding_grouped_and_ordered_by_game():
+    task = speaker_task()
+    assert task.name == "refbank_speaker"
+    assert task.family == "torch_distribution"
+    assert task.group_column == "game_id" and task.order_column == "trial_num"
+    assert task.response_column == "utterance_embedding"
+    assert tuple(task.response_derived_columns) == ("utterance_text",)
+    assert task.description().strip() and "image_embeddings" not in task.description()
+    assert "image_embeddings" in speaker_task(clip=True).description()
+    assert len(task.lenses) >= 2
+    df = task.load_data()
+    assert len(df) > 400 and np.stack(df["utterance_embedding"]).shape == (len(df), 16)
+
+
+def test_the_context_has_the_current_trial_without_its_utterance_and_the_population_means():
+    from auto_psych_harness.task import model_data
+    task = speaker_task()
+    df = task.load_data()
+    ctx = model_data(task, df).context
+    assert set(ctx) == {"game_id", "room_num", "trial_num", "rep_num", "describer", "option_set", "target",
+                        "population_mean", "population_count", "history"}
+    assert all(len(v) == len(df) for v in ctx.values())
+    assert ctx["target"] == df["target"].tolist() and ctx["describer"] == df["describer"].tolist()
+    data = task._data
+    for i, target in enumerate(ctx["target"]):
+        want = data.reference_means.get(target, data.reference_global_mean)
+        np.testing.assert_array_equal(ctx["population_mean"][i], want)
+        assert ctx["population_count"][i] == data.reference_counts.get(target, 0)
+    assert ctx["population_mean"].shape == (len(df), 16) and ctx["population_mean"].dtype == np.float64
+
+
+def test_the_history_holds_every_earlier_trial_of_the_game_with_its_utterance_embedding():
+    from auto_psych_harness.task import model_data
+    task = speaker_task()
+    df = task.load_data()
+    ctx = model_data(task, df).context
+    emb = dict(zip(df["trial_id"], df["utterance_embedding"]))
+    trials = raw("trials.csv")
+    by_num = {(g, int(t), int(r)): i for g, t, r, i in zip(trials["game_id"], trials["trial_num"], trials["room_num"],
+                                                         trials["trial_id"])}
+    excluded = set(trials.loc[trials["exclude"] == "TRUE", "trial_id"])
+    seen_excluded = 0
+    for i, (g, t) in enumerate(zip(ctx["game_id"], ctx["trial_num"])):
+        hist = ctx["history"][i]
+        earlier = trials[(trials["game_id"] == g) & (trials["trial_num"].astype(int) < t)]
+        assert len(hist) == len(earlier)
+        for h in hist:
+            assert h["trial_num"] < t
+            trial_id = by_num[(g, h["trial_num"], h["room_num"])]
+            assert {"trial_num", "room_num", "describer", "rep_num", "target", "option_set", "messages", "choices",
+                    "utterance_embedding"} == set(h)
+            if trial_id in excluded:
+                assert h["utterance_embedding"] is None
+                seen_excluded += 1
+            else:
+                np.testing.assert_array_equal(h["utterance_embedding"], emb[trial_id])
+    assert seen_excluded   # excluded trials stay in the history, without an embedding
+
+
+def test_history_entries_are_shared_objects_so_contexts_pickle_in_linear_size():
+    """Each earlier trial's record (and its embedding) is one object that
+    every later trial's history refers to, so pickling a context stores it
+    once: 768-D embeddings would otherwise be copied once per later trial."""
+    import pickle
+    from auto_psych_harness.task import model_data
+    task = speaker_task()
+    df = task.load_data()
+    ctx = model_data(task, df).context
+    i = max(range(len(df)), key=lambda k: len(ctx["history"][k]))
+    j = next(k for k in range(len(df)) if ctx["game_id"][k] == ctx["game_id"][i] and len(ctx["history"][k]) > 3)
+    assert ctx["history"][i][0] is ctx["history"][j][0]
+    embeddings = sum(e.nbytes for e in df["utterance_embedding"])
+    total_history = sum(len(h) for h in ctx["history"])
+    assert total_history * 16 * 8 > 5 * embeddings          # copying would be big ...
+    assert len(pickle.dumps(ctx, protocol=pickle.HIGHEST_PROTOCOL)) < 3 * embeddings + 200_000   # ... sharing is not
+
+
+def test_held_out_trials_are_revealed_causally_without_their_utterances():
+    from auto_psych_harness.task import reveal_steps
+    task = speaker_task()
+    df = task.load_data()
+    emb = dict(zip(zip(df["game_id"], df["trial_num"], df["room_num"]), df["utterance_embedding"]))
+    for step in reveal_steps(task, df):
+        assert "utterance_embedding" not in step.context and "utterance_text" not in step.context
+        for g, t, hist in zip(step.context["game_id"], step.context["trial_num"], step.context["history"]):
+            assert all(h["trial_num"] < t for h in hist)
+            for h in hist:
+                key = (g, h["trial_num"], h["room_num"])
+                if key in emb:
+                    np.testing.assert_array_equal(h["utterance_embedding"], emb[key])
+
+
+def test_the_clip_option_adds_image_embeddings_and_reference_means_keyed_by_image_id():
+    from auto_psych_harness.task import model_data
+    task = speaker_task(clip=True)
+    df = task.load_data()
+    ctx = model_data(task, df).context
+    assert set(ctx) == set(model_data(speaker_task(), speaker_task().load_data()).context) | {
+        "image_embeddings", "reference_means"}
+    sd = speaker_data()
+    img = sd.read_cache(sd.cache_path(SPEAKER_FIXTURE, "images", FIXTURE_IMAGE_MODEL))
+    cached = dict(zip(img["keys"].tolist(), img["embeddings"].astype(np.float64)))
+    shown = {i for s in ctx["option_set"] for i in s} | set(ctx["target"])
+    assert set(ctx["image_embeddings"]) == shown & set(cached)
+    assert "img_12" in shown and "img_12" not in ctx["image_embeddings"]
+    for k, v in ctx["image_embeddings"].items():
+        np.testing.assert_array_equal(v, cached[k])
+    data = task._data
+    assert set(ctx["reference_means"]) == set(data.reference_means) & set(cached)
+    for k, v in ctx["reference_means"].items():
+        np.testing.assert_array_equal(v, data.reference_means[k])
+
+
+def test_the_tasks_for_real_data_read_task_data_with_the_default_models():
+    from auto_psych_harness.task import load_task
+    sd = speaker_data()
+    plain, clip = load_task(TASK_DIR / "task_speaker.py"), load_task(TASK_DIR / "task_speaker_clip.py")
+    for task in (plain, clip):
+        assert task.data_dir == TASK_DIR / "data"
+        assert task.utterance_model == sd.DEFAULT_UTTERANCE_MODEL
+        assert task.datasets == ("hawkins2020_characterizing",)
+    assert plain.image_model is None and clip.image_model == sd.DEFAULT_CLIP_MODEL
+    if not plain.data_dir.exists():
+        with pytest.raises(sd.RefBankDataError, match="README"):
+            plain.load_data()
