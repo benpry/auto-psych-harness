@@ -264,7 +264,11 @@ class ClaudeCodeBackend(CliAgentBackend):
 
 
 class CodexBackend(CliAgentBackend):
-    """OpenAI Codex CLI (``codex exec --json ... -``)."""
+    """OpenAI Codex CLI (``codex exec --json ... -``).
+
+    Without ``allow_api_billing``, ``-c forced_login_method="chatgpt"`` makes codex refuse an
+    API-key login kept in its ``auth.json``, so it runs on a ChatGPT subscription or not at all.
+    """
 
     name = "codex"
     default_binary = "codex"
@@ -281,6 +285,8 @@ class CodexBackend(CliAgentBackend):
             "danger-full-access",
             "--skip-git-repo-check",
         ]
+        if not self.allow_api_billing:
+            cmd += ["-c", 'forced_login_method="chatgpt"']
         if call.model:
             cmd += ["--model", call.model]
         cmd += list(self.extra_args)
