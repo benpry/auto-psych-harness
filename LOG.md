@@ -583,3 +583,26 @@ design.md now states the current design only. Background that used to sit there:
   Lowering it shows one layer enforces it; raising it shows no layer still applies the old constant.
 - **Limits on one path stack.** The worker's byte cap on a reply buffer still binds after the element
   cap is raised; document every ceiling on the path together.
+
+## 2026-12-10: Della sandbox verification
+
+- **A test of platform-specific code needs the platform's skip marker even when it only builds a
+  command.** Three Seatbelt tests built a profile without running it and so looked
+  platform-neutral, but the builder checks that `sandbox-exec` exists; the first Linux run failed
+  them. Run the full suite on each supported platform before claiming support for it.
+- **A seccomp no-network filter stops DNS before it stops connections.** Name resolution opens an
+  `AF_INET` datagram socket, so a probe by host name fails with "could not resolve" and does not
+  show the socket refusal. Probe a direct IP, and through the proxy where there is one, to
+  confirm the filter itself.
+- **On HPC clusters the network a sandbox passes through is not the host's default.** Della
+  compute nodes reach APIs only through a proxy module that sets `https_proxy` and allows
+  specific hosts. Check the env allowlist passes the proxy variables, and check every host a
+  CLI's login needs (a subscription login may use hosts other than the public API).
+- **A login file that exists is not a working login.** Check the CLI's own status on the host
+  before you blame the sandbox for a logged-out result.
+- **Import order can hide a cycle.** `runtime.cli_agents` couldn't be imported before `agents`
+  (`agents` built its backend registry at import, importing `cli_agents` back while it was
+  half-initialized). Every test imported `agents` first, so none saw it. Test a module's import
+  in a fresh interpreter, and register plug-ins where they are looked up, not at import.
+- **Split a test that covers two platforms rather than skipping it.** A skip marker on the whole
+  test would have dropped its bwrap half on Linux, the reference platform.

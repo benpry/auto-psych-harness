@@ -105,3 +105,38 @@ Caveats:
 - **Both: credentials** are readable by the agent's own tool commands (above).
 - **Both: the task directory must not hold the venv** (or the harness): it is blocked, so the
   interpreter would be unreadable inside the sandbox.
+
+## Verified on Della (2026-12-10, commit `2e39383`)
+
+Princeton Della: x86-64, RHEL 9.8, `/usr/bin/bwrap` 0.6.3, user namespaces enabled on login and
+cpu compute nodes alike.
+
+- **Suites.** Fast suite: 568 passed, 2 skipped (both platform skips), on the login node at
+  `2e39383` (not logged) and on cpu node `della-h14n3` at the fix commit (logged). Full
+  suite on a cpu compute node (`della-h16n2`, 38 min): 776 passed, 16 skipped (macOS-only tests
+  and the non-x86 seccomp check), 3 failed. All 3 failures were tests that called
+  `seatbelt_agent_command` without the macOS skip marker; `/usr/bin/sandbox-exec` is absent on
+  Linux. They are fixed on branch `della-sandbox-check`: two are macOS-only now, and the
+  script-CLI interpreter test is split so its bwrap half runs on Linux (verified on Della).
+  The seccomp tests (`tests/test_no_network.py`) ran and passed.
+- **bwrap on compute nodes.** `check_sandbox()` returns `available=True` on the login node and on
+  two cpu compute nodes.
+- **Logins inside the bwrap sandbox.** `codex login status` reports "Logged in using ChatGPT"
+  inside the sandbox, as on the host. `claude auth status` reports logged out, but on the host
+  too: the Della `~/.claude/.credentials.json` holds an expired refresh token. The sandbox shows
+  that file read-only at `~/.claude/.credentials.json`, so the Linux claude login path is
+  plumbed but unverified until someone logs in again on Della.
+- **`network: false`.** Probed through `ClaudeCodeBackend._run_once` with a stand-in CLI. The
+  CLI process reaches `api.anthropic.com` through the compute-node proxy. A shell the CLI
+  starts through `$SHELL` (`/.agent_shell/bash`) cannot connect to the proxy (curl exit 7)
+  with `network: false`, and gets through (HTTP 404) with `network: true`. The probe's
+  direct-IP and Python-socket lines produced no output (DNS fails on compute nodes, so there
+  was no address to try); the socket refusal itself is shown by
+  `test_no_network.py::test_wrapper_blocks_inet_sockets_on_x86_linux`, which passed on Della.
+- **Compute-node network.** Without a proxy, compute nodes can't resolve external hosts. With
+  `module load proxy/default` (sets `http_proxy`/`https_proxy`, which pass the agent
+  allowlist), `api.anthropic.com` and `api.openai.com` answer, both from the node and from the
+  CLI inside the sandbox. The proxy refuses `chatgpt.com` and `auth.openai.com` (403), so a
+  `codex` agent on its ChatGPT login probably cannot work on compute nodes (untested: it would
+  take a real call); an `OPENAI_API_KEY` or a login node or `della-vis2` avoids this.
+- **Untested:** `agy` and `opencode` (not installed on Della); real agent calls (none made).
