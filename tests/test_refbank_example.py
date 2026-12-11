@@ -306,12 +306,14 @@ def test_no_game_spans_two_splits():
     assert (df.groupby("trial_id")["game_id"].nunique() == 1).all()
 
 
-def test_the_context_carries_text_and_the_game_history_but_no_responses():
+def test_the_context_carries_text_and_the_game_history_but_no_responses_and_no_current_target():
     task = fixture_task()
     df = task.load_data()
     ctx = model_data(task, df).context
-    assert set(ctx) == {"game_id", "room_num", "trial_num", "rep_num", "player_id", "option_set", "target",
-                        "messages", "history"}
+    assert set(ctx) == {"game_id", "room_num", "trial_num", "rep_num", "player_id", "option_set", "messages",
+                        "history"}
+    for t, hist in zip(ctx["trial_num"], ctx["history"]):   # earlier targets only: none from this trial number
+        assert all(h["trial_num"] < t for h in hist)
     assert all(len(v) == len(df) for v in ctx.values())
     assert get_family(task.family).prediction_sizes(ctx, len(df)).tolist() == df["option_set"].map(len).tolist()
     assert ctx["messages"] == df["messages"].tolist()
@@ -382,10 +384,19 @@ def test_the_seeds_pass_the_predictive_contract():
     df = task.load_data()
     data = model_data(task, df)
     seeds = task.seed_models("predictive")
-    assert set(seeds) == {"chance", "accuracy_by_rep", "lexical_entrainment"}
+    assert set(seeds) == {"chance", "lexical_entrainment"}
     for path in seeds.values():
         get_contract("predictive").validate(path, data, get_family(task.family))
     assert task.seed_models("torch_distribution") == {}
+
+
+def test_the_stub_proposals_pass_the_predictive_contract():
+    task = fixture_task()
+    data = model_data(task, task.load_data())
+    proposals = sorted((REFBANK / "proposals").glob("*.py"))
+    assert len(proposals) == 2
+    for path in proposals:
+        get_contract("predictive").validate(path, data, get_family(task.family))
 
 
 def test_the_task_for_real_data_reads_task_data_and_explains_when_it_is_missing():
@@ -503,7 +514,7 @@ def test_the_message_length_seeds_pass_the_predictive_contract():
     assert set(seeds) == {"constant_length", "rep_decay"}
     for path in seeds.values():
         get_contract("predictive").validate(path, data, get_family(task.family))
-    assert set(fixture_task().seed_models("predictive")) == {"chance", "accuracy_by_rep", "lexical_entrainment"}
+    assert set(fixture_task().seed_models("predictive")) == {"chance", "lexical_entrainment"}
 
 
 def test_selections_of_unknown_trials_are_an_error(tmp_path):
