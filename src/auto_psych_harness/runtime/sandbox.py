@@ -252,7 +252,7 @@ def _codex_api_key_login(env: Mapping[str, str]) -> str | None:
     if not isinstance(data, dict):
         return f"{auth} is not a JSON object"
     mode = data.get("auth_mode")
-    if mode == "apikey" or (mode is None and data.get("OPENAI_API_KEY")):  # codex reads a key without a mode as an API key
+    if mode == "apikey" or (mode is None and data.get("OPENAI_API_KEY") is not None):  # codex reads any key, even "", without a mode as an API key
         return f"{auth} holds an API-key login"
     return None
 
@@ -266,7 +266,7 @@ def _codex_billing_overrides(extra_args: Sequence[str]) -> list[str]:
     """The ``-c``/``--config`` overrides in ``extra_args`` that set a :data:`CODEX_BILLING_KEYS` key."""
     values = [b for a, b in zip(extra_args, extra_args[1:]) if a in ("-c", "--config")]
     values += [a.split("=", 1)[1] for a in extra_args if a.startswith("--config=")]
-    values += [a[2:] for a in extra_args if a.startswith("-c") and a != "-c"]  # -ckey=value
+    values += [a[2:].removeprefix("=") for a in extra_args if a.startswith("-c") and a != "-c"]  # -ckey=value, -c=key=value
     return [v for v in values if v.split("=", 1)[0].strip().split(".")[0] in CODEX_BILLING_KEYS]
 
 
