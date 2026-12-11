@@ -170,7 +170,8 @@ AGENT_ENV_PREFIXES = ("LC_", "XDG_")
 # CLI's subscription login, if it has one in a variable (``CLAUDE_CODE_OAUTH_TOKEN``, from
 # ``claude setup-token``), and the variables the harness itself sets for that CLI
 # (``CliAgentBackend._prepare_env``); ``CODEX_HOME`` says where codex keeps its login. No API
-# key, paid-provider switch or proxy URL is listed: agents use subscription logins only.
+# key, paid-provider switch or proxy URL is listed: by default agents use subscription logins
+# only, and only a run that opts in (``agent.allow_api_billing``) adds :data:`BACKEND_API_ENV`.
 BACKEND_ENV: dict[str, frozenset[str]] = {
     "claude_code": frozenset(
         {
@@ -183,6 +184,23 @@ BACKEND_ENV: dict[str, frozenset[str]] = {
     "codex": frozenset({"CODEX_HOME"}),
     "agy": frozenset(),
     "opencode": frozenset({"OPENCODE_PERMISSION"}),
+}
+
+# Each backend's API keys, passed only with ``allow_api_billing`` (calls then bill the API).
+BACKEND_API_ENV: dict[str, frozenset[str]] = {
+    "claude_code": frozenset({"ANTHROPIC_API_KEY"}),
+    "codex": frozenset({"OPENAI_API_KEY"}),
+    "agy": frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "AGY_API_KEY"}),
+    "opencode": frozenset(
+        {
+            "GOOGLE_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_GENERATIVE_AI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+        }
+    ),
 }
 
 
@@ -203,14 +221,15 @@ def worker_environment(env: Mapping[str, str]) -> dict[str, str]:
     }
 
 
-def agent_environment(env: Mapping[str, str], backend: str) -> dict[str, str]:
+def agent_environment(env: Mapping[str, str], backend: str, *, allow_api_billing: bool = False) -> dict[str, str]:
     """Scrubbed environment allowlist for a coding agent of ``backend``: the shared names and
-    prefixes, plus that backend's own variables by exact name (:data:`BACKEND_ENV`)."""
+    prefixes, plus that backend's own variables by exact name (:data:`BACKEND_ENV`), and its
+    API keys (:data:`BACKEND_API_ENV`) only with ``allow_api_billing``."""
     if backend not in BACKEND_ENV:
         raise ValueError(
             f"No environment allowlist for backend {backend!r}; known: {sorted(BACKEND_ENV)}"
         )
-    names = BACKEND_ENV[backend]
+    names = BACKEND_ENV[backend] | (BACKEND_API_ENV[backend] if allow_api_billing else frozenset())
     return {
         k: v
         for k, v in env.items()
@@ -351,12 +370,14 @@ def _credential_links(
     sandbox_home: Path,
     env: Mapping[str, str],
     platform: str = sys.platform,
+    allow_api_billing: bool = False,
 ) -> list[tuple[Path, Path]]:
     """``(host path, path inside the sandbox)`` for the files a CLI's subscription login
     needs, and only those (``docs/sandbox.md``). Missing host paths are left out.
 
-    - ``claude_code``: nothing when ``CLAUDE_CODE_OAUTH_TOKEN`` is set; else the login
-      keychain directory (macOS) or ``~/.claude/.credentials.json``.
+    - ``claude_code``: nothing when ``CLAUDE_CODE_OAUTH_TOKEN`` is set (or, with
+      ``allow_api_billing``, ``ANTHROPIC_API_KEY``); else the login keychain directory (macOS)
+      or ``~/.claude/.credentials.json``.
     - ``codex``: ``$CODEX_HOME/auth.json`` (default ``~/.codex``), at ``~/.codex/auth.json``.
     - ``agy``: the login keychain directory (macOS only).
     - ``opencode``: ``~/.local/share/opencode/auth.json``, under the agent's ``XDG_DATA_HOME``.
@@ -364,7 +385,7 @@ def _credential_links(
     links: list[tuple[Path, Path]] = []
     keychains = Path("Library") / "Keychains"
     if backend == "claude_code":
-        if not env.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        if not (env.get("CLAUDE_CODE_OAUTH_TOKEN") or (allow_api_billing and env.get("ANTHROPIC_API_KEY"))):
             rel = keychains if platform == "darwin" else Path(".claude") / ".credentials.json"
             links.append((user_home / rel, sandbox_home / rel))
     elif backend == "agy" and platform == "darwin":
@@ -471,16 +492,18 @@ def bwrap_agent_command(
     extra_writable: Sequence[Path] = (),
     shell_dir: Path | None = None,
     bwrap_path: str | None = None,
+    allow_api_billing: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """Wrap a coding agent CLI in Linux bubblewrap (PID, IPC, UTS and filesystem isolated; private
-    home/tmp holding only the CLI's login files, bound read-only: :func:`_credential_links`)."""
+    home/tmp holding only the CLI's login files, bound read-only: :func:`_credential_links`).
+    ``allow_api_billing`` passes the backend's API keys (:func:`agent_environment`)."""
     bwrap = bwrap_path or shutil.which("bwrap")
     if not bwrap:
         raise RuntimeError(
             "Sandboxed agents on Linux require bubblewrap (`bwrap`) on PATH."
         )
     raw_env = os.environ if env is None else env
-    clean_env = agent_environment(raw_env, backend)
+    clean_env = agent_environment(raw_env, backend, allow_api_billing=allow_api_billing)
     user_home = Path(raw_env.get("HOME") or Path.home()).resolve()
     workspace = Path(workspace).resolve()
     agent_dir = Path(agent_dir).resolve()
@@ -539,7 +562,8 @@ def bwrap_agent_command(
     if backend == "codex":
         clean_env["CODEX_HOME"] = str(user_home / ".codex")
     for src, dst in _credential_links(
-        backend, user_home=user_home, sandbox_home=user_home, env=raw_env, platform="linux"
+        backend, user_home=user_home, sandbox_home=user_home, env=raw_env, platform="linux",
+        allow_api_billing=allow_api_billing,
     ):
         args += ["--ro-bind-try", str(src), str(dst)]
 
@@ -719,8 +743,10 @@ def seatbelt_agent_command(
     extra_writable: Sequence[Path] = (),
     allow_network: bool = True,
     sandbox_exec_path: str = MACOS_SANDBOX_EXEC,
+    allow_api_billing: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """Wrap a coding agent CLI in macOS ``/usr/bin/sandbox-exec`` (:func:`seatbelt_agent_profile`).
+    ``allow_api_billing`` passes the backend's API keys (:func:`agent_environment`).
 
     The CLI runs by the path it was found at (a venv's ``python`` keeps its venv); its install
     prefix, a script CLI's interpreter prefix and every symbolic link leading to it are readable. Its login files are symbolic links in the private home (:func:`_credential_links`), and
@@ -728,7 +754,7 @@ def seatbelt_agent_command(
     if not Path(sandbox_exec_path).exists():
         raise RuntimeError(f"macOS sandbox tool {sandbox_exec_path!r} does not exist")
     raw_env = os.environ if env is None else env
-    clean_env = agent_environment(raw_env, backend)
+    clean_env = agent_environment(raw_env, backend, allow_api_billing=allow_api_billing)
     user_home = Path(raw_env.get("HOME") or Path.home())
     workspace = Path(workspace).resolve()
     agent_dir = Path(agent_dir).resolve()
@@ -757,7 +783,8 @@ def seatbelt_agent_command(
     cli_paths += [Path(executable), *_symlinks_on_path(found)]
     credentials = []
     for src, dst in _credential_links(
-        backend, user_home=user_home, sandbox_home=private_home, env=raw_env, platform="darwin"
+        backend, user_home=user_home, sandbox_home=private_home, env=raw_env, platform="darwin",
+        allow_api_billing=allow_api_billing,
     ):
         dst.parent.mkdir(parents=True, exist_ok=True)
         if not dst.is_symlink():
@@ -817,8 +844,10 @@ def wrap_agent_command(
     extra_writable: Sequence[Path] = (),
     shell_dir: Path | None = None,
     allow_network: bool = True,
+    allow_api_billing: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
-    """Wrap a coding agent command with the current OS's sandbox."""
+    """Wrap a coding agent command with the current OS's sandbox (``allow_api_billing``: pass
+    the backend's API keys)."""
     if sys.platform == "linux":
         try:
             return bwrap_agent_command(
@@ -831,6 +860,7 @@ def wrap_agent_command(
                 blocked_paths=blocked_paths,
                 extra_writable=extra_writable,
                 shell_dir=shell_dir,
+                allow_api_billing=allow_api_billing,
             )
         except RuntimeError as exc:
             raise InfrastructureError(str(exc)) from exc
@@ -846,6 +876,7 @@ def wrap_agent_command(
                 readable_paths=readable_paths,
                 extra_writable=extra_writable,
                 allow_network=allow_network,
+                allow_api_billing=allow_api_billing,
             )
         except RuntimeError as exc:
             raise InfrastructureError(str(exc)) from exc

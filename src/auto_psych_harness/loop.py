@@ -222,6 +222,7 @@ class Run:
             if cfg.agent.backend != "stub":
                 agent_opts.setdefault("sandbox", cfg.sandbox)
                 agent_opts.setdefault("blocked_paths", (cfg.task.parent, self.dir))
+                agent_opts["allow_api_billing"] = cfg.agent.allow_api_billing  # only agent.allow_api_billing opts in
             self.backend = get_backend(cfg.agent.backend, **agent_opts)
         self.zoo = Zoo(self.dir / "zoo")
         self.ledger = Ledger(self.dir / "ledger.jsonl")
