@@ -738,3 +738,11 @@ design.md now states the current design only. Background that used to sit there:
   message-length loader cast it. Test it by dropping and garbling the column.
 - **Check whether a briefed change already exists before planning a RED step.** The target was
   already in the listener context on main; a test pinning existing behaviour cannot fail first.
+- **When an input leaves the context, remove what can only exist with it, and test the stubs.**
+  Dropping the listener's current target left `accuracy_by_rep` with nothing to condition on,
+  so it was removed rather than rewritten into a new, uncited model. The fixture stub proposal
+  read the target too; only the slow e2e run would have caught it, so a fast test now runs every
+  stub proposal through the predictive contract.
+- **Worktrees lack gitignored data, so data-gated tests skip there.** The full suite in a
+  worktree skips 18 more tests (Game-of-24 and number-game parity) than in the main checkout.
+  Read the skip reasons before comparing counts; a skip looks like a pass.
