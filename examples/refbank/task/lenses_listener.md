@@ -2,7 +2,7 @@
 
 One lens per bullet.
 
-- How does a matcher's accuracy change across repetitions, and does it depend on how long or
+- How do choices become more predictable across repetitions, and does it depend on how long or
   specific the description is?
 - Conventions: how might words used for an image on earlier trials of a game guide later choices,
   including when a matcher picks a wrong image?

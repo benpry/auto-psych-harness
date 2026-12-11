@@ -7,8 +7,7 @@ repetition) choices are uniform.
 
 Based on conceptual pacts: partners reuse and recognise the terms they
 established earlier for a referent (Brennan & Clark, 1996, JEP:LMC
-22:1482-1493; Hawkins, Frank & Goodman, 2020, Cognitive Science 44:e12845).
-It does not read the current target."""
+22:1482-1493; Hawkins, Frank & Goodman, 2020, Cognitive Science 44:e12845)."""
 
 import re
 

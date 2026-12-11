@@ -15,7 +15,7 @@ are the RefBank developers. Read `docs/design.md` before changing an interface.
   `docs/design.md` if an interface changes) in the same change.
 - Plots use plotnine. CLIs use tyro. Paths in scripts and tests are relative to the project root via
   pyprojroot (`here(...)`); paths inside a run config resolve against the config file.
-- Python 3.12, managed with uv: `uv sync`. Run the fast suite, `uv run pytest -m "not slow"` (670
+- Python 3.12, managed with uv: `uv sync`. Run the fast suite, `uv run pytest -m "not slow"` (675
   tests, about 20 s), after every change, and the whole suite, `uv run pytest` (259 more tests, about
   40 min), before committing a change to the worker, loop, sandbox, CLI or fitters, and before a
   merge. Mark any new test that spawns a process (a model worker, the sandbox, a CLI, git), runs the

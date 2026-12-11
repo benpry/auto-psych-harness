@@ -1,6 +1,6 @@
 """RefBank tasks: listener choice, and the describer's message length.
 
-``ListenerTask(data_dir, untimed_messages="error")`` reads a local RefBank
+``ListenerTask(data_dir, filter_by_time_stamp=False)`` reads a local RefBank
 export with ``refbank_data.load_listener_data``: one row per listener choice,
 grouped (and split) by ``game_id`` and ordered by ``trial_num``. Listeners of
 one trial (group games), and the trials of a game's parallel rooms, tie on
@@ -10,9 +10,14 @@ the 0-based index of the chosen image in the trial's ``option_set``
 
 The context (:meth:`ListenerTask.context`) is a dict of per-trial lists:
 ``game_id``, ``room_num``, ``trial_num``, ``rep_num``, ``player_id`` (the
-listener), ``option_set``, ``target`` (the image the describer was
-describing), ``messages`` (``[{"role", "text"}, ...]`` sent before the
-trial's first choice) and ``history``.
+listener), ``option_set``, ``messages`` (``[{"role", "text"}, ...]``: by default all the
+trial's messages in recorded order, time stamps unread, including those sent
+after the choice; with ``filter_by_time_stamp=True`` only those time-stamped
+before the trial's first choice, and a missing time stamp is an error) and
+``history``. The current trial's ``target`` (the image the describer was
+describing) is not in the context: the matcher does not know it, so models
+must infer it from the messages and history. Earlier trials' targets are in
+``history``.
 
 **History is per game, across rooms.** ``validate.R`` makes a trial unique by
 (game_id, room_num, trial_num): rooms are parallel interactions within one
@@ -112,13 +117,13 @@ class ListenerTask(_RefBankTask):
     response_derived_columns = ("choice_id", "correct")
     family = "categorical_varying"
 
-    def __init__(self, data_dir: Path, untimed_messages: str = "error") -> None:
+    def __init__(self, data_dir: Path, filter_by_time_stamp: bool = False) -> None:
         super().__init__(data_dir)
-        self.untimed_messages = untimed_messages
+        self.filter_by_time_stamp = filter_by_time_stamp
         self._records: dict[str, list[dict[str, Any]]] | None = None
 
     def load_data(self) -> pd.DataFrame:
-        rows, self._records = load_listener_data(self.data_dir, self.untimed_messages)
+        rows, self._records = load_listener_data(self.data_dir, self.filter_by_time_stamp)
         return rows
 
     def context(self, rows: pd.DataFrame, history: pd.DataFrame) -> dict[str, Any]:
@@ -144,7 +149,6 @@ class ListenerTask(_RefBankTask):
             "rep_num": rows["rep_num"].to_numpy(int),
             "player_id": rows["player_id"].astype(str).tolist(),
             "option_set": [list(s) for s in rows["option_set"]],
-            "target": rows["target"].astype(str).tolist(),
             "messages": list(rows["messages"]),
             "history": _prefixes(rows, games),
         }
