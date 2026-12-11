@@ -1,0 +1,21 @@
+# The Game of 24 on think-aloud's human traces (not in the repository; see README.md).
+# The split is think-aloud's problem split at seed 0 (fitting.problem_split: the lockbox drawn
+# by LOCKBOX_SEED 0, the hidden problems by seed 0), so seed scores compare with its rep_0 run.
+# The stub agent writes nothing: this config seeds the zoo and scores the lockbox. For agent
+# rounds, set a real backend and run on Linux (docs/sandbox.md).
+schema_version: 1
+label: exploratory
+run_dir: runs/human
+task: task.py
+contract: sequential_step
+fitter: {name: jax_mle_screened}
+agent: {backend: stub}
+rounds: 1
+slots: 3
+split:
+  strategy: values
+  by: problem
+  hidden_values: ["01-02-02-06", "01-02-04-04", "01-02-07-09", "01-02-11-13", "01-06-08-13", "01-06-11-13", "02-02-03-03", "02-02-03-11", "02-02-03-12", "02-03-07-09", "02-03-13-13", "02-04-07-12", "02-05-08-10", "02-06-08-13", "03-03-06-11", "03-03-06-12", "03-03-11-12", "03-03-12-12", "03-04-08-12", "03-05-10-10", "03-08-12-12", "03-09-10-12", "04-04-05-10", "04-04-07-07", "04-05-05-08", "04-05-06-10", "04-07-07-08", "04-08-08-12", "05-05-07-07", "05-10-10-11", "06-06-07-10", "06-06-11-12", "06-07-09-12", "06-08-12-12", "07-08-08-12", "07-09-11-11", "07-12-12-13", "08-08-08-11", "08-09-09-12", "10-11-11-12"]
+  lockbox_values: ["01-01-02-06", "01-01-05-08", "01-01-07-10", "01-05-07-11", "01-11-12-12", "02-02-05-11", "02-02-09-11", "02-02-12-12", "02-03-05-13", "02-03-06-06", "02-04-06-09", "02-08-09-12", "02-08-10-12", "02-08-10-13", "03-03-06-13", "03-04-07-09", "03-05-07-09", "03-05-12-12", "03-06-12-12", "03-09-10-13", "04-04-05-06", "04-04-09-11", "04-06-13-13", "04-07-08-11", "04-07-08-12", "04-08-08-11", "05-05-06-11", "05-06-07-07", "05-06-07-08", "05-07-13-13", "05-08-08-09", "05-08-09-11", "06-06-06-06", "06-06-08-09", "06-07-08-10", "06-07-12-12", "07-07-11-12", "07-08-08-09", "08-09-11-11", "11-13-13-13"]
+duplicate_tolerance: 0.001
+model_timeout_s: 3600

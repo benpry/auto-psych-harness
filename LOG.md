@@ -679,3 +679,49 @@ design.md now states the current design only. Background that used to sit there:
   reference now includes vectors at 1e-6, 1e-4 and 1 − 1e-4.
 - **`pgrep -f <pattern>` in a wait loop matches the loop's own command line,** so it never ends;
   wait on a PID, or use a pattern the waiting shell's arguments cannot contain.
+
+## 2026-12-10: Game of 24 port and the sequential_step contract
+
+- **A likelihood that only scores the observed action cannot run on held-out data under the
+  invariant.** Fit on observed steps (visible responses may reach the model), but predict every
+  step, visible and held out, as a full distribution over the task's candidates and let the
+  family check it sums to 1 and score it. The candidate distribution reproduced the observed-step
+  scores to 1e-15, so nothing was lost by the stricter route.
+- **When a scoring rule depends on the observed action beyond its index, carry that in the
+  response, never in the context.** Think-aloud's lapse denominator depends on the action (its
+  goal's subgoal count, its legality, the participant's stated results); the response is
+  `(index, n_lapse)`, so the harness scores it and no context reveals it.
+- **Filter state can be recomputed from the context's earlier steps instead of living in the
+  worker.** A padded History of each trace's known steps gives the state before any step, for
+  visible and held-out trials alike; padding needs an explicit real-step mask, since padded steps
+  collide with real ones in scatters.
+- **Frozen code meets inputs its source never gave it.** Think-aloud built candidate lists only for
+  simulated traces; people's subgoals hold fractions, which its decomposition cannot take. Run a
+  port over all the real data before trusting it, and record each guard added.
+- **Optimizer parity holds only to the objective's last bits.** The same objective computed with a
+  different reduction layout or jax/scipy version differs by ulps, and L-BFGS-B stops anywhere
+  within its tolerance, so on flat ridges fitted parameters differ in the sixth digit (held-out
+  score: 0.013 nats of 74,000). Compare fits by objective value and relative held-out score, and
+  pin the source's environment to show the residual is the environment.
+- **A synthetic fixture from a nested model makes its nest duplicates.** Data simulated from
+  best_first made plan_until_habit fit to it within the duplicate tolerance; simulate from the
+  richest model and long enough traces that the seeds stay distinguishable.
+- **Do not name a task module `task`.** Two task files sharing code must import it from a
+  uniquely named module; `import task` would collide across tasks in one process.
+
+## 2026-12-10: Game-of-24 review fixes
+
+- **Set parity tolerances per case, from the evidence, and say where the evidence came from.**
+  One loose bound sized for the worst seed hid regressions in the six that agree to 1e-6; tight
+  defaults plus one commented exception (with the pinned-environment gap that explains it) keep
+  the test sensitive. The reference was made in think-aloud 62c68ec9b (jax 0.12.0.1, numpy 2.4.4,
+  scipy 1.17.1); there the two loose seeds agree to 4.4e-11 and 5.2e-10 nats.
+- **Bound every enumeration a model controls, and refuse it as the model's fault before fitting.**
+  A product of integer ranges grows without limit, and a time limit is a poor gate: it reports a
+  slow model, not a mis-declared one. `jax_mle_screened` caps the grid at 64 and the contract
+  refuses wider grids when the file loads.
+- **Keep data a test depends on where a reboot cannot remove it.** Symlinks into a scratch
+  directory make the parity tests skip after a reboot; a skip looks like a pass.
+- **A scoring rule that reproduces the source can still be improper; flag it, don't silently fix
+  it.** An action-dependent lapse denominator rewards a model that knows it; the choice between
+  parity and propriety belongs to the project owner.

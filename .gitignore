@@ -227,3 +227,5 @@ runs/
 
 # The number game example's real data (participant data: never commit)
 examples/number_game/data/
+# Participant data for examples (never committed)
+examples/game_of_24/data/

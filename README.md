@@ -14,6 +14,9 @@ What exists:
 - the `predictive` contract; the families `bernoulli`, `categorical_varying`, `poisson`,
   `negative_binomial` and `sequential_action` (or a task's own, named `module:attribute`); the
   fitters `mle`, `jax_mle` and `numpyro_nuts`;
+- the `sequential_step` contract (think-aloud's `step_prob`, with the harness's lapse, latent
+  filter and step-by-step held-out prediction), its family `sequential_step` and its fitter
+  `jax_mle_screened` (think-aloud's screened multistart);
 - model workers that fit on visible data and predict held-out trials step by step, in the OS
   sandbox (`bwrap` on Linux, Seatbelt on macOS); see `docs/sandbox.md`;
 - the agent backends `claude_code`, `codex`, `agy` and `opencode`, sandboxed, with usage limits,
@@ -26,7 +29,7 @@ What exists:
   data, and the largest misfits go into the proposer prompts;
 - the commands `check`, `run`, `check-model`, `status` and `report`.
 
-The `pymc_full` and `sequential_step` contracts are designs only (`docs/design.md`).
+The `pymc_full` contract is a design only (`docs/design.md`).
 
 ## Try it
 
@@ -35,8 +38,8 @@ uv sync
 uv run auto-psych-harness check --config examples/toy_binary/config.yaml    # sandbox, task, splits, seeds; writes nothing
 uv run auto-psych-harness run --config examples/toy_binary/config.yaml      # writes examples/toy_binary/runs/toy
 uv run auto-psych-harness status --config examples/toy_binary/config.yaml   # or report, for a Markdown summary
-uv run pytest -m "not slow"   # the fast suite: 630 tests in about 20 s
-uv run pytest                 # everything: 236 more tests, about 20 min (model workers, the sandbox, the CLI, the loop and MCMC)
+uv run pytest -m "not slow"   # the fast suite: 670 tests in about 20 s
+uv run pytest                 # everything: 259 more tests, about 40 min (model workers, the sandbox, the CLI, the loop and MCMC)
 ```
 
 The toy task (`examples/toy_binary/`) has synthetic binary choices generated from a known model,
@@ -48,6 +51,12 @@ model (both rejected). `config_critic.yaml` runs it with the critic on and a stu
 seeds checked against the PyMC originals (pointwise likelihood and held-out score), fitted with
 `numpyro_nuts`. Its participant data are not in the repository; its README says where to get them
 and how to run it on its synthetic fixture.
+
+`examples/game_of_24/` ports think-aloud's Game-of-24 task (people's think-aloud search traces,
+one trial per action) and its seven seed models under the `sequential_step` contract.
+`config_synthetic.yaml` runs it on a synthetic fixture with stub agents; the real traces are not
+in the repository (its README says where they come from and how to check parity with
+think-aloud).
 
 **Calling `run()` from a script.** Model workers are fresh interpreters started as
 `python -m auto_psych_harness.worker`, not `multiprocessing` children, so they never re-import
