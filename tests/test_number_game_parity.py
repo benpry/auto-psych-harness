@@ -69,6 +69,9 @@ def test_layer_1_pointwise_loglik_matches_the_pymc_seed(real, seed):
     model = get_contract("predictive").validate(TASK.seed_models("predictive")[seed], data, family)
     fitter = get_fitter("numpyro_nuts")
     assert ref["loglik"].shape[1] == len(df)
+    # The posteriors sit at extreme quantiles (q_sigma near 4e-5, rule weights near 0), so the
+    # reference must cover them, not just the middle of (0, 1).
+    assert ref["q"].min() <= 1e-6 and ref["q"].max() >= 1 - 1e-4
     for q, expected in zip(ref["q"], ref["loglik"]):
         params = dict(zip(ref["q_names"].tolist(), map(float, q)))
         ll = family.log_prob(data.y, fitter.predict(model, params, data.context, len(df)), np.ones(len(df), int), {})
