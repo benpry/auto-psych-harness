@@ -42,6 +42,7 @@ are the RefBank developers. Read `docs/design.md` before changing an interface.
   `zoo.py`, `ledger.py`, `records.py`, `attribution.py`, `prompts/`, `cli.py`, and `runtime/`
   (sandbox, CLI agents, limits, spend, provenance).
 - `examples/toy_binary/`: the toy task, also the end-to-end test fixture.
+- `examples/game_of_24/`: think-aloud's Game of 24 (`sequential_step`); real data stay out of git (its README).
 - `tests/`: `tests/tasks/` holds test tasks (`local_code` keeps code beside `task.py` and a
   dataclass context; `refbank_mini` is RefBank-shaped), `tests/models/` adversarial models.
 - `docs/design.md` is the current design; `docs/sandbox.md` the sandbox; `LOG.md` the history.

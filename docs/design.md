@@ -182,6 +182,7 @@ output (1-D JAX arrays included). `log_prob` dispatches to JAX on JAX values, fo
 | `poisson` | count ≥ 0 | rate λ > 0 |
 | `negative_binomial` | count ≥ 0 | mean μ > 0; nuisance `dispersion` r in (1e-3, 100), variance μ + μ²/r |
 | `sequential_action` | 0-based index among legal actions (`n_legal`, `legal_sizes` or `option_sizes`) | a probability vector; optional fixed uniform `lapse` |
+| `sequential_step` | a pair `(index, n_lapse)`: the action's index among the step's candidates (`n_options` in the context; the size for an action outside them) and how many actions the lapse spreads over for it | each candidate's probability, summing to 1 or to 0; scored `log((1 - lapse) p + lapse / n_lapse)`, lapse 0.01 (used with the `sequential_step` contract) |
 | `torch_distribution` | scalar or vector/tensor (e.g. embeddings); optional `event_shape`, `is_discrete` (a declaration the run must agree with), `min_scale` (can only tighten the contract's) | an allowlisted `torch.distributions.Distribution` (used with the `torch_distribution` contract) |
 
 Nuisance parameters are fitted with the model's own (`all_param_bounds`); a model whose
@@ -287,12 +288,29 @@ message exactly; a model that predicts a repeat pins its sigma at `min_scale`, a
 embedding dimensionality each repeat would score about 1,000 nats, which dominates the ranking.
 Not fixed yet.
 
+The `sequential_step` contract (`contracts/sequential_step.py`; fitted by `jax_mle_screened`)
+is think-aloud's `step_prob` contract for sequential tasks, where a trial is one step of a trace.
+The model file defines `PARAM_NAMES` (a list literal), `PARAM_BOUNDS`, `INITIAL_PARAMS`,
+optional `PARAM_TYPES` (`int` parameters are enumerated) and `SEARCH_SPACING`, and
+`step_prob(step, values, params, tables)` in JAX, with optional `state_features`,
+`prepare_versions`, `version_values`, `latent_prior` and `carry_init`/`carry_update`. The task's
+context is `{n_options, sequence}`; the `sequence` (task code) builds the arrays: the observed
+steps of whole visible traces (`fit_arrays`), and per batch of trials the observed steps of their
+traces known to the context plus every candidate action at each trial's snapshot
+(`prediction_plan`). The harness owns think-aloud's objective: the fit maximizes the summed
+`log((1 - lapse) p + lapse / n_legal)` over observed visible steps, `p` mixed over the latent's
+posterior (Bayes' rule along the trace) or along the carried state; every prediction (visible in
+phase 1, held-out step by step in phase 2) is the filtered distribution over a trial's
+candidates, which the `sequential_step` family checks (it sums to 1 or 0) and scores. The filter
+state is recomputed in the worker from the context's earlier steps, so a held-out prediction
+never sees its own action. An action outside the candidates gets probability 0. The Game of 24
+(`examples/game_of_24/`) is its first task. `no_hand_set_numbers` reads `PARAMS`, so it would flag
+this contract's bounds; it is not meant for it. The critic needs `predictive`.
+
 *Planned:* `pymc_full` (the agent writes `build_model(data)` with an observed `y`; a data
 contract forbids `Potential`s on responses; a `nuts` fitter returns per-draw predictions for
-held-out contexts via `pm.set_data`) and `sequential_step` (think-aloud's `step_prob` with a
-harness-owned lapse mixture over legal actions, fitted by `jax_mle`; each held-out step's
-precompiled `History` holds only earlier steps, and filter state may live in the worker
-between steps). Both keep the invariant: contexts arrive step by step, only predictions return.
+held-out contexts via `pm.set_data`). It keeps the invariant: contexts arrive step by step, only
+predictions return.
 
 ## Fitter
 
@@ -320,6 +338,14 @@ class Fitter(Protocol):               # runs in the model worker
 - `torch_mle` (optional `torch` extra): the same for `torch_distribution` models with exact
   PyTorch `float64` autograd gradients through `-model.pointwise_loglik_torch(params, train).sum()`.
   S = 1.
+- `jax_mle_screened` (optional `jax` extra; for `sequential_step`): think-aloud's optimizer.
+  Every combination of `int` parameters is enumerated; per combination, `min(max_starts,
+  starts_per_dim × floats)` uniform starts in normalized coordinates (log-spaced per
+  `SEARCH_SPACING`, or for positive bounds spanning 10× or more) take `screen_iters` L-BFGS-B
+  iterations on a screen of whole groups (`screen_share`, drawn by the seed from the sorted
+  group ids), and the `polished` best run to convergence on all visible data, minimizing the
+  negative mean log-likelihood per step. Every start in one corner fails the model. Defaults
+  8, 32, 15, 0.15, 3. S = 1.
 - `numpyro_nuts` (optional `jax` extra): NUTS with `Uniform` priors over `all_param_bounds`.
   Convergence gate: R-hat ≤ 1.05, rank-normalized bulk ESS ≥ 100, divergences ≤ 0.1%, with one
   refit at `target_accept_prob = 0.95` on a near miss (R-hat ≤ 1.2, ESS ≥ 20, divergences ≤
@@ -625,7 +651,7 @@ incumbent replicates without ever importing statistic code in the harness proces
 - A critic for the `torch_distribution` contract (replicates from the reconstructed
   distributions), and replicates that simulate sequential tasks forward instead of
   conditioning on the human history.
-- The `pymc_full` and `sequential_step` contracts (above).
+- The `pymc_full` contract (above).
 
 ## RefBank, sketched
 

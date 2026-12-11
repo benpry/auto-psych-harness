@@ -14,6 +14,9 @@ What exists:
 - the `predictive` contract; the families `bernoulli`, `categorical_varying`, `poisson`,
   `negative_binomial` and `sequential_action` (or a task's own, named `module:attribute`); the
   fitters `mle`, `jax_mle` and `numpyro_nuts`;
+- the `sequential_step` contract (think-aloud's `step_prob`, with the harness's lapse, latent
+  filter and step-by-step held-out prediction), its family `sequential_step` and its fitter
+  `jax_mle_screened` (think-aloud's screened multistart);
 - model workers that fit on visible data and predict held-out trials step by step, in the OS
   sandbox (`bwrap` on Linux, Seatbelt on macOS); see `docs/sandbox.md`;
 - the agent backends `claude_code`, `codex`, `agy` and `opencode`, sandboxed, with usage limits,
@@ -26,7 +29,7 @@ What exists:
   data, and the largest misfits go into the proposer prompts;
 - the commands `check`, `run`, `check-model`, `status` and `report`.
 
-The `pymc_full` and `sequential_step` contracts are designs only (`docs/design.md`).
+The `pymc_full` contract is a design only (`docs/design.md`).
 
 ## Try it
 
@@ -43,6 +46,12 @@ The toy task (`examples/toy_binary/`) has synthetic binary choices generated fro
 two seed models, and stub proposals: the true model (admitted), a duplicate of a seed and a broken
 model (both rejected). `config_critic.yaml` runs it with the critic on and a stub critic
 (`critic_stats/`) whose statistics show that the seeds ignore the feature `z`.
+
+`examples/game_of_24/` ports think-aloud's Game-of-24 task (people's think-aloud search traces,
+one trial per action) and its seven seed models under the `sequential_step` contract.
+`config_synthetic.yaml` runs it on a synthetic fixture with stub agents; the real traces are not
+in the repository (its README says where they come from and how to check parity with
+think-aloud).
 
 **Calling `run()` from a script.** Model workers are fresh interpreters started as
 `python -m auto_psych_harness.worker`, not `multiprocessing` children, so they never re-import
