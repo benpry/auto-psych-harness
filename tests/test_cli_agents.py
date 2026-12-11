@@ -85,6 +85,16 @@ def test_codex_argv_uses_stdin_marker():
     assert b.uses_stdin(call) is True
 
 
+def test_codex_argv_forces_the_chatgpt_login_unless_api_billing_is_allowed():
+    """codex's auth.json can hold an API-key login; ``forced_login_method`` makes codex refuse
+    it, so a subscription-only run cannot bill the API through it."""
+    call = _make_call(Path("/tmp"), prompt="hello", model="gpt-5")
+    argv = CodexBackend(sandbox=False).argv(call)
+    i = argv.index("-c")
+    assert argv[i + 1] == 'forced_login_method="chatgpt"' and i < argv.index("-")
+    assert "-c" not in CodexBackend(sandbox=False, allow_api_billing=True).argv(call)
+
+
 def test_agy_argv_passes_prompt_as_the_value_of_print():
     """agy's ``-p``/``--print`` takes the prompt as its value (``agy --help``), so the
     prompt must follow ``-p`` directly, after every other flag."""
