@@ -808,3 +808,33 @@ design.md now states the current design only. Background that used to sit there:
   around the run-open checks.
 - **Order run-open refusals before warnings.** Putting `api_billing_policy` before
   `agent_network_policy` means a refused opencode run does not also emit the macOS warning.
+
+## 2026-12-11: first real-agent smoke run on Della (branch smoke-fixes; incomplete)
+
+Number game synthetic fixture, `claude_code` on Ben's subscription, cpu node `della-h12n8` with
+`module load proxy/default`, 2 rounds x 3 slots, critic on. Seeding, replicates, the critic call
+and critic scoring worked inside bwrap; the run exited rc=1 after 28 min during round 1's slots
+(cause not yet read: the ssh session to Della dropped; the coordinator reports a subscription
+usage limit). Game of 24 and RefBank speaker not yet run.
+
+- **Check the docs' model name against the live CLI before a run.** `claude-sonnet-4-5` (the
+  RefBank configs' suggestion) is not available on the subscription; `sonnet` resolves to
+  `claude-sonnet-5-5`, which `MODEL_PRICES` lacks, so a budgeted run would be refused.
+  `claude-sonnet-4-6` works and is priced.
+- **The critic is `predictive`-only**, so `sequential_step` (Game of 24) and
+  `torch_distribution` (RefBank speaker) runs cannot enable it; config load refuses.
+- **One critic call can use most of `max_call_usd`.** The round-1 critic cost $3.14
+  API-equivalent (5.6M cache-read tokens, ~70 exploratory tool calls before writing any
+  statistic). With an incumbent that nests the generating model it found no misfit and kept
+  searching. The critic prompt should say that finding no misfit is a valid result and to write
+  statistics early.
+- **Agents ignore the critic's per-statistic time limit unless they test it.** 3 of 12
+  statistics exceeded 2 s (one statistic over 401 tables); the prompt states the limit but not
+  how to check it.
+- **The sandbox's read-only claude login cannot save a refreshed token.** Della's
+  `~/.claude/.credentials.json` holds an 8-hour access token; an agent that refreshes it inside
+  the sandbox may rotate the refresh token and log the host out. Keep agent calls out of the
+  minutes around expiry and let a host-level `claude -p` refresh it (the smoke job script does
+  this), or use `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`.
+- **Non-interactive bash runs background jobs with SIGINT ignored**; a job script that must
+  stop a run with SIGINT (so in-flight calls finish) needs `set -m`.
