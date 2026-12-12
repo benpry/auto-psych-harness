@@ -38,6 +38,38 @@ def test_estimate_cost_for_known_models_and_provider_prefixes():
     assert estimate_cost("gpt-5", usage) is not None
 
 
+@pytest.mark.parametrize(
+    "model, price",
+    [  # Anthropic's pricing page, 2026-12-11: input, output, cache read, 5-minute cache write
+        ("claude-fable-5-2", (8.0, 40.0, 0.20, 10.0)),
+        ("claude-opus-5-5", (4.0, 20.0, 0.20, 5.0)),
+        ("claude-opus-5", (5.0, 25.0, 0.50, 6.25)),
+        ("claude-opus-4-8", (5.0, 25.0, 0.50, 6.25)),
+        ("claude-opus-4-7", (5.0, 25.0, 0.50, 6.25)),
+        ("claude-opus-4-6", (5.0, 25.0, 0.50, 6.25)),
+        ("claude-opus-4-5", (5.0, 25.0, 0.50, 6.25)),
+        ("claude-sonnet-5-5", (2.0, 10.0, 0.10, 2.50)),
+        ("claude-sonnet-5", (2.0, 10.0, 0.20, 2.50)),
+        ("claude-sonnet-4-6", (3.0, 15.0, 0.30, 3.75)),
+        ("claude-haiku-5-5", (0.10, 0.50, 0.01, 0.125)),
+        ("claude-haiku-4-5", (1.0, 5.0, 0.10, 1.25)),
+    ],
+)
+def test_current_claude_models_have_their_published_prices(model, price):
+    assert spend.lookup_price(model) == ModelPrice(*price)
+
+
+@pytest.mark.parametrize(
+    "alias, model",
+    [("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5"), ("best", "claude-opus-5-5"),
+     ("haiku", "claude-haiku-5-5"), ("fable", "claude-fable-5-2"),
+     ("sonnet[1m]", "claude-sonnet-5-5"), ("opus[1m]", "claude-opus-5-5")],
+)
+def test_claude_code_model_aliases_are_priced_as_the_models_they_resolve_to(alias, model):
+    assert spend.lookup_price(alias) == spend.lookup_price(model)
+    spend.require_priced_model("claude_code", alias, budget_usd=5.0, max_call_usd=1.0)
+
+
 def test_estimate_cost_returns_none_for_unknown_model_never_silent_zero():
     usage = TokenUsage(input_tokens=50_000, output_tokens=10_000)
     assert estimate_cost("mystery-model-9000", usage) is None
