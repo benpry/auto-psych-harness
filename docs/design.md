@@ -503,7 +503,8 @@ entries after the best in rotation by round.
   reads lockbox scores. The lockbox data never reach disk.
 - **Spend and budget.** Each agent call appends to `token_usage.jsonl` and updates
   `run.json["spend"]`. A call's cost is the one the CLI reports, else an estimate from the
-  config's `prices`, then `MODEL_PRICES` (`runtime/spend.py`); an unknown price is marked
+  config's `prices`, then `MODEL_PRICES` (`runtime/spend.py`; Claude Code's aliases such as
+  `sonnet` and `opus` are priced as the models they resolve to); an unknown price is marked
   (`price_unknown`, `cost_usd: null`), never logged as $0. Budgets fail closed: a run with
   `budget_usd` and a real agent is refused when it opens (`require_priced_model`) if its model
   has no price (or none is named, the CLI's default) or `max_call_usd` is unset. Before each
