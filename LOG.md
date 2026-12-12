@@ -838,3 +838,22 @@ usage limit). Game of 24 and RefBank speaker not yet run.
   this), or use `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`.
 - **Non-interactive bash runs background jobs with SIGINT ignored**; a job script that must
   stop a run with SIGINT (so in-flight calls finish) needs `set -m`.
+
+## 2026-12-11: smoke fixes (prices, critic prompt, long-run login)
+
+- **Price tables go stale with each model release; source them from the pricing page.**
+  `MODEL_PRICES` lacked every Claude 5.x model and priced Opus 4.5/4.6 at the Opus 4.1 rate
+  ($15/$75, now $5/$25). All Claude entries now come from
+  platform.claude.com/docs/en/about-claude/pricing (fetched 2026-12-11), cache writes at the
+  5-minute rate; none are derived. Cache-read multipliers differ by model (0.05x on Opus 5.5 and
+  Sonnet 5.5, 0.025x on Fable 5.2), so the old "0.1x input" convention would have been wrong.
+- **Budgets check the config's model string, not the model the CLI reports.**
+  `require_priced_model` and `SpendTracker.record` see `agent.model`, so `model: sonnet` was
+  refused. Claude Code's aliases (and `[1m]`) now map to model IDs in `CLAUDE_CODE_ALIASES`; the
+  aliases move with releases, so docs recommend a pinned ID (`claude-sonnet-5-5`).
+- **Give agents the check, not just the limit.** The critic prompt now carries a `python -c`
+  command that times a statistic on the visible table `n_bootstrap + 1` times plus every
+  replicate (the harness has no check tool), and says that no misfit is a valid result and to
+  write a statistic early. Checked by running the rendered command in a toy critic workspace.
+- **Long claude_code runs need `CLAUDE_CODE_OAUTH_TOKEN`.** Documented in docs/sandbox.md; the
+  run prints a one-line notice at open when claude_code would use its stored login.
