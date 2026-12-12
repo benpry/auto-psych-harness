@@ -400,7 +400,9 @@ class Fitter(Protocol):               # runs in the model worker
   its `auth.json` and `extra_args` that set its login or provider. `agent.allow_api_billing: true` passes the backend's API
   keys (`BACKEND_API_ENV`) instead, so calls bill the API. `opencode` cannot be limited to its
   subscription logins and is refused at run open without the opt-in (`api_billing_policy`;
-  `docs/sandbox.md`).
+  `docs/sandbox.md`). `claude_code` on its stored login (no `CLAUDE_CODE_OAUTH_TOKEN`) also gets
+  a one-line notice: that login's access token lasts about 8 h and cannot be refreshed from
+  inside the sandbox, so long runs should use a `claude setup-token` token.
 
 ## RunConfig
 
@@ -503,7 +505,8 @@ entries after the best in rotation by round.
   reads lockbox scores. The lockbox data never reach disk.
 - **Spend and budget.** Each agent call appends to `token_usage.jsonl` and updates
   `run.json["spend"]`. A call's cost is the one the CLI reports, else an estimate from the
-  config's `prices`, then `MODEL_PRICES` (`runtime/spend.py`); an unknown price is marked
+  config's `prices`, then `MODEL_PRICES` (`runtime/spend.py`; Claude Code's aliases such as
+  `sonnet` and `opus` are priced as the models they resolve to); an unknown price is marked
   (`price_unknown`, `cost_usd: null`), never logged as $0. Budgets fail closed: a run with
   `budget_usd` and a real agent is refused when it opens (`require_priced_model`) if its model
   has no price (or none is named, the CLI's default) or `max_call_usd` is unset. Before each
@@ -615,7 +618,9 @@ by hidden log-likelihood) and **uses the visible data only**:
    `response_derived_columns`, which a replicate cannot keep consistent), the statistics and
    report of the latest earlier round whose critique was scored, and nothing else; its prompt
    (`prompts/critic.md`) gives the task, the incumbent's id, hypothesis and visible-fit
-   parameters. It writes `stat_*.py`. The stub backend maps the call id to a directory of
+   parameters, says that finding no misfit is a valid result and to write a statistic early, and
+   gives a command that times a statistic on the visible table `n_bootstrap + 1` times plus every
+   replicate. It writes `stat_*.py`. The stub backend maps the call id to a directory of
    statistics.
 3. **Scoring.** `evaluate_statistics` (below) scores each statistic on the visible rows, the
    replicates and `n_bootstrap` whole-group bootstraps of the visible rows (BH at 0.05). Workers

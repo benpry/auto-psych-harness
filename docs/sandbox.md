@@ -107,7 +107,27 @@ Caveats:
 - **Refreshed tokens are not saved.** The files are read-only, so a CLI that refreshes its
   token mid-run keeps the new one in memory only. If the provider rotates refresh tokens,
   the host's stored login can become invalid, and the user must log in again on the host.
-  Long-lived tokens (`claude setup-token`) avoid this.
+  Long-lived tokens (`claude setup-token`) avoid this; see below.
+
+### Long runs with `claude_code`
+
+Use a long-lived subscription token for any run that may last hours:
+
+```sh
+claude setup-token                       # on the host, once; prints a token for your subscription
+export CLAUDE_CODE_OAUTH_TOKEN=<token>   # in the shell or job script that starts the run
+```
+
+The harness passes `CLAUDE_CODE_OAUTH_TOKEN` to the agent (table above), and claude then uses it
+instead of the stored login. It bills the subscription, not the API.
+
+Without it, agents use the stored login (`~/.claude/.credentials.json` on Linux), read-only.
+Its access token lasts about 8 h (seen on Della, 2026-12-11). An agent call that starts near or
+after expiry makes claude refresh the token inside the sandbox: the new token cannot be saved,
+and if the refresh rotates the refresh token, the host's stored login stops working and every
+later call (and the host's own `claude`) needs a new `claude /login`. The run prints a one-line
+notice at open in this case. If you must use the stored login, keep runs well under 8 h, or
+refresh it on the host (`claude -p` outside the sandbox) before the token expires.
 
 ## Open channels
 

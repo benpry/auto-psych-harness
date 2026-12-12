@@ -18,7 +18,7 @@ fitter: {name: torch_mle, n_starts: 2}
 agent: {backend: stub}
 # For a real search, replace the agent line with a real backend and a budget, and
 # run on Linux (macOS cannot cut a real agent's network; see docs/design.md):
-# agent: {backend: claude_code, model: claude-sonnet-4-5, timeout_s: 1800}
+# agent: {backend: claude_code, model: claude-sonnet-5-5, timeout_s: 1800}
 # budget_usd: 20.0
 # max_call_usd: 2.0
 rounds: 3

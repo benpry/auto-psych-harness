@@ -289,7 +289,7 @@ def test_opencode_is_refused_without_the_api_billing_opt_in():
     [
         ("codex", {"OPENAI_API_KEY": "sk", "CODEX_HOME": "/nonexistent"}, False, "OPENAI_API_KEY"),
         ("agy", {"GEMINI_API_KEY": "g", "GOOGLE_API_KEY": "g"}, False, "GEMINI_API_KEY, GOOGLE_API_KEY"),
-        ("claude_code", {"OPENAI_API_KEY": "sk"}, False, None),   # not claude's key
+        ("claude_code", {"OPENAI_API_KEY": "sk", "CLAUDE_CODE_OAUTH_TOKEN": "t"}, False, None),   # not claude's key
         ("claude_code", {"ANTHROPIC_API_KEY": "sk"}, True, None),  # opted in: passed on
         ("stub", {"ANTHROPIC_API_KEY": "sk"}, False, None),
     ],
@@ -301,6 +301,25 @@ def test_a_host_api_key_that_is_not_passed_on_gets_a_one_line_notice(capsys, bac
         assert err == ""
     else:
         assert err.count("\n") == 1 and notice in err and "allow_api_billing" in err
+
+
+@pytest.mark.parametrize(
+    "env, allow, notice",
+    [
+        ({}, False, True),                                      # the stored login, read-only
+        ({"ANTHROPIC_API_KEY": "sk"}, True, False),             # opted in: the API key replaces it
+        ({"CLAUDE_CODE_OAUTH_TOKEN": "t"}, False, False),       # a long-lived token
+    ],
+)
+def test_claude_code_on_its_stored_login_gets_a_one_line_notice_about_long_runs(capsys, env, allow, notice):
+    """The sandbox exposes claude's stored login read-only; its access token lasts about 8 h,
+    and a refresh inside the sandbox cannot be saved."""
+    sandbox.api_billing_policy("claude_code", allow_api_billing=allow, env=env)
+    err = capsys.readouterr().err
+    if notice:
+        assert err.count("\n") == 1 and "CLAUDE_CODE_OAUTH_TOKEN" in err and "claude setup-token" in err
+    else:
+        assert err == ""
 
 
 def test_agent_environment_rejects_unknown_backend():

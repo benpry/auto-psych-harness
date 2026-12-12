@@ -6,6 +6,8 @@ When a CLI reports ``cost_usd`` directly, that reported value is used;
 otherwise the cost is estimated from the run's own ``prices`` (if given) and then
 :data:`MODEL_PRICES`. Unknown models are explicitly flagged with
 ``price_unknown: True`` and ``cost_usd: None`` rather than silently recorded as ``$0``.
+Claude Code's model aliases (``sonnet``, ``opus``, ``haiku``, ``fable``, ``best``, with or
+without ``[1m]``) are priced as the models they resolve to (:data:`CLAUDE_CODE_ALIASES`).
 On subscription logins (the default; ``agent.allow_api_billing`` off) nothing is charged, and
 costs and budgets are API-equivalent usage: what the calls would cost on the API.
 
@@ -54,14 +56,24 @@ class ModelPrice:
 
 # Reference USD / 1M token prices. Unknown models return None rather than $0.
 MODEL_PRICES: dict[str, ModelPrice] = {
-    # Anthropic Claude
-    "claude-opus-4-6": ModelPrice(15.0, 75.0, 1.5, 18.75),
-    "claude-opus-4-5": ModelPrice(15.0, 75.0, 1.5, 18.75),
+    # Anthropic Claude: first-party prices from platform.claude.com/docs/en/about-claude/pricing
+    # (2026-12-11); cache writes at the 5-minute rate. Haiku 5.5 at its price for prompts up
+    # to 100K tokens (longer prompts cost 5x).
+    "claude-fable-5-2": ModelPrice(8.0, 40.0, 0.2, 10.0),
+    "claude-opus-5-5": ModelPrice(4.0, 20.0, 0.2, 5.0),
+    "claude-opus-5": ModelPrice(5.0, 25.0, 0.5, 6.25),
+    "claude-opus-4-8": ModelPrice(5.0, 25.0, 0.5, 6.25),
+    "claude-opus-4-7": ModelPrice(5.0, 25.0, 0.5, 6.25),
+    "claude-opus-4-6": ModelPrice(5.0, 25.0, 0.5, 6.25),
+    "claude-opus-4-5": ModelPrice(5.0, 25.0, 0.5, 6.25),
     "claude-opus-4-1": ModelPrice(15.0, 75.0, 1.5, 18.75),
     "claude-opus-4": ModelPrice(15.0, 75.0, 1.5, 18.75),
+    "claude-sonnet-5-5": ModelPrice(2.0, 10.0, 0.1, 2.5),
+    "claude-sonnet-5": ModelPrice(2.0, 10.0, 0.2, 2.5),
     "claude-sonnet-4-6": ModelPrice(3.0, 15.0, 0.3, 3.75),
     "claude-sonnet-4-5": ModelPrice(3.0, 15.0, 0.3, 3.75),
     "claude-sonnet-4": ModelPrice(3.0, 15.0, 0.3, 3.75),
+    "claude-haiku-5-5": ModelPrice(0.1, 0.5, 0.01, 0.125),
     "claude-haiku-4-5": ModelPrice(1.0, 5.0, 0.1, 1.25),
     "claude-3-7-sonnet": ModelPrice(3.0, 15.0, 0.3, 3.75),
     "claude-3-5-sonnet": ModelPrice(3.0, 15.0, 0.3, 3.75),
@@ -83,16 +95,32 @@ MODEL_PRICES: dict[str, ModelPrice] = {
 }
 
 
+# What Claude Code's aliases resolve to on a subscription or the Anthropic API
+# (code.claude.com/docs/en/model-config, 2026-12-11). They move to newer models over time;
+# name a model ID in the run config to pin one.
+CLAUDE_CODE_ALIASES: dict[str, str] = {
+    "sonnet": "claude-sonnet-5-5",
+    "opus": "claude-opus-5-5",
+    "best": "claude-opus-5-5",
+    "haiku": "claude-haiku-5-5",
+    "fable": "claude-fable-5-2",
+}
+
+
 def _normalize_model(model: str) -> str:
-    name = model.strip().lower()
+    """Lower-case ``model`` and drop a provider prefix, a date suffix and Claude Code's
+    ``[1m]`` suffix; a Claude Code alias becomes the model ID it resolves to."""
+    name = model.strip().lower().removesuffix("[1m]")
     if "/" in name:
         name = name.rsplit("/", 1)[1]
-    return _DATE_SUFFIX.sub("", name)
+    name = _DATE_SUFFIX.sub("", name)
+    return CLAUDE_CODE_ALIASES.get(name, name)
 
 
 def lookup_price(model: str | None, prices: Mapping[str, ModelPrice] | None = None) -> ModelPrice | None:
     """Return the :class:`ModelPrice` for ``model`` from ``prices`` (the run's own, by
-    model name) or else :data:`MODEL_PRICES`, or ``None`` if unknown."""
+    model name) or else :data:`MODEL_PRICES`, or ``None`` if unknown. A Claude Code alias
+    (:data:`CLAUDE_CODE_ALIASES`) is priced as the model it resolves to."""
     if not model:
         return None
     normalized = _normalize_model(model)

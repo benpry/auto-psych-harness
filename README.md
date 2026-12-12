@@ -41,8 +41,8 @@ uv sync
 uv run auto-psych-harness check --config examples/toy_binary/config.yaml    # sandbox, task, splits, seeds; writes nothing
 uv run auto-psych-harness run --config examples/toy_binary/config.yaml      # writes examples/toy_binary/runs/toy
 uv run auto-psych-harness status --config examples/toy_binary/config.yaml   # or report, for a Markdown summary
-uv run pytest -m "not slow"   # the fast suite: 722 tests in about 20 s
-uv run pytest                 # everything: 308 more tests, about 40 min (model workers, the sandbox, the CLI, the loop and MCMC)
+uv run pytest -m "not slow"   # the fast suite: 742 tests in about 20 s
+uv run pytest                 # everything: 311 more tests, about 40 min (model workers, the sandbox, the CLI, the loop and MCMC)
 ```
 
 The toy task (`examples/toy_binary/`) has synthetic binary choices generated from a known model,
@@ -60,6 +60,14 @@ one trial per action) and its seven seed models under the `sequential_step` cont
 `config_synthetic.yaml` runs it on a synthetic fixture with stub agents; the real traces are not
 in the repository (its README says where they come from and how to check parity with
 think-aloud).
+
+**Real agents.** Replace a config's `agent: {backend: stub}` with a real backend and model, for
+example `agent: {backend: claude_code, model: claude-sonnet-5-5, timeout_s: 1800}`, and set
+`budget_usd` and `max_call_usd` (`MODEL_PRICES` in `runtime/spend.py` prices current Claude
+models and Claude Code's aliases such as `sonnet`). Run real agents on Linux (`docs/sandbox.md`).
+For `claude_code` runs that may last hours, set `CLAUDE_CODE_OAUTH_TOKEN` from
+`claude setup-token` (a subscription token): the stored login's access token lasts about 8 h and
+cannot be refreshed from inside the sandbox (`docs/sandbox.md`, "Long runs with `claude_code`").
 
 **Calling `run()` from a script.** Model workers are fresh interpreters started as
 `python -m auto_psych_harness.worker`, not `multiprocessing` children, so they never re-import
