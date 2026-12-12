@@ -285,7 +285,15 @@ def api_billing_policy(
     ``forced_login_method="chatgpt"``, would log out of it and delete the file; and so is
     ``codex`` with ``extra_args`` that set its login or provider (:data:`CODEX_BILLING_KEYS`).
     A host API key of the backend's (:data:`BACKEND_API_ENV`) that will not be passed on gets a
-    one-line notice on stderr."""
+    one-line notice on stderr, as does ``claude_code`` on its stored login (no
+    ``CLAUDE_CODE_OAUTH_TOKEN``, and no API key in use): the sandbox exposes that login
+    read-only, its access token lasts about 8 h, and a refresh inside the sandbox cannot be
+    saved."""
+    if backend == "claude_code" and not env.get("CLAUDE_CODE_OAUTH_TOKEN") and not (
+            allow_api_billing and env.get("ANTHROPIC_API_KEY")):
+        print("notice: claude_code agents use the stored claude login read-only, whose access token "
+              "lasts about 8 h; for long runs set CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token` "
+              "(docs/sandbox.md)", file=sys.stderr)
     if allow_api_billing or backend not in BACKEND_API_ENV:
         return
     if backend == "opencode":
