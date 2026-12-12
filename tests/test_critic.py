@@ -778,6 +778,19 @@ class TestCriticPrompts:
         from auto_psych_harness.prompts import critic_prompt
 
         text = critic_prompt(task_description="TASK TEXT", incumbent_summary="INCUMBENT TEXT",
-                             group_column="stimulus", max_stats=12, per_stat_timeout_s=2.0)
+                             group_column="stimulus", max_stats=12, per_stat_timeout_s=2.0, n_bootstrap=37)
         assert "TASK TEXT" in text and "INCUMBENT TEXT" in text and "stimulus" in text
         assert "$" not in text
+
+    def test_the_critic_prompt_says_no_misfit_is_a_result_to_write_early_and_how_to_time_a_statistic(self):
+        """The first real critic call explored for ~70 tool calls before writing anything, on an
+        incumbent that nested the true model, and 3 of its 12 statistics hit the time limit."""
+        from auto_psych_harness.prompts import critic_prompt
+
+        text = critic_prompt(task_description="T", incumbent_summary="I", group_column="g", max_stats=12,
+                             per_stat_timeout_s=2.0, n_bootstrap=37)
+        assert "no substantial misfit is a valid" in text
+        assert "first `stat_*.py` early" in text
+        # A command that times a statistic on as many tables as the harness scores it on.
+        assert "time.perf_counter()" in text and "[human] * (37 + 1)" in text
+        assert "data/replicates/rep_*.jsonl" in text and "test_statistic(" in text

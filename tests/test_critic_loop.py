@@ -60,6 +60,7 @@ def test_the_toy_runs_end_to_end_with_the_critic_on(cfg):
     # The critic saw the incumbent's description and visible data with its replicates.
     critic_prompt = prompt(cfg, "round_001/critic")
     assert "seed__bias" in critic_prompt and "fixed rate" in critic_prompt
+    assert f"[human] * ({cfg.critic.n_bootstrap} + 1)" in critic_prompt   # its timing check uses the run's count
     ws = cfg.run_dir / "rounds/round_001/critic/workspace"
     assert len(list((ws / "data/replicates").glob("rep_*.jsonl"))) == 100
     assert (cfg.run_dir / "rounds/round_001/critic/critiques.md").read_text().count("stat_") >= 2
