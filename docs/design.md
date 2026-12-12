@@ -400,7 +400,9 @@ class Fitter(Protocol):               # runs in the model worker
   its `auth.json` and `extra_args` that set its login or provider. `agent.allow_api_billing: true` passes the backend's API
   keys (`BACKEND_API_ENV`) instead, so calls bill the API. `opencode` cannot be limited to its
   subscription logins and is refused at run open without the opt-in (`api_billing_policy`;
-  `docs/sandbox.md`).
+  `docs/sandbox.md`). `claude_code` on its stored login (no `CLAUDE_CODE_OAUTH_TOKEN`) also gets
+  a one-line notice: that login's access token lasts about 8 h and cannot be refreshed from
+  inside the sandbox, so long runs should use a `claude setup-token` token.
 
 ## RunConfig
 
@@ -616,7 +618,9 @@ by hidden log-likelihood) and **uses the visible data only**:
    `response_derived_columns`, which a replicate cannot keep consistent), the statistics and
    report of the latest earlier round whose critique was scored, and nothing else; its prompt
    (`prompts/critic.md`) gives the task, the incumbent's id, hypothesis and visible-fit
-   parameters. It writes `stat_*.py`. The stub backend maps the call id to a directory of
+   parameters, says that finding no misfit is a valid result and to write a statistic early, and
+   gives a command that times a statistic on the visible table `n_bootstrap + 1` times plus every
+   replicate. It writes `stat_*.py`. The stub backend maps the call id to a directory of
    statistics.
 3. **Scoring.** `evaluate_statistics` (below) scores each statistic on the visible rows, the
    replicates and `n_bootstrap` whole-group bootstraps of the visible rows (BH at 0.05). Workers
