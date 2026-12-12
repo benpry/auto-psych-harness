@@ -709,7 +709,7 @@ class Run:
                                f"Hypothesis: {entry.origin()['hypothesis'].strip() or '(none given)'}\n\n"
                                f"Parameters fitted to the visible data: {params}"),
             group_column=self.task.group_column, max_stats=MAX_STATS,
-            per_stat_timeout_s=DEFAULT_PER_STAT_TIMEOUT_S)
+            per_stat_timeout_s=DEFAULT_PER_STAT_TIMEOUT_S, n_bootstrap=self.cfg.critic.n_bootstrap)
         self._acquire_budget_slot()
         try:
             shutil.rmtree(workspace, ignore_errors=True)

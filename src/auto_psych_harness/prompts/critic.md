@@ -44,10 +44,32 @@ Rules for every `stat_*.py`:
 
 - Must be a regular file (never a symlink) and self-contained.
 - Must be fast: the harness enforces a per-statistic time limit (`$per_stat_timeout_s` s across the
-  human table, all replicates, and all human bootstrap resamples).
+  human table, all replicates, and all $n_bootstrap human bootstrap resamples).
 - Must not mutate `df` in place, perform network or filesystem I/O, or depend on random state.
 - Must handle bootstrap resamples where some groups appear multiple times or are absent (never
   crash on missing categories or empty subsets).
+
+## How to work
+
+- Finding no substantial misfit is a valid and useful result. If the incumbent reproduces the
+  patterns you check, keep the statistics that show it and finish; do not keep searching for a
+  discrepancy.
+- Write a first `stat_*.py` early, after a brief look at the data, then compare, revise, and add.
+- Before you finish, time each statistic on as many tables as the harness scores it on (the
+  visible table stands in for the bootstrap resamples), replacing `stat_NAME`:
+
+  ```sh
+  python -c "
+  import glob, time, pandas as pd, stat_NAME as s
+  human = pd.read_json('data/visible.jsonl', lines=True)
+  tables = [human] * ($n_bootstrap + 1) + [pd.read_json(p, lines=True) for p in glob.glob('data/replicates/rep_*.jsonl')]
+  start = time.perf_counter()
+  for t in tables: s.test_statistic(t)
+  print(f'{time.perf_counter() - start:.2f} s')"
+  ```
+
+  Keep it under half of $per_stat_timeout_s s (the harness's machine may be slower); a slower
+  statistic is scored as an error. Vectorize with pandas or numpy instead of looping over rows.
 
 ## Designing informative statistics
 
