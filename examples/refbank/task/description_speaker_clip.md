@@ -5,6 +5,7 @@
   sets and the reference images below, those that have an image file;
   images without one are absent;
 - `reference_means`: image id -> the mean utterance embedding over the
-  reference games for that image, for every reference image that has an
-  image embedding (the same for every trial). Image and utterance
-  embeddings come from different models and live in different spaces.
+  training (visible or reference) games for that image, for every image in
+  them that has an image embedding (the same for every trial). Image and
+  utterance embeddings come from different models and live in different
+  spaces.

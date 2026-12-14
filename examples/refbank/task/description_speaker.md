@@ -26,9 +26,10 @@ vectors have unit length. Return a continuous distribution with
   game), `room_num` (some games run several rooms in parallel, sharing trial
   numbers), `game_id`, `describer` (who describes this trial);
 - `population_mean` (an `(n, D)` array): the mean embedding of what
-  describers in other games (reference games, never predicted) said about
-  this target, or about all images when the target has no such description;
-  `population_count`: how many descriptions of the target that mean pools;
+  describers in other training games (never the current game, and never any
+  held-out split) said about this target, or about all images in those games
+  when the target has no such description; `population_count`: how many
+  descriptions of the target that mean pools;
 - `history`: every earlier trial of the game, in every room, oldest first,
   each with its `trial_num`, `room_num`, `describer`, `rep_num`, `target`,
   `option_set`, all its `messages` (each `{"role": "describer" or "matcher",

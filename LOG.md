@@ -857,3 +857,19 @@ usage limit). Game of 24 and RefBank speaker not yet run.
   write a statistic early. Checked by running the rendered command in a toy critic workspace.
 - **Long claude_code runs need `CLAUDE_CODE_OAUTH_TOKEN`.** Documented in docs/sandbox.md; the
   run prints a one-line notice at open when claude_code would use its stored login.
+
+## 2026-12-14: RefBank visible-split LOGO population means (branch refbank-visible-means)
+
+- **Compute population context statistics in a post-split `prepare_visible` hook rather than
+  holding out extra games or duplicating split logic in the task.** Giving `Run._open()` an
+  optional `task.prepare_visible(visible_rows.copy())` hook right after splitting and before
+  `reveal_steps`/`model_data` keeps 100% of games in the splits (`DEFAULT_REFERENCE_FRACTION = 0.0`)
+  and stays compatible with every split strategy (`hash`, `column`, `values`) with zero held-out
+  leakage.
+- **On visible trials, use exact Leave-One-Game-Out (LOGO) means with a LOGO global-mean
+  fallback.** Subtracting `(game, target)` sums/counts from visible `target` sums/counts prevents
+  a visible game's own utterances from entering its `population_mean` while matching full visible
+  means on held-out trials (where visible-game counts are zero) without `0/0` NaNs.
+- **Guard numeric options against booleans and non-finite floats in both loader and task
+  constructor.** Rejecting `bool`, `nan`, `inf`, `< 0`, or `>= 1` in `validate_reference_fraction`
+  catches invalid `reference_fraction` values before data loading or splitting.

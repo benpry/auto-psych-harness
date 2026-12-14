@@ -199,17 +199,18 @@ outcome; and every earlier trial of the game (any room, excluded ones too) with 
 options, all messages with roles, each matcher's choice and whether it was correct, and its
 utterance embedding. Models return a `torch.distributions` distribution over the embedding.
 
-**Reference games (a design addition awaiting Ben's sign-off).** A model in the
+**Population means (`reference_fraction=0.0` by default).** A model in the
 `torch_distribution` contract fits scalar parameters only,
 and a held-out game's context never shows another game's utterances, so a model could not learn
-what people usually say about an image. The task therefore sets aside a fifth of the games
-(`reference_fraction=0.2`, picked by a hash of `game_id`). They are never predicted, are in no
-split, and give each image's mean utterance embedding: `population_mean` per trial, and with the
-CLIP option `reference_means` for every reference image. A different fraction is a task option.
-The alternative is to compute the population means from the visible split's games only (no games
-set aside); the task cannot see the run's split, so that would mean the task assigning splits
-itself (`split: {strategy: column}`) and failing if a config used another split, or the harness
-computing the means.
+what people usually say about an image. By default (`reference_fraction=0.0`), all games stay in
+the modeled splits and `SpeakerTask.prepare_visible` (called by the harness on a copy of the
+visible split before building contexts) computes population statistics from the visible split only:
+each trial's `population_mean` and `population_count` use exact Leave-One-Game-Out (LOGO) over
+visible games (falling back to the LOGO visible global mean when a target has no other visible
+game), and with CLIP `reference_means` holds per-image visible means. Held-out trials receive the
+full visible means and never leak into visible or other held-out trials. Setting
+`reference_fraction=0.2` (or any value in `(0, 1)`) on `SpeakerTask` toggles back to holding out
+a hashed fraction of games outside every split to supply `reference_means`.
 
 **The CLIP option** (`task_speaker_clip.py`, off by default) adds `image_embeddings`: image id ->
 CLIP image embedding, for the images in the trials' option sets and the reference images. The
@@ -292,14 +293,14 @@ Speaker seeds (`task/seeds/speaker/torch_distribution/`, and `seeds/speaker_clip
   image space to utterance space over the other reference images, more so for targets with few
   reference descriptions.
 
-Held-out (hidden) log densities on the fixture, in nats over the split: `population_mean` 35.0,
-`clip_kernel` 65.6, `repeat_or_population` 651.6.
+Held-out (hidden) log densities on the fixture, in nats over the split: `population_mean` 186.5,
+`clip_kernel` 187.3, `repeat_or_population` 1102.1.
 
 ### Speaker task: size
 
 At 768 dimensions the whole of RefBank does not fit one model reply. RefBank has 149,654
-trials in 2,774 games (the RefBank dataset paper, Table 2). With a fifth of the games set aside
-for reference and 60% of the rest visible, that is about 72,000 visible trials. Two caps apply to a reply (`docs/design.md`):
+trials in 2,774 games (the RefBank dataset paper, Table 2). With all games kept
+(`reference_fraction=0.0`) and 60% visible, that is about 89,800 visible trials. Two caps apply to a reply (`docs/design.md`):
 
 - **Elements** (`max_dist_elements`, default 2^22): a 768-D `Normal` spans 768 elements per
   trial, so the default fits about 5,400 trials. The run refuses to open, naming the value
@@ -315,10 +316,10 @@ for reference and 60% of the rest visible, that is about 72,000 visible trials. 
   check does not cover this cap.
 
 So the speaker task takes a dataset subset (`datasets=`), and the real-data task files model
-`hawkins2020_characterizing` only: 12,376 trials, about 5,900 visible. The configs set
-`max_dist_elements: 12000000`, enough for a two-component mixture (9.1 million elements, about
-0.5 GB at peak). To model more, add datasets to `datasets` in `task/task_speaker*.py`, keep the
-visible trials under about 21,800 (about 45,000 speaker trials in all), and raise
+`hawkins2020_characterizing` only: 12,376 trials, about 7,426 visible. The configs set
+`max_dist_elements: 15000000`, enough for a two-component mixture (11.4 million elements, about
+0.6 GB at peak). To model more, add datasets to `datasets` in `task/task_speaker*.py`, keep the
+visible trials under about 21,800 (about 36,000 speaker trials in all), and raise
 `max_dist_elements` to at least 1,538 times the visible trials. Lower-dimensional embeddings
 would also fit more.
 

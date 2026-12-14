@@ -121,6 +121,12 @@ class Task(Protocol):
     rows). Every listed value must occur in the data, compared as strings (so YAML `1` does not
     match data `1.0`), else `TaskError`: a typo must not send the groups it meant to hold out
     to `visible`.
+- **Optional post-split visible hook (`prepare_visible(visible_rows: pd.DataFrame) -> None`).**
+  Right after splitting and before `reveal_steps` and `model_data` build any context, `Run._open()`
+  calls `task.prepare_visible(rows["visible"].copy())` if defined. Tasks that compute
+  population-level context features (such as RefBank speaker's Leave-One-Game-Out means) use this
+  hook so those features come strictly from the visible split without leaking hidden or lockbox
+  data and without duplicating split logic in the task.
 - **`context(rows, history)`** gives models everything they may read about `rows`, which come
   without the response and `response_derived_columns`. `history` holds rows with responses; a
   trial's context may use the earlier trials of its own group. The visible split's context is
@@ -707,14 +713,18 @@ repetition and describer and the game's earlier trials (all messages, choices, c
 utterance embeddings, the embeddings taken only from the revealed `history`). Embeddings are
 computed once by `data_gen/embed_speaker.py` (sentence-transformers, default all-mpnet-base-v2;
 the `refbank-embeddings` extra) and cached as npz in the data folder; the task never runs a model.
-A hashed fifth of games are reference games, in no split, whose utterances give per-image
-population means: scalar `PARAMS` cannot learn a 768-D mean, and held-out contexts never show
-other games. This set-aside is a design addition awaiting Ben's sign-off; the alternative is means
-from the visible split's games only, which needs the task or the harness to know the split. The
-utterance includes describer messages marked irrelevant and those sent after the choice, also
-pending Ben's decision. The CLIP option adds image embeddings (default `openai/clip-vit-base-patch32`) keyed
-by image id. A `datasets` subset keeps replies under the element and byte caps: all of RefBank at
-768 dimensions exceeds the worker's 512 MiB reply cap, so the real-data task files model
-`hawkins2020_characterizing` (README, "Speaker task: size").
+By default (`reference_fraction=0.0`), all games stay in the modeled splits and
+`SpeakerTask.prepare_visible` computes per-image population statistics from the visible split only:
+exact Leave-One-Game-Out (LOGO) means and counts on visible trials and full visible means and
+counts on held-out trials (falling back to the LOGO visible global mean), plus per-image visible
+`reference_means` for CLIP. Scalar `PARAMS` cannot learn a 768-D mean, and held-out contexts never
+show other games, so deriving them from the visible split gives every game's data without leaking
+any hidden or lockbox response. Setting `reference_fraction` in `(0, 1)` (e.g. `0.2`) toggles
+back to holding out a hashed fraction of games outside every split. The utterance includes describer
+messages marked irrelevant and those sent after the choice, pending Ben's decision. The CLIP option
+adds image embeddings (default `openai/clip-vit-base-patch32`) keyed by image id. A `datasets`
+subset keeps replies under the element and byte caps: all of RefBank at 768 dimensions exceeds the
+worker's 512 MiB reply cap, so the real-data task files model `hawkins2020_characterizing` (README,
+"Speaker task: size").
 `tests/tasks/refbank_mini` is an older synthetic stand-in. `tests/tasks/refbank_embeddings` is
 a Hawkins-2020-style utterance-embedding stand-in for the `torch_distribution` contract.
