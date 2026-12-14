@@ -324,16 +324,23 @@ def test_the_context_has_the_current_trial_without_its_utterance_and_the_populat
     from auto_psych_harness.task import model_data
     task = speaker_task()
     df = task.load_data()
+    task.prepare_visible(df)
     ctx = model_data(task, df).context
     assert set(ctx) == {"game_id", "room_num", "trial_num", "rep_num", "describer", "option_set", "target",
                         "population_mean", "population_count", "history"}
     assert all(len(v) == len(df) for v in ctx.values())
     assert ctx["target"] == df["target"].tolist() and ctx["describer"] == df["describer"].tolist()
-    data = task._data
-    for i, target in enumerate(ctx["target"]):
-        want = data.reference_means.get(target, data.reference_global_mean)
-        np.testing.assert_array_equal(ctx["population_mean"][i], want)
-        assert ctx["population_count"][i] == data.reference_counts.get(target, 0)
+    for i, (game, target) in enumerate(zip(ctx["game_id"], ctx["target"])):
+        other = df[(df["target"] == target) & (df["game_id"] != game)]
+        if len(other):
+            want_mean = np.mean(np.stack(other["utterance_embedding"]), axis=0)
+            want_count = len(other)
+        else:
+            other_all = df[df["game_id"] != game]
+            want_mean = np.mean(np.stack(other_all["utterance_embedding"]), axis=0)
+            want_count = 0
+        np.testing.assert_allclose(ctx["population_mean"][i], want_mean)
+        assert ctx["population_count"][i] == want_count
     assert ctx["population_mean"].shape == (len(df), 16) and ctx["population_mean"].dtype == np.float64
 
 
@@ -341,6 +348,7 @@ def test_the_history_holds_every_earlier_trial_of_the_game_with_its_utterance_em
     from auto_psych_harness.task import model_data
     task = speaker_task()
     df = task.load_data()
+    task.prepare_visible(df)
     ctx = model_data(task, df).context
     emb = dict(zip(df["trial_id"], df["utterance_embedding"]))
     trials = raw("trials.csv")
@@ -373,6 +381,7 @@ def test_history_entries_are_shared_objects_so_contexts_pickle_in_linear_size():
     from auto_psych_harness.task import model_data
     task = speaker_task()
     df = task.load_data()
+    task.prepare_visible(df)
     ctx = model_data(task, df).context
     i = max(range(len(df)), key=lambda k: len(ctx["history"][k]))
     j = next(k for k in range(len(df)) if ctx["game_id"][k] == ctx["game_id"][i] and len(ctx["history"][k]) > 3)
@@ -387,6 +396,7 @@ def test_held_out_trials_are_revealed_causally_without_their_utterances():
     from auto_psych_harness.task import reveal_steps
     task = speaker_task()
     df = task.load_data()
+    task.prepare_visible(df)
     emb = dict(zip(zip(df["game_id"], df["trial_num"], df["room_num"]), df["utterance_embedding"]))
     for step in reveal_steps(task, df):
         assert "utterance_embedding" not in step.context and "utterance_text" not in step.context
@@ -402,24 +412,27 @@ def test_the_clip_option_adds_image_embeddings_and_reference_means_keyed_by_imag
     from auto_psych_harness.task import model_data
     task = speaker_task(clip=True)
     df = task.load_data()
+    task.prepare_visible(df)
     ctx = model_data(task, df).context
     plain = speaker_task()
-    assert set(ctx) == set(model_data(plain, plain.load_data()).context) | {"image_embeddings", "reference_means"}
+    plain_df = plain.load_data()
+    plain.prepare_visible(plain_df)
+    assert set(ctx) == set(model_data(plain, plain_df).context) | {"image_embeddings", "reference_means"}
     sd = speaker_data()
     img = sd.read_cache(sd.cache_path(SPEAKER_FIXTURE, "images", FIXTURE_IMAGE_MODEL))
     cached = dict(zip(img["keys"].tolist(), img["embeddings"].astype(np.float64)))
     shown = {i for s in ctx["option_set"] for i in s} | set(ctx["target"])
-    data = task._data
+    stats = task._visible_stats
     # the images shown, and the reference images (so a model can compare the target with them)
-    assert set(ctx["image_embeddings"]) == (shown | set(data.reference_means)) & set(cached)
+    assert set(ctx["image_embeddings"]) == (shown | set(stats.means)) & set(cached)
     assert "img_12" in shown and "img_12" not in ctx["image_embeddings"]
     few = model_data(task, df[df["game_id"] == df["game_id"].iloc[0]]).context
     assert set(few["reference_means"]) <= set(few["image_embeddings"])
     for k, v in ctx["image_embeddings"].items():
         np.testing.assert_array_equal(v, cached[k])
-    assert set(ctx["reference_means"]) == set(data.reference_means) & set(cached)
+    assert set(ctx["reference_means"]) == set(stats.means) & set(cached)
     for k, v in ctx["reference_means"].items():
-        np.testing.assert_array_equal(v, data.reference_means[k])
+        np.testing.assert_allclose(v, stats.means[k])
 
 
 def test_the_tasks_for_real_data_read_task_data_with_the_default_models():
@@ -571,7 +584,9 @@ def test_the_speaker_seeds_pass_the_torch_distribution_contract(clip):
     from auto_psych_harness.families import get_family
     from auto_psych_harness.task import model_data
     task = speaker_task(clip)
-    data = model_data(task, task.load_data())
+    df = task.load_data()
+    task.prepare_visible(df)
+    data = model_data(task, df)
     seeds = task.seed_models("torch_distribution")
     want = {"population_mean", "repeat_or_population"} | ({"clip_kernel"} if clip else set())
     assert set(seeds) == want
@@ -596,12 +611,12 @@ def test_the_speaker_configs_fix_a_minimum_scale_and_use_the_torch_fitter(name):
 @pytest.mark.parametrize("name", ["config_speaker.yaml", "config_speaker_clip.yaml"])
 def test_the_real_data_configs_raise_the_element_cap_for_the_default_subset(name):
     """hawkins2020_characterizing has 12,376 trials (RefBank paper, Table 2);
-    with a fifth of games kept for reference means and 60% of the rest
-    visible, about 5,900 visible trials at 768 dimensions, and a two-component
-    mixture spans 2 x 768 + 2 elements per trial."""
+    with all games kept (reference_fraction=0.0) and 60% visible, about 7,426
+    visible trials at 768 dimensions, and a two-component mixture spans
+    2 x 768 + 2 elements per trial."""
     from auto_psych_harness.config import load_config
     cap = load_config(REFBANK / name).contract_options["max_dist_elements"]
-    visible = 12_376 * 0.8 * 0.6
+    visible = 12_376 * 0.6
     assert cap >= 1.1 * visible * (2 * 768 + 2)
 
 
@@ -662,3 +677,176 @@ def test_embedding_a_subset_leaves_the_full_cache_alone_and_the_task_reads_eithe
     subset.unlink()   # without its own cache, a subset reads the full one
     assert len(sd.load_speaker_data(data, utterance_model="m", datasets=("other2020_dataset",),
                                     reference_fraction=0.0).rows) == len(rows)
+
+
+# --- visible-split LOGO population means and reference_fraction toggle -------------------------------
+
+
+def test_default_reference_fraction_is_zero_and_invalid_values_raise(tmp_path):
+    sd = speaker_data()
+    if str(TASK_DIR) not in sys.path:
+        sys.path.append(str(TASK_DIR))
+    st = importlib.import_module("refbank_speaker_task")
+    assert sd.DEFAULT_REFERENCE_FRACTION == 0.0
+    task = speaker_task()
+    assert task.reference_fraction == 0.0
+
+    data = copy_tables(tmp_path / "d")
+    write_fake_utterance_cache(data)
+    loaded = sd.load_speaker_data(data, utterance_model="fake-model")
+    assert len(loaded.rows) == len(sd.speaker_trials(data))
+    assert set(loaded.records) == set(raw("trials.csv")["game_id"])
+    assert loaded.reference_means == {} and loaded.reference_counts == {} and loaded.reference_global_mean is None
+
+    for bad in (True, False, -0.1, 1.0, 1.5, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            st.SpeakerTask(SPEAKER_FIXTURE, utterance_model=FIXTURE_UTTERANCE_MODEL, reference_fraction=bad)
+        with pytest.raises(ValueError):
+            sd.load_speaker_data(data, utterance_model="fake-model", reference_fraction=bad)
+
+
+def test_visible_population_stats_computes_exact_logo_means_and_fallbacks():
+    sd = speaker_data()
+    empty = pd.DataFrame(columns=["game_id", "target", "utterance_embedding"])
+    empty_stats = sd.compute_visible_population_stats(empty)
+    assert empty_stats.means == {}
+    m, c = empty_stats.mean_and_count("g1", "a")
+    assert m.shape == (0,) and c == 0
+
+    # Single visible game: LOGO for that game has 0 remaining trials -> zero vector, count 0.
+    one_game = pd.DataFrame({
+        "game_id": ["g1", "g1"],
+        "target": ["a", "b"],
+        "utterance_embedding": [np.array([1.0, 3.0]), np.array([3.0, 5.0])],
+    })
+    one_stats = sd.compute_visible_population_stats(one_game)
+    m_in, c_in = one_stats.mean_and_count("g1", "a")
+    np.testing.assert_array_equal(m_in, np.array([0.0, 0.0]))
+    assert c_in == 0
+    m_out, c_out = one_stats.mean_and_count("heldout", "a")
+    np.testing.assert_allclose(m_out, np.array([1.0, 3.0]))
+    assert c_out == 1
+
+    # Multi-game: target "a" in g1 & g2; target "only_g1" only in g1 -> falls back to LOGO global mean (g2).
+    multi = pd.DataFrame({
+        "game_id": ["g1", "g1", "g2", "g2"],
+        "target": ["a", "only_g1", "a", "b"],
+        "utterance_embedding": [
+            np.array([10.0, 0.0]),
+            np.array([20.0, 20.0]),
+            np.array([2.0, 4.0]),
+            np.array([6.0, 8.0]),
+        ],
+    })
+    stats = sd.compute_visible_population_stats(multi)
+    m, c = stats.mean_and_count("g1", "a")
+    np.testing.assert_allclose(m, np.array([2.0, 4.0]))
+    assert c == 1
+    m, c = stats.mean_and_count("g1", "only_g1")
+    np.testing.assert_allclose(m, np.array([4.0, 6.0]))   # mean of g2's trials
+    assert c == 0
+    m, c = stats.mean_and_count("heldout", "a")
+    np.testing.assert_allclose(m, np.array([6.0, 2.0]))   # mean of g1 + g2 for target "a"
+    assert c == 2
+    m, c = stats.mean_and_count("heldout", "unseen")
+    np.testing.assert_allclose(m, np.array([9.5, 8.0]))   # full visible global mean
+    assert c == 0
+    np.testing.assert_allclose(stats.means["a"], np.array([6.0, 2.0]))
+    np.testing.assert_allclose(stats.means["only_g1"], np.array([20.0, 20.0]))
+    np.testing.assert_allclose(stats.means["b"], np.array([6.0, 8.0]))
+
+
+def test_speaker_task_requires_prepare_visible_when_ref_fraction_is_zero_and_handles_empty_rows():
+    task = speaker_task()
+    df = task.load_data()
+    with pytest.raises(RuntimeError, match="prepare_visible"):
+        task.context(df.iloc[:2], df.iloc[:0])
+    task.prepare_visible(df)
+    empty_ctx = task.context(df.iloc[:0], df.iloc[:0])
+    assert empty_ctx["population_mean"].shape == (0, 16)
+    assert empty_ctx["population_count"].shape == (0,)
+    # Reloading resets _visible_stats.
+    df2 = task.load_data()
+    with pytest.raises(RuntimeError, match="prepare_visible"):
+        task.context(df2.iloc[:2], df2.iloc[:0])
+
+
+def test_visible_split_population_means_have_zero_hidden_or_lockbox_leakage(tmp_path):
+    from auto_psych_harness.config import SplitConfig
+    from auto_psych_harness.split import assign_splits
+    from auto_psych_harness.task import model_data, reveal_steps
+    if str(TASK_DIR) not in sys.path:
+        sys.path.append(str(TASK_DIR))
+    st = importlib.import_module("refbank_speaker_task")
+    sd = speaker_data()
+
+    data = tmp_path / "data"
+    data.mkdir()
+    for name in TABLE_FILES:
+        (data / name).write_bytes((SPEAKER_FIXTURE / name).read_bytes())
+    utt_src = sd.read_cache(sd.cache_path(SPEAKER_FIXTURE, "utterances", FIXTURE_UTTERANCE_MODEL))
+    img_src = sd.read_cache(sd.cache_path(SPEAKER_FIXTURE, "images", FIXTURE_IMAGE_MODEL))
+    sd.write_cache(sd.cache_path(data, "images", FIXTURE_IMAGE_MODEL),
+                   keys=img_src["keys"], embeddings=img_src["embeddings"], model=FIXTURE_IMAGE_MODEL)
+
+    trials_df = sd.speaker_trials(data)
+    assignment = assign_splits(trials_df, "game_id", SplitConfig())
+    which = trials_df["game_id"].map(assignment)
+    hidden_tids = set(trials_df.loc[which == "hidden", "trial_id"])
+    lockbox_tids = set(trials_df.loc[which == "lockbox", "trial_id"])
+    # Put extreme sentinel embeddings in hidden (+1e6) and lockbox (-1e6) splits.
+    embs = utt_src["embeddings"].copy()
+    for i, tid in enumerate(utt_src["keys"].tolist()):
+        if tid in hidden_tids:
+            embs[i] = 1e6
+        elif tid in lockbox_tids:
+            embs[i] = -1e6
+    sd.write_cache(sd.cache_path(data, "utterances", FIXTURE_UTTERANCE_MODEL),
+                   keys=utt_src["keys"], embeddings=embs, model=FIXTURE_UTTERANCE_MODEL, texts=utt_src["texts"])
+
+    task = st.SpeakerTask(data, utterance_model=FIXTURE_UTTERANCE_MODEL, image_model=FIXTURE_IMAGE_MODEL)
+    df = task.load_data()
+    vis_df = df[df["game_id"].map(assignment) == "visible"].reset_index(drop=True)
+    hid_df = df[df["game_id"].map(assignment) == "hidden"].reset_index(drop=True)
+    lck_df = df[df["game_id"].map(assignment) == "lockbox"].reset_index(drop=True)
+    assert len(vis_df) > 0 and len(hid_df) > 0 and len(lck_df) > 0
+
+    task.prepare_visible(vis_df.copy())
+    vis_ctx = model_data(task, vis_df).context
+    assert np.all(np.abs(vis_ctx["population_mean"]) < 10.0)
+    for k, v in vis_ctx["reference_means"].items():
+        assert np.all(np.abs(v) < 10.0), k
+
+    for split_df in (hid_df, lck_df):
+        for step in reveal_steps(task, split_df):
+            assert np.all(np.abs(step.context["population_mean"]) < 10.0)
+            for v in step.context["reference_means"].values():
+                assert np.all(np.abs(v) < 10.0)
+            for target, pm, pc in zip(step.context["target"], step.context["population_mean"],
+                                      step.context["population_count"]):
+                vis_target = vis_df[vis_df["target"] == target]
+                if len(vis_target):
+                    np.testing.assert_allclose(pm, np.mean(np.stack(vis_target["utterance_embedding"]), 0))
+                    assert pc == len(vis_target)
+                else:
+                    np.testing.assert_allclose(pm, np.mean(np.stack(vis_df["utterance_embedding"]), 0))
+                    assert pc == 0
+
+
+def test_reference_fraction_toggle_restores_holdout_behavior():
+    from auto_psych_harness.task import model_data
+    if str(TASK_DIR) not in sys.path:
+        sys.path.append(str(TASK_DIR))
+    st = importlib.import_module("refbank_speaker_task")
+    task = st.SpeakerTask(SPEAKER_FIXTURE, utterance_model=FIXTURE_UTTERANCE_MODEL,
+                          image_model=FIXTURE_IMAGE_MODEL, reference_fraction=0.2)
+    df = task.load_data()
+    assert len(task._data.reference_means) > 0
+    task.prepare_visible(df)
+    assert task._visible_stats is None
+    ctx = model_data(task, df).context
+    for i, target in enumerate(ctx["target"]):
+        want = task._data.reference_means.get(target, task._data.reference_global_mean)
+        np.testing.assert_array_equal(ctx["population_mean"][i], want)
+        assert ctx["population_count"][i] == task._data.reference_counts.get(target, 0)
+    assert set(ctx["reference_means"]) == set(task._data.reference_means) & set(task._data.image_embeddings)
