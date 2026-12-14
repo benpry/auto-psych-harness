@@ -189,9 +189,9 @@ The main modelling task. On each trial, predict the describer's utterance: all t
 messages of the trial, joined in order and embedded as one text by a sentence encoder
 (`sentence-transformers/all-mpnet-base-v2`, 768 dimensions, unit length, by default). Matcher
 messages are not part of it; they are in the history. A speaker trial is a trial not marked
-`exclude` with at least one describer message. Messages marked `message_irrelevant`, and those
-sent after the choice, are part of the utterance (no time stamp is read). Whether to keep
-them is pending Ben's decision.
+`exclude` with at least one describer message. Messages marked `message_irrelevant` are kept (per
+Ben's 2026-12-14 decision); messages sent after the choice are also part of the utterance (no
+time stamp is read), pending Ben's decision.
 
 **What a model reads** (`task/description_speaker.md`): the current trial's `target`,
 `option_set`, `rep_num`, `trial_num`, `room_num` and `describer`, nothing from its messages or
@@ -210,7 +210,8 @@ visible games (falling back to the LOGO visible global mean when a target has no
 game), and with CLIP `reference_means` holds per-image visible means. Held-out trials receive the
 full visible means and never leak into visible or other held-out trials. Setting
 `reference_fraction=0.2` (or any value in `(0, 1)`) on `SpeakerTask` toggles back to holding out
-a hashed fraction of games outside every split to supply `reference_means`.
+a hashed fraction of games outside every split to supply `population_mean`, `population_count`, and
+(with CLIP) `reference_means`.
 
 **The CLIP option** (`task_speaker_clip.py`, off by default) adds `image_embeddings`: image id ->
 CLIP image embedding, for the images in the trials' option sets and the reference images. The

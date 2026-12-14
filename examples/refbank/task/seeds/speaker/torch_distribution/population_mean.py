@@ -1,6 +1,6 @@
 """Describers say what people usually say about an image, whatever happened
 earlier in the game: the utterance embedding is Gaussian around the target's
-population mean (its mean over the reference games), with one scale shared
+population mean (its mean over the visible or reference games), with one scale shared
 by every dimension and trial.
 
 A baseline without memory of the game. Descriptions of the same tangram

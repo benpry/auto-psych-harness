@@ -706,6 +706,62 @@ TASK = PrepareVisibleToy()
     assert len(plain.visible_rows) > 0
 
 
+def test_resume_with_prepare_visible_reproduces_contexts_and_scores(cfg, tmp_path):
+    task = tmp_path / "prepare_resume_task.py"
+    task.write_text(f"""
+import importlib.util
+spec = importlib.util.spec_from_file_location("toy_base", {str(TOY / "task.py")!r})
+base = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(base)
+
+
+class PrepareVisibleMeanToy(base.ToyBinaryTask):
+    def __init__(self):
+        super().__init__()
+        self.vis_mean_x = None
+
+    def prepare_visible(self, visible_rows):
+        self.vis_mean_x = float(visible_rows["x"].mean())
+
+    def context(self, rows, history):
+        if self.vis_mean_x is None:
+            raise RuntimeError("prepare_visible must be called before context()")
+        return {{
+            "x": rows["x"].to_numpy(float) - self.vis_mean_x,
+            "z": rows["z"].to_numpy(float),
+        }}
+
+
+TASK = PrepareVisibleMeanToy()
+""")
+    proposals = {**cfg.agent.options["proposals"], "round_002/slot_0": here("tests/models/logistic_z.py")}
+    ref_cfg = replace(cfg, task=task, run_dir=tmp_path / "ref", agent=replace(cfg.agent, options={"proposals": proposals}))
+    res_cfg = replace(ref_cfg, run_dir=tmp_path / "res")
+
+    reference = run(ref_cfg, backend=StubAgentBackend(proposals))
+    with pytest.raises(KeyboardInterrupt):
+        run(res_cfg, backend=Recording(StubAgentBackend(proposals), stop_at="round_002/slot_1"))
+    resumed = run(res_cfg, backend=StubAgentBackend(proposals))
+
+    assert resumed["selected"] == reference["selected"]
+    assert [(r["entry_id"], round(r["score"], 12)) for r in resumed["ranking"]] == [
+        (r["entry_id"], round(r["score"], 12)) for r in reference["ranking"]
+    ]
+    assert {k: round(v["score"], 12) for k, v in resumed["lockbox"].items()} == {
+        k: round(v["score"], 12) for k, v in reference["lockbox"].items()
+    }
+
+    opened_ref = loop.Run(ref_cfg, stub(ref_cfg))
+    opened_res = loop.Run(res_cfg, stub(res_cfg))
+    for key in ("x", "z"):
+        np.testing.assert_array_equal(opened_res.data["visible"].context[key], opened_ref.data["visible"].context[key])
+    for split in ("hidden", "lockbox"):
+        assert len(opened_res.steps[split]) == len(opened_ref.steps[split])
+        for step_res, step_ref in zip(opened_res.steps[split], opened_ref.steps[split]):
+            for key in ("x", "z"):
+                np.testing.assert_array_equal(step_res.context[key], step_ref.context[key])
+
+
 def _annotated_toy_task(tmp_path):
     """A ToyBinaryTask subclass whose data carries constant-per-group ``exp``
     and ``split_col`` columns plus a within-group varying ``bad_col``."""
