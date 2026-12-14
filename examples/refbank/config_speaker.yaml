@@ -8,12 +8,12 @@ run_dir: runs/speaker
 task: task/task_speaker.py
 # min_scale: a fixed floor on every Normal scale, about a quarter of the spread of
 # one dimension of a 768-D unit vector (1/sqrt(768) = 0.036).
-# max_dist_elements: hawkins2020_characterizing has 12,376 trials; with a fifth of
-# its games kept for reference means and 60% of the rest visible, about 5,900
-# visible trials. One 768-D Normal spans 768 elements per trial (4.6 million in
-# all, over the 2^22 default) and a two-component mixture 1,538 (9.1 million).
-# 12 million allows that with room, at about 0.5 GB peak (README, "Speaker task").
-contract: {name: torch_distribution, is_discrete: false, min_scale: 0.01, max_dist_elements: 12000000}
+# max_dist_elements: hawkins2020_characterizing has 12,376 trials; with all
+# games kept (reference_fraction=0.0) and 60% visible, about 7,426 visible
+# trials. One 768-D Normal spans 768 elements per trial (5.7 million in all,
+# over the 2^22 default) and a two-component mixture 1,538 (11.4 million).
+# 15 million allows that with room, at about 0.6 GB peak (README, "Speaker task").
+contract: {name: torch_distribution, is_discrete: false, min_scale: 0.01, max_dist_elements: 15000000}
 fitter: {name: torch_mle, n_starts: 2}
 agent: {backend: stub}
 # For a real search, replace the agent line with a real backend and a budget, and

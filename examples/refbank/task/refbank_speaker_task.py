@@ -1,23 +1,26 @@
 """The RefBank speaker task: predict the embedding of what the describer says.
 
 ``SpeakerTask(data_dir, utterance_model, image_model=None, datasets=None,
-reference_fraction=0.2)`` reads a local RefBank export and its cached
+reference_fraction=0.0)`` reads a local RefBank export and its cached
 embeddings with ``refbank_speaker_data.load_speaker_data``: one row per
 speaker trial (a kept trial with a describer message) of the non-reference
-games, grouped (and split) by ``game_id`` and ordered by ``trial_num``. The
-response is ``utterance_embedding``, the cached embedding of all the
-describer's messages of the trial joined in order (``torch_distribution``,
-continuous; ``utterance_text``, the joined text, is derived from it and
-hidden like it). ``datasets`` keeps only those ``dataset_id`` values.
+games (all games when ``reference_fraction=0.0``), grouped (and split) by
+``game_id`` and ordered by ``trial_num``. The response is
+``utterance_embedding``, the cached embedding of all the describer's messages
+of the trial joined in order (``torch_distribution``, continuous;
+``utterance_text``, the joined text, is derived from it and hidden like it).
+``datasets`` keeps only those ``dataset_id`` values.
 
 The context (:meth:`SpeakerTask.context`) is a dict, one entry per trial:
 
 - ``game_id``, ``room_num``, ``trial_num``, ``rep_num``, ``describer``,
   ``option_set``, ``target``: the current trial, before anything is said;
-- ``population_mean`` (n, D): the target's mean utterance embedding over
-  the reference games (their mean over every image when the target has no
-  reference trial; zeros without reference games), and ``population_count``
-  (n,): how many reference utterances that target has;
+- ``population_mean`` (n, D): by default (``reference_fraction=0.0``), the
+  target's Leave-One-Game-Out mean utterance embedding over the visible
+  split's games (or the LOGO visible global mean when the target has no other
+  visible game; when ``reference_fraction > 0``, the mean over held-out
+  reference games instead), and ``population_count`` (n,): how many
+  utterances that mean pools;
 - ``history``: every earlier trial of the game (smaller ``trial_num``, any
   room, excluded ones too), oldest first, each ``{"trial_num", "room_num",
   "describer", "rep_num", "target", "option_set", "messages", "choices",
@@ -48,7 +51,15 @@ from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 
-from refbank_speaker_data import DEFAULT_REFERENCE_FRACTION, DEFAULT_UTTERANCE_MODEL, SpeakerData, load_speaker_data
+from refbank_speaker_data import (
+    DEFAULT_REFERENCE_FRACTION,
+    DEFAULT_UTTERANCE_MODEL,
+    SpeakerData,
+    VisiblePopulationStats,
+    compute_visible_population_stats,
+    load_speaker_data,
+    validate_reference_fraction,
+)
 from refbank_task import _prefixes, _RefBankTask
 
 HERE = Path(__file__).resolve().parent
@@ -68,13 +79,21 @@ class SpeakerTask(_RefBankTask):
         self.utterance_model = utterance_model
         self.image_model = image_model
         self.datasets = tuple(datasets) if datasets is not None else None
-        self.reference_fraction = reference_fraction
+        self.reference_fraction = validate_reference_fraction(reference_fraction)
         self._data: SpeakerData | None = None
+        self._visible_stats: VisiblePopulationStats | None = None
 
     def load_data(self) -> pd.DataFrame:
+        self._visible_stats = None
         self._data = load_speaker_data(self.data_dir, self.utterance_model, self.datasets, self.reference_fraction,
                                        self.image_model)
         return self._data.rows
+
+    def prepare_visible(self, visible_rows: pd.DataFrame) -> None:
+        if self.reference_fraction > 0.0:
+            self._visible_stats = None
+            return
+        self._visible_stats = compute_visible_population_stats(visible_rows)
 
     def description(self) -> str:
         text = super().description()
@@ -105,25 +124,42 @@ class SpeakerTask(_RefBankTask):
                  "messages": r["messages"], "choices": r["choices"], "utterance_embedding": said.get(r["trial_id"])}
                 for r in records])
         dim = len(data.rows[self.response_column].iloc[0]) if len(data.rows) else 0
-        fallback = data.reference_global_mean if data.reference_global_mean is not None else np.zeros(dim)
+        game_ids = rows["game_id"].astype(str).tolist()
         targets = rows["target"].astype(str).tolist()
+        if self.reference_fraction == 0.0:
+            stats = self._visible_stats
+            if stats is None:
+                raise RuntimeError("call prepare_visible(visible_rows) before context() when reference_fraction == 0")
+            if len(rows) == 0 or stats.dim == 0:
+                pop_mean = np.zeros((len(rows), dim), dtype=np.float64)
+                pop_count = np.zeros(len(rows), dtype=int)
+            else:
+                pairs = [stats.mean_and_count(g, t) for g, t in zip(game_ids, targets)]
+                pop_mean = np.stack([m for m, _ in pairs]).astype(np.float64)
+                pop_count = np.asarray([c for _, c in pairs], dtype=int)
+            ref_means = stats.means
+        else:
+            fallback = data.reference_global_mean if data.reference_global_mean is not None else np.zeros(dim)
+            pop_mean = (np.stack([data.reference_means.get(t, fallback) for t in targets]).astype(np.float64)
+                        if targets else np.zeros((0, dim), dtype=np.float64))
+            pop_count = np.asarray([data.reference_counts.get(t, 0) for t in targets], dtype=int)
+            ref_means = data.reference_means
         option_sets = [list(s) for s in rows["option_set"]]
         context = {
-            "game_id": rows["game_id"].astype(str).tolist(),
+            "game_id": game_ids,
             "room_num": rows["room_num"].to_numpy(int),
             "trial_num": rows["trial_num"].to_numpy(int),
             "rep_num": rows["rep_num"].to_numpy(int),
             "describer": rows["describer"].astype(str).tolist(),
             "option_set": option_sets,
             "target": targets,
-            "population_mean": np.stack([data.reference_means.get(t, fallback) for t in targets]).astype(np.float64)
-            if targets else np.zeros((0, dim)),
-            "population_count": np.asarray([data.reference_counts.get(t, 0) for t in targets], dtype=int),
+            "population_mean": pop_mean,
+            "population_count": pop_count,
             "history": _prefixes(rows, games),
         }
         if data.image_embeddings is not None:
-            shown = {i for s in option_sets for i in s} | set(targets) | set(data.reference_means)
+            shown = {i for s in option_sets for i in s} | set(targets) | set(ref_means)
             context["image_embeddings"] = {k: data.image_embeddings[k] for k in sorted(shown)
                                            if k in data.image_embeddings}
-            context["reference_means"] = {k: v for k, v in data.reference_means.items() if k in data.image_embeddings}
+            context["reference_means"] = {k: v for k, v in ref_means.items() if k in data.image_embeddings}
         return context

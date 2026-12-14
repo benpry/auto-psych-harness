@@ -22,13 +22,17 @@ text that was embedded) or ``images`` (keys are image ids). The arrays are
 plain (``keys``, ``embeddings``, ``model``, optional ``texts``), so they load
 without pickle.
 
-**Reference games** (:func:`is_reference_game`): a fixed fraction of games,
-chosen by a hash of ``game_id``, is left out of the modeled rows. Their
-utterances give each image's population mean (``reference_means``). The
-``torch_distribution`` contract fits only scalar parameters, and a held-out
-game's context never holds another game's utterances, so a model has no
-other way to know what people usually say about an image. Reference games
-are in no split, so the means hold no hidden or lockbox response.
+**Population means** (:func:`compute_visible_population_stats`,
+:func:`is_reference_game`): by default (``DEFAULT_REFERENCE_FRACTION = 0.0``),
+every game stays in the modeled rows and population means come from the
+visible split only (via ``SpeakerTask.prepare_visible``), using exact
+Leave-One-Game-Out (LOGO) means on visible trials and full visible means on
+held-out trials. Setting ``reference_fraction > 0.0`` restores the holdout mode
+where a hashed fraction of games is left out of the modeled rows to supply
+``reference_means``. The ``torch_distribution`` contract fits only scalar
+parameters, and a held-out game's context never holds another game's
+utterances, so a model has no other way to know what people usually say about
+an image. Neither mode leaks any hidden or lockbox response.
 
 See :func:`load_speaker_data` for what it returns.
 """
@@ -36,6 +40,7 @@ See :func:`load_speaker_data` for what it returns.
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -47,8 +52,18 @@ from refbank_data import DROPPED_CHOICES, RefBankDataError, _export_dir, _messag
 
 DEFAULT_UTTERANCE_MODEL = "sentence-transformers/all-mpnet-base-v2"
 DEFAULT_CLIP_MODEL = "openai/clip-vit-base-patch32"
-DEFAULT_REFERENCE_FRACTION = 0.2
+DEFAULT_REFERENCE_FRACTION = 0.0
 CLI = "examples/refbank/data_gen/embed_speaker.py"
+
+
+def validate_reference_fraction(reference_fraction: float) -> float:
+    """Validate that ``reference_fraction`` is a finite float in [0.0, 1.0)."""
+    if isinstance(reference_fraction, bool) or not isinstance(reference_fraction, (int, float)):
+        raise ValueError(f"reference_fraction must be a finite float in [0.0, 1.0); got {reference_fraction!r}")
+    value = float(reference_fraction)
+    if not math.isfinite(value) or not (0.0 <= value < 1.0):
+        raise ValueError(f"reference_fraction must be a finite float in [0.0, 1.0); got {reference_fraction!r}")
+    return value
 
 
 def speaker_trials(data_dir: Path, datasets: Sequence[str] | None = None) -> pd.DataFrame:
@@ -218,6 +233,88 @@ class SpeakerData:
     image_embeddings: dict[str, np.ndarray] | None
 
 
+@dataclass(frozen=True)
+class VisiblePopulationStats:
+    """Sufficient statistics over visible-split speaker trials for exact
+    Leave-One-Game-Out (LOGO) population means and counts, plus full-visible
+    per-target ``means``."""
+
+    dim: int
+    target_sums: dict[str, np.ndarray]
+    target_counts: dict[str, int]
+    game_target_sums: dict[tuple[str, str], np.ndarray]
+    game_target_counts: dict[tuple[str, str], int]
+    game_sums: dict[str, np.ndarray]
+    game_counts: dict[str, int]
+    global_sum: np.ndarray
+    global_count: int
+    means: dict[str, np.ndarray]
+
+    def mean_and_count(self, game_id: str, target: str) -> tuple[np.ndarray, int]:
+        """Return ``(population_mean, population_count)`` for ``(game_id, target)``,
+        excluding ``game_id``'s own visible trials."""
+        if self.dim == 0:
+            return np.zeros(0, dtype=np.float64), 0
+        n = self.target_counts.get(target, 0) - self.game_target_counts.get((game_id, target), 0)
+        if n > 0:
+            total = self.target_sums[target]
+            own = self.game_target_sums.get((game_id, target))
+            return ((total - own) / n if own is not None else total / n), n
+        rem_count = self.global_count - self.game_counts.get(game_id, 0)
+        if rem_count > 0:
+            own_game = self.game_sums.get(game_id)
+            rem_sum = self.global_sum - own_game if own_game is not None else self.global_sum
+            return rem_sum / rem_count, 0
+        return np.zeros(self.dim, dtype=np.float64), 0
+
+
+def compute_visible_population_stats(visible_rows: pd.DataFrame) -> VisiblePopulationStats:
+    """Compute sufficient statistics for Leave-One-Game-Out (LOGO) population
+    means over ``visible_rows`` only, plus full-visible per-target ``means``."""
+    if len(visible_rows) == 0:
+        return VisiblePopulationStats(
+            dim=0, target_sums={}, target_counts={}, game_target_sums={}, game_target_counts={},
+            game_sums={}, game_counts={}, global_sum=np.zeros(0, dtype=np.float64), global_count=0, means={},
+        )
+    embs = np.stack([np.asarray(e, dtype=np.float64) for e in visible_rows["utterance_embedding"]])
+    dim = int(embs.shape[1])
+    target_sums: dict[str, np.ndarray] = {}
+    target_counts: dict[str, int] = {}
+    game_target_sums: dict[tuple[str, str], np.ndarray] = {}
+    game_target_counts: dict[tuple[str, str], int] = {}
+    game_sums: dict[str, np.ndarray] = {}
+    game_counts: dict[str, int] = {}
+    global_sum = np.zeros(dim, dtype=np.float64)
+    for g, t, emb in zip(visible_rows["game_id"].astype(str), visible_rows["target"].astype(str), embs):
+        global_sum += emb
+        if t in target_sums:
+            target_sums[t] += emb
+            target_counts[t] += 1
+        else:
+            target_sums[t] = emb.copy()
+            target_counts[t] = 1
+        gt = (g, t)
+        if gt in game_target_sums:
+            game_target_sums[gt] += emb
+            game_target_counts[gt] += 1
+        else:
+            game_target_sums[gt] = emb.copy()
+            game_target_counts[gt] = 1
+        if g in game_sums:
+            game_sums[g] += emb
+            game_counts[g] += 1
+        else:
+            game_sums[g] = emb.copy()
+            game_counts[g] = 1
+    means = {t: target_sums[t] / target_counts[t] for t in target_sums}
+    return VisiblePopulationStats(
+        dim=dim, target_sums=target_sums, target_counts=target_counts,
+        game_target_sums=game_target_sums, game_target_counts=game_target_counts,
+        game_sums=game_sums, game_counts=game_counts,
+        global_sum=global_sum, global_count=len(embs), means=means,
+    )
+
+
 def load_speaker_data(data_dir: Path, utterance_model: str = DEFAULT_UTTERANCE_MODEL,
                       datasets: Sequence[str] | None = None,
                       reference_fraction: float = DEFAULT_REFERENCE_FRACTION,
@@ -228,14 +325,19 @@ def load_speaker_data(data_dir: Path, utterance_model: str = DEFAULT_UTTERANCE_M
     Every speaker trial (reference games included) must have a cached
     embedding whose text equals its utterance; otherwise
     :class:`RefBankDataError` says to rerun the preprocessing CLI."""
+    reference_fraction = validate_reference_fraction(reference_fraction)
     data_dir = _export_dir(data_dir)
     trials = speaker_trials(data_dir, datasets)
     trials["utterance_embedding"] = _utterance_embeddings(data_dir, utterance_model, trials, datasets)
-    reference = trials["game_id"].map(lambda g: is_reference_game(g, reference_fraction)).to_numpy(bool)
-    ref, rows = trials[reference], trials[~reference].reset_index(drop=True)
-    means = {str(img): np.mean(np.stack(g["utterance_embedding"]), axis=0) for img, g in ref.groupby("target")}
-    counts = {str(img): int(n) for img, n in ref.groupby("target").size().items()}
-    global_mean = np.mean(np.stack(ref["utterance_embedding"]), axis=0) if len(ref) else None
+    if reference_fraction == 0.0:
+        rows = trials.reset_index(drop=True)
+        means, counts, global_mean = {}, {}, None
+    else:
+        reference = trials["game_id"].map(lambda g: is_reference_game(g, reference_fraction)).to_numpy(bool)
+        ref, rows = trials[reference], trials[~reference].reset_index(drop=True)
+        means = {str(img): np.mean(np.stack(g["utterance_embedding"]), axis=0) for img, g in ref.groupby("target")}
+        counts = {str(img): int(n) for img, n in ref.groupby("target").size().items()}
+        global_mean = np.mean(np.stack(ref["utterance_embedding"]), axis=0) if len(ref) else None
 
     all_trials, messages = _trials(data_dir), _messages(data_dir)
     games = set(rows["game_id"])

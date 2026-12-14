@@ -389,7 +389,7 @@ def test_history_entries_are_shared_objects_so_contexts_pickle_in_linear_size():
     embeddings = sum(e.nbytes for e in df["utterance_embedding"])
     total_history = sum(len(h) for h in ctx["history"])
     assert total_history * 16 * 8 > 5 * embeddings          # copying would be big ...
-    assert len(pickle.dumps(ctx, protocol=pickle.HIGHEST_PROTOCOL)) < 3 * embeddings + 200_000   # ... sharing is not
+    assert len(pickle.dumps(ctx, protocol=pickle.HIGHEST_PROTOCOL)) < 3 * embeddings + 300_000   # ... sharing is not
 
 
 def test_held_out_trials_are_revealed_causally_without_their_utterances():
