@@ -254,6 +254,9 @@ class Run:
         which = groups.map(assignment)
         rows = {s: df[which == s].reset_index(drop=True) for s in ("visible", "hidden", "lockbox")}
         self.visible_rows = rows["visible"]
+        prepare = getattr(self.task, "prepare_visible", None)
+        if callable(prepare):
+            prepare(rows["visible"].copy())
         self.steps = {s: reveal_steps(self.task, rows[s]) for s in ("hidden", "lockbox")}
         # Held-out contexts exist only in the reveal steps; held-out ModelData carry responses and groups.
         self.data = {"visible": model_data(self.task, rows["visible"]),

@@ -14,6 +14,11 @@ A task is a Python file that defines ``TASK``, an object with
 - ``load_data()``: the data table, one row per trial; every response must be
   valid for the family and its trial (the loop raises ``TaskError`` when the
   run opens otherwise), so drop trials not modeled (timed-out choices) here;
+- ``prepare_visible(visible_rows: pd.DataFrame) -> None`` (optional): called
+  by ``Run._open()`` with a copy of the visible split's rows right after
+  splitting and before building any ``model_data`` or ``reveal_steps`` contexts,
+  for tasks that derive population-level context statistics from visible trials
+  only;
 - ``context(rows, history)``: what models may read about ``rows`` (given
   without their responses or response-derived columns). ``history`` holds rows with responses; a
   trial's context may use those of its own group that come before it by

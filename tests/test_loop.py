@@ -640,6 +640,72 @@ def test_opening_a_run_builds_no_held_out_context_beyond_its_reveal_steps(cfg, m
     assert built == [len(opened.visible_rows)]
 
 
+def test_open_calls_prepare_visible_copy_before_building_contexts(cfg, tmp_path, monkeypatch):
+    events = []
+    seen_rows = []
+    task = tmp_path / "prepare_task.py"
+    task.write_text(f"""
+import importlib.util
+spec = importlib.util.spec_from_file_location("toy_base", {str(TOY / "task.py")!r})
+base = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(base)
+
+
+class PrepareVisibleToy(base.ToyBinaryTask):
+    def __init__(self):
+        super().__init__()
+        self.prepared_groups = None
+
+    def prepare_visible(self, visible_rows):
+        self.prepared_groups = set(visible_rows["stimulus"].astype(str))
+        visible_rows["x"] = -999.0
+
+
+TASK = PrepareVisibleToy()
+""")
+    orig_reveal = loop.reveal_steps
+    orig_model_data = loop.model_data
+    orig_load = loop.load_task
+
+    def spy_load(path):
+        loaded = orig_load(path)
+        orig_prepare = getattr(loaded, "prepare_visible", None)
+        if callable(orig_prepare):
+            def wrapped_prepare(df):
+                events.append("prepare_visible")
+                seen_rows.append(df)
+                return orig_prepare(df)
+            loaded.prepare_visible = wrapped_prepare
+        return loaded
+
+    def spy_reveal(t, rows):
+        events.append("reveal_steps")
+        return orig_reveal(t, rows)
+
+    def spy_model_data(t, rows):
+        events.append("model_data")
+        return orig_model_data(t, rows)
+
+    monkeypatch.setattr(loop, "load_task", spy_load)
+    monkeypatch.setattr(loop, "reveal_steps", spy_reveal)
+    monkeypatch.setattr(loop, "model_data", spy_model_data)
+
+    opened = loop.Run(replace(cfg, task=task, run_dir=tmp_path / "run_prep"), stub(cfg))
+    split = read_json(opened.dir / "split.json")["groups"]
+    expected_visible = {g for g, s in split.items() if s == "visible"}
+    assert events[0] == "prepare_visible"
+    assert "reveal_steps" in events and "model_data" in events
+    assert events.index("prepare_visible") < events.index("reveal_steps")
+    assert events.index("prepare_visible") < events.index("model_data")
+    assert opened.task.prepared_groups == expected_visible
+    assert set(seen_rows[0]["stimulus"].astype(str)) == expected_visible
+    assert not (opened.visible_rows["x"] == -999.0).any()
+
+    # Tasks without prepare_visible still open cleanly.
+    plain = loop.Run(replace(cfg, run_dir=tmp_path / "run_plain"), stub(cfg))
+    assert len(plain.visible_rows) > 0
+
+
 def _annotated_toy_task(tmp_path):
     """A ToyBinaryTask subclass whose data carries constant-per-group ``exp``
     and ``split_col`` columns plus a within-group varying ``bad_col``."""
