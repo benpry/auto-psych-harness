@@ -873,3 +873,20 @@ usage limit). Game of 24 and RefBank speaker not yet run.
 - **Guard numeric options against booleans and non-finite floats in both loader and task
   constructor.** Rejecting `bool`, `nan`, `inf`, `< 0`, or `>= 1` in `validate_reference_fraction`
   catches invalid `reference_fraction` values before data loading or splitting.
+
+## 2026-12-15: task adapters, `init`, `run.log` & TTY confirmation (branch adapter-init-runlog)
+
+- **Keep `load_config`'s raw YAML dict immutable when supporting mapping-form `task`.** Copying
+  `dict(raw["task"])` before popping `"path"` preserves `config_hash` for existing string-form
+  configs, while `config_source_path` stays excluded from both `config_hash` and `to_record()`.
+- **Separate `BaseTask`/`TabularTask` lazy I/O from module import.** Deferring data, description,
+  and lenses reads until `load_data()`, `description()`, and `.lenses` keeps `task.py` safe to
+  import in `copy_task_code` and worker discovery, and `task_options` calls `make_task(**options)`
+  without widening `copy_task_code`.
+- **Snapshot `config.yaml` and `task.md` only after `Run._open()` succeeds and guard `run.log` with
+  a `threading.Lock`.** Writing provenance snapshots and opening `run.log` after split/response
+  validation prevents failed `TaskError` or resume checks from mutating `run_dir`, and locking
+  `RunLog.log` keeps `parallel_slots` output line-atomic.
+- **Gate TTY pre-run confirmation on both `stdin.isatty()` and `stdout.isatty()` (and pass
+  backend options conditionally).** Non-interactive test and Slurm invocations skip prompting,
+  and `init` avoids passing `sandbox`/`allow_api_billing` kwargs to `StubAgentBackend`.

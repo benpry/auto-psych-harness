@@ -153,6 +153,17 @@ class Task(Protocol):
   data name a class from it. **Anything copied as task code is visible to agents**, so task code
   must not encode the data or the true model (the toy's generator lives in `data_gen/`), and
   must not read data when imported. The task directory must not hold the venv: it is blocked.
+- **`BaseTask` and `TabularTask` (`task.py`).** Most tasks do not need to implement the full
+  `Task` protocol from scratch:
+  - `BaseTask` implements lazy `description()` (reads `description_path`), `seed_models(contract)`
+    (scans `seeds_dir / contract / "*.py"`), lazy `lenses` (reads optional `lenses_path` bullets),
+    and default `simulate()` raising `NotImplementedError`. Subclasses supply metadata,
+    `load_data()`, and `context(rows, history)`.
+  - `TabularTask(BaseTask)` loads `.csv`, `.parquet`, or `.jsonl`/`.ndjson` files lazily in
+    `load_data()` (with optional `filter_fn` and `drop_na`) and builds a dict `context` of
+    `feature_columns` (or all columns except `group_column`, `response_column`,
+    `response_derived_columns`, and `order_column` by default) as NumPy arrays (numeric/bool) or
+    lists.
 - `simulate` draws a synthetic dataset with the real design (toy data now; recovery studies
   later). Why a protocol and not a config: what a model reads differs per task, so `context` has
   to be code.
@@ -416,7 +427,7 @@ class Fitter(Protocol):               # runs in the model worker
 schema_version: 1
 label: exploratory          # or confirmatory
 run_dir: runs/toy           # relative paths resolve against the config file's directory
-task: task.py               # a Python file that defines TASK
+task: task.py               # a Python file that defines TASK, or {path: task.py, ...options} calling make_task(**options)
 contract: predictive        # or {name: predictive, ...options}, e.g.
                             # {name: torch_distribution, is_discrete: false, min_scale: 0.05}
                             # torch_distribution also takes max_dist_elements (default 4194304 = 2^22):
@@ -461,7 +472,10 @@ entries after the best in rotation by round.
 <run_dir>/
   run.json                  label, resolved config, config_hash, data_hash, code_commit,
                             split sizes, predictive_draws, harness version, spend,
-                            agent_network, task_code (copied file -> sha256)
+                            agent_network, task_options, task_code (copied file -> sha256)
+  config.yaml               snapshot of the raw config file (when loaded from disk)
+  task.md                   snapshot of the task's description() at open
+  run.log                   human-readable append-only UTC ISO-8601 progress log
   split.json                group -> visible | hidden | lockbox
   token_usage.jsonl         one record per agent call
   ledger.jsonl              one line per seed or candidate attempt
@@ -533,12 +547,18 @@ entries after the best in rotation by round.
 
 `auto-psych-harness <command>` (tyro, `cli.py`):
 
+- `init --target D` scaffolds a new task directory (`task.py` using `TabularTask` or `BaseTask`,
+  `description.md`, `seeds/<contract>/baseline.py`, `config.yaml`, `data/`, `.gitignore`), copies
+  `--data` into `data/` when given, and with `--agent` runs an onboarding agent (`prompts/init.md`)
+  under the subscription-only billing and sandbox policies to refine the adapter and verify `check`.
 - `check --config C`, before a run: probes the OS sandbox (`check_sandbox`; skipped with
   `sandbox: false`), then opens the run and seeds the zoo exactly as `run` would, but in a
   temporary run directory with a stub agent. It never creates `run_dir` and calls no agent. Each
   check prints `[PASS]` or `[FAIL]`; it exits 1 if any fails, including a single rejected seed
   (which `run` tolerates).
-- `run --config C` runs or resumes the loop and prints the selection, ranking and lockbox scores.
+- `run --config C [--yes]` runs or resumes the loop and prints the selection, ranking and lockbox
+  scores. When both stdin and stdout are TTYs and `--yes` is not passed, it prints a concise
+  resolved config summary and asks `Proceed? [y/N]` before opening the run.
 - `check-model` runs inside an agent workspace (Contract).
 - `status` and `report` take `--run-dir D` or `--config C` and only read the run directory.
   `status` prints the label, rounds complete, zoo size, the leader under the run's selection
