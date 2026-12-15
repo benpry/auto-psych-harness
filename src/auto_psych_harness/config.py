@@ -99,6 +99,7 @@ class RunConfig:
     sandbox: bool = True             # run model workers and CLI agents in the OS sandbox
     allow_agent_network_on_macos: bool = False  # let real agents run on macOS, whose sandbox cannot cut their shell's network
     prices: dict[str, dict[str, float]] = field(default_factory=dict)  # USD per 1M tokens, by model (``PRICE_KEYS``)
+    task_options: dict[str, Any] = field(default_factory=dict)
     contract_options: dict[str, Any] = field(default_factory=dict)
     selection_rule: str = "best"
     parsimony_k: float = 1.0
@@ -107,6 +108,7 @@ class RunConfig:
     parallel_slots: bool = True
     critic: CriticConfig = field(default_factory=CriticConfig)
     config_hash: str = ""
+    config_source_path: Path | None = None
     schema_version: int = SCHEMA_VERSION
 
     def to_record(self) -> dict:
@@ -122,6 +124,7 @@ class RunConfig:
 
         record = plain(asdict(self))
         record.pop("config_hash")
+        record.pop("config_source_path", None)
         return record
 
 
@@ -320,6 +323,24 @@ def load_config(path: Path) -> RunConfig:
     if missing:
         raise ValueError(f"{path}: missing required config keys {missing}")
 
+    task_raw = raw["task"]
+    if isinstance(task_raw, str):
+        if not task_raw:
+            raise ValueError(f"{path}: task path must be a non-empty string")
+        task_path = root / task_raw
+        task_options: dict[str, Any] = {}
+    elif isinstance(task_raw, dict):
+        task_dict = dict(task_raw)
+        task_file = task_dict.pop("path", None)
+        if not isinstance(task_file, str) or not task_file:
+            raise ValueError(f"{path}: task.path is required and must be a non-empty string")
+        if not all(isinstance(k, str) for k in task_dict):
+            raise ValueError(f"{path}: task option keys must be strings")
+        task_path = root / task_file
+        task_options = task_dict
+    else:
+        raise ValueError(f"{path}: task must be a path string or mapping; got {type(task_raw).__name__}")
+
     contract_raw = raw["contract"]
     if isinstance(contract_raw, str):
         contract_name = contract_raw
@@ -407,7 +428,8 @@ def load_config(path: Path) -> RunConfig:
     return RunConfig(
         label=raw["label"],
         run_dir=root / raw["run_dir"],
-        task=root / raw["task"],
+        task=task_path,
+        task_options=task_options,
         contract=contract_name,
         contract_options=contract_options,
         fitter=fitter,
@@ -429,4 +451,5 @@ def load_config(path: Path) -> RunConfig:
         parallel_slots=parallel_slots,
         critic=_critic(path, raw.get("critic"), contract_name),
         config_hash=hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest(),
+        config_source_path=path,
     )
