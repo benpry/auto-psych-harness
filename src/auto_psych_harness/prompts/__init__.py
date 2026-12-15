@@ -126,3 +126,31 @@ def proposer_prompt(*, assignment: str, task_description: str, group_column: str
         critique=f"\n\n{critique.strip()}" if critique.strip() else "",
         rules=NO_HAND_SET_NUMBERS if no_hand_set_numbers else "",
     ).rstrip() + "\n"
+
+
+def init_prompt(
+    *,
+    task_name: str,
+    target: str,
+    task_mode: str,
+    group_column: str,
+    response_column: str,
+    family: str,
+    contract: str,
+    fitter: str,
+    data_info: str,
+    contract_fragment: str = "",
+) -> str:
+    """The onboarding prompt for agent-assisted ``auto-psych-harness init``."""
+    return Template(_template("init.md")).substitute(
+        task_name=task_name,
+        target=target,
+        task_mode=task_mode,
+        group_column=group_column,
+        response_column=response_column,
+        family=family,
+        contract=contract,
+        fitter=fitter,
+        data_info=data_info,
+        contract_fragment=contract_fragment.strip(),
+    ).rstrip() + "\n"

@@ -302,3 +302,58 @@ def test_report_displays_penalized_score_when_configured(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "penalized_score" in out
     assert "Leader (penalized rule): `seed__bias`" in out
+
+
+def test_run_tty_confirmation_abort_proceed_and_yes_flag(tmp_path, monkeypatch, capsys):
+    cfg_path = toy_config(tmp_path)
+    run_dir = tmp_path / "run"
+
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+
+    # Declined with 'n': aborts before touching run_dir
+    monkeypatch.setattr("builtins.input", lambda prompt="": (print(prompt, end="", flush=True), "n")[1])
+    assert main(["run", "--config", str(cfg_path)]) == 1
+    out = capsys.readouterr().out
+    assert "toy_binary" in out or "task.py" in out
+    assert "predictive" in out
+    assert "mle" in out
+    assert "stub" in out
+    assert "Proceed? [y/N]" in out
+    assert not run_dir.exists()
+
+    # Accepted with 'y': runs the loop
+    monkeypatch.setattr("builtins.input", lambda prompt="": (print(prompt, end="", flush=True), "y")[1])
+    assert main(["run", "--config", str(cfg_path)]) == 0
+    out_y = capsys.readouterr().out
+    assert "Proceed? [y/N]" in out_y
+    assert (run_dir / "final" / "lockbox.json").exists()
+
+    # --yes skips prompt even when stdin and stdout are TTYs
+    called = []
+    monkeypatch.setattr("builtins.input", lambda prompt="": called.append(prompt) or "n")
+    assert main(["run", "--config", str(cfg_path), "--yes"]) == 0
+    out_yes = capsys.readouterr().out
+    assert called == []
+    assert "Proceed? [y/N]" not in out_yes
+
+
+def test_print_run_summary_handles_unset_max_call_usd(tmp_path, capsys):
+    from auto_psych_harness.cli import _print_run_summary
+    from auto_psych_harness.config import AgentConfig, FitterConfig, RunConfig
+
+    cfg = RunConfig(
+        label="exploratory",
+        run_dir=tmp_path / "run",
+        task=tmp_path / "task.py",
+        contract="predictive",
+        fitter=FitterConfig(name="mle"),
+        agent=AgentConfig(backend="stub"),
+        rounds=1,
+        slots=1,
+        budget_usd=5.0,
+        max_call_usd=None,
+    )
+    _print_run_summary(cfg)
+    out = capsys.readouterr().out
+    assert "$5 (max_call=unset)" in out

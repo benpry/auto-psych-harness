@@ -48,13 +48,14 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.util
+import inspect
 import io
 import pickle
 import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import numpy as np
 import pandas as pd
@@ -82,6 +83,182 @@ class Task(Protocol):
     def simulate(self, model: Any, params: Mapping[str, float], rng: np.random.Generator) -> pd.DataFrame: ...
 
 
+def _parse_lenses(path: Path) -> tuple[str, ...]:
+    """Read exploration lenses from top-level ``- `` Markdown bullets (joining indented lines)."""
+    lenses: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("- "):
+            lenses.append(line[2:].strip())
+        elif lenses and line.startswith("  ") and line.strip():
+            lenses[-1] += " " + line.strip()
+    return tuple(lenses)
+
+
+def _column_to_context_value(series: pd.Series) -> np.ndarray | list[Any]:
+    """Convert a DataFrame column to a NumPy array (numeric/bool) or Python list."""
+    if pd.api.types.is_bool_dtype(series):
+        return series.tolist() if series.isna().any() else series.to_numpy(dtype=bool)
+    if pd.api.types.is_integer_dtype(series):
+        if series.isna().any():
+            return series.to_numpy(dtype=np.float64, na_value=np.nan)
+        return series.to_numpy(dtype=np.int64)
+    if pd.api.types.is_numeric_dtype(series):
+        return series.to_numpy(dtype=np.float64)
+    return series.tolist()
+
+
+class BaseTask:
+    """Base adapter for tasks: handles lazy ``description()``, ``seed_models()``,
+    lazy ``lenses``, and default ``simulate()`` raising ``NotImplementedError``.
+
+    Subclasses set metadata attributes (``name``, ``group_column``,
+    ``response_column``, ``family``, and optionally ``response_derived_columns``,
+    ``order_column``, ``description_path``, ``seeds_dir``, ``lenses_path``) and
+    implement ``load_data()`` and ``context(rows, history)``.
+    """
+
+    name: str = ""
+    group_column: str = ""
+    response_column: str = ""
+    response_derived_columns: Sequence[str] = ()
+    order_column: str | None = None
+    family: str = ""
+    description_path: Path | str | None = None
+    seeds_dir: Path | str | None = None
+    lenses_path: Path | str | None = None
+
+    def __init__(
+        self,
+        *,
+        name: str | None = None,
+        group_column: str | None = None,
+        response_column: str | None = None,
+        response_derived_columns: Sequence[str] | None = None,
+        order_column: str | None = None,
+        family: str | None = None,
+        description_path: Path | str | None = None,
+        seeds_dir: Path | str | None = None,
+        lenses_path: Path | str | None = None,
+    ) -> None:
+        if name is not None:
+            self.name = name
+        if group_column is not None:
+            self.group_column = group_column
+        if response_column is not None:
+            self.response_column = response_column
+        if response_derived_columns is not None:
+            self.response_derived_columns = tuple(response_derived_columns)
+        if order_column is not None:
+            self.order_column = order_column
+        if family is not None:
+            self.family = family
+        if description_path is not None:
+            self.description_path = Path(description_path)
+        if seeds_dir is not None:
+            self.seeds_dir = Path(seeds_dir)
+        if lenses_path is not None:
+            self.lenses_path = Path(lenses_path)
+
+    @property
+    def lenses(self) -> tuple[str, ...]:
+        """Exploration prompts read lazily from ``lenses_path``, or empty if unset."""
+        if self.lenses_path is None:
+            return ()
+        return _parse_lenses(Path(self.lenses_path))
+
+    def description(self) -> str:
+        """Read the task description markdown lazily from ``description_path``."""
+        if self.description_path is None:
+            raise ValueError(f"{type(self).__name__} must set description_path or override description()")
+        return Path(self.description_path).read_text(encoding="utf-8")
+
+    def seed_models(self, contract: str) -> dict[str, Path]:
+        """Scan ``seeds_dir / contract / '*.py'`` for baseline seed models."""
+        if self.seeds_dir is None:
+            return {}
+        folder = Path(self.seeds_dir) / contract
+        return {p.stem: p for p in sorted(folder.glob("*.py"))} if folder.is_dir() else {}
+
+    def load_data(self) -> pd.DataFrame:
+        raise NotImplementedError(f"{type(self).__name__} must implement load_data()")
+
+    def context(self, rows: pd.DataFrame, history: pd.DataFrame) -> Any:
+        raise NotImplementedError(f"{type(self).__name__} must implement context(rows, history)")
+
+    def simulate(self, model: Any, params: Mapping[str, float], rng: np.random.Generator) -> pd.DataFrame:
+        raise NotImplementedError(f"simulate is not implemented for {self.name or type(self).__name__}")
+
+
+class TabularTask(BaseTask):
+    """Task adapter for standard tabular datasets (CSV, Parquet, JSONL/NDJSON).
+
+    Loads ``data_path`` lazily in ``load_data()`` (with optional ``filter_fn``
+    and ``drop_na``) and builds a dict ``context`` mapping each feature column
+    to a NumPy array (for numeric/bool columns) or Python list.
+    """
+
+    data_path: Path | str | None = None
+    feature_columns: Sequence[str] | None = None
+    drop_na: bool | Sequence[str] = False
+    filter_fn: Callable[[pd.DataFrame], Any] | None = None
+
+    def __init__(
+        self,
+        *,
+        data_path: Path | str | None = None,
+        feature_columns: Sequence[str] | None = None,
+        drop_na: bool | Sequence[str] | None = None,
+        filter_fn: Callable[[pd.DataFrame], Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        if data_path is not None:
+            self.data_path = Path(data_path)
+        if feature_columns is not None:
+            self.feature_columns = tuple(feature_columns)
+        if drop_na is not None:
+            self.drop_na = drop_na
+        if filter_fn is not None:
+            self.filter_fn = filter_fn
+
+    def load_data(self) -> pd.DataFrame:
+        """Load the tabular dataset lazily, applying optional ``filter_fn`` and ``drop_na``."""
+        if self.data_path is None:
+            raise ValueError(f"{type(self).__name__} must set data_path")
+        path = Path(self.data_path)
+        suffix = path.suffix.lower()
+        if suffix == ".csv":
+            df = pd.read_csv(path)
+        elif suffix == ".parquet":
+            df = pd.read_parquet(path)
+        elif suffix in {".jsonl", ".ndjson"}:
+            df = pd.read_json(path, orient="records", lines=True, dtype=False)
+        else:
+            raise ValueError(
+                f"unsupported tabular data format {path.suffix!r} for {path}; "
+                "expected .csv, .parquet, .jsonl, or .ndjson"
+            )
+        if self.filter_fn is not None:
+            filtered = self.filter_fn(df)
+            df = filtered if isinstance(filtered, pd.DataFrame) else df.loc[filtered]
+        if self.drop_na is True:
+            df = df.dropna()
+        elif self.drop_na:
+            df = df.dropna(subset=list(self.drop_na))
+        return df.reset_index(drop=True)
+
+    def context(self, rows: pd.DataFrame, history: pd.DataFrame) -> dict[str, Any]:
+        """Build a context dict of feature columns as NumPy arrays or lists."""
+        if self.feature_columns is not None:
+            cols = list(self.feature_columns)
+        else:
+            excluded = {self.group_column, self.response_column, *self.response_derived_columns}
+            if self.order_column is not None:
+                excluded.add(self.order_column)
+            cols = [c for c in rows.columns if c not in excluded]
+        return {col: _column_to_context_value(rows[col]) for col in cols}
+
+
 def task_module_name(path: Path) -> str:
     """The module name a task file is loaded under, here and wherever its code is copied."""
     return f"apharness_task_{hashlib.sha256(str(Path(path).resolve()).encode()).hexdigest()[:16]}"
@@ -100,12 +277,24 @@ def _exec_module(name: str, path: Path) -> Any:
     return module
 
 
-def load_task(path: Path) -> Task:
-    """Execute a task file and return its ``TASK``. Its directory goes on
-    ``sys.path`` (at the end), so modules beside it import by name."""
+def load_task(path: Path, options: Mapping[str, Any] | None = None) -> Task:
+    """Execute a task file and return its ``TASK`` (or ``make_task(**options)``
+    when ``options`` is non-empty). Its directory goes on ``sys.path`` (at the
+    end), so modules beside it import by name."""
     path = Path(path).resolve()
     _on_path(path.parent)
     module = _exec_module(task_module_name(path), path)
+    if options:
+        factory = getattr(module, "make_task", None)
+        if not callable(factory):
+            raise ValueError(
+                f"{path} must define callable make_task(**options) when task options are provided"
+            )
+        try:
+            inspect.signature(factory).bind(**options)
+        except TypeError as exc:
+            raise ValueError(f"{path}: invalid task options {sorted(options)}: {exc}") from exc
+        return factory(**options)
     if not hasattr(module, "TASK"):
         raise ValueError(f"{path} must define TASK")
     return module.TASK

@@ -8,15 +8,20 @@ once.
 The task, the model contract, the fitter and the agent backend are plug-ins chosen in each run's
 config. See `docs/design.md` for the interfaces.
 
-**Status: steps 1 to 4 of the build plan are built.**
+**Status: steps 1 to 5 of the build plan are built.**
 What exists:
 
 - the `predictive` contract; the families `bernoulli`, `categorical_varying`, `poisson`,
   `negative_binomial` and `sequential_action` (or a task's own, named `module:attribute`); the
   fitters `mle`, `jax_mle` and `numpyro_nuts`;
+- the `torch_distribution` contract (allowlisted PyTorch distributions across a pickle-free JSON
+  schema + float64 binary wire protocol), its family `torch_distribution`, and its fitter
+  `torch_mle`;
 - the `sequential_step` contract (think-aloud's `step_prob`, with the harness's lapse, latent
   filter and step-by-step held-out prediction), its family `sequential_step` and its fitter
   `jax_mle_screened` (think-aloud's screened multistart);
+- `BaseTask` and `TabularTask` adapters in `task.py` (lazy CSV/Parquet/JSONL loading, `description_path`,
+  `seeds_dir`, `lenses_path`), plus optional `task: {path, ...options}` config mappings (`make_task`);
 - model workers that fit on visible data and predict held-out trials step by step, in the OS
   sandbox (`bwrap` on Linux, Seatbelt on macOS); see `docs/sandbox.md`;
 - the agent backends `claude_code`, `codex`, `agy` and `opencode`, sandboxed, with usage limits,
@@ -24,13 +29,15 @@ What exists:
   logins only, never API billing, unless the config sets `agent: {allow_api_billing: true}`
   (`opencode` needs it); on subscriptions, spend and budgets count API-equivalent usage, not
   charges (`docs/sandbox.md`);
-- resume, a run manifest with the code commit, and a lockbox scored once;
+- resume, a run manifest with the code commit, `run.log` (human-readable UTC progress log),
+  `config.yaml`/`task.md` provenance snapshots in `run_dir/`, and a lockbox scored once;
 - the selection rules `best` and `one_se`, active-code complexity, an optional no-hand-set-numbers
   gate, a fit cache and parallel slots;
 - an optional critic stage before each round (`critic: {enabled: true}`): a critic agent writes
   test statistics, the harness scores them against replicates of the best model on the visible
   data, and the largest misfits go into the proposer prompts;
-- the commands `check`, `run`, `check-model`, `status` and `report`.
+- the commands `init` (deterministic scaffold + optional agent onboarding), `check`, `run` (with
+  interactive TTY confirmation and `--yes`), `check-model`, `status` and `report`.
 
 The `pymc_full` contract is a design only (`docs/design.md`).
 
@@ -76,8 +83,10 @@ your script starts processes of its own, or if it may be imported.
 
 ## A new task
 
-Write a `task.py` that defines `TASK` (see `src/auto_psych_harness/task.py`), a `description.md`,
-seed models under `seeds/<contract>/`, and a `config.yaml`. Copy `examples/toy_binary/` to start.
+Run `uv run auto-psych-harness init --target my_task --data data.csv` to scaffold `task.py`
+(subclassing `TabularTask` or `BaseTask`), `description.md`, `seeds/<contract>/baseline.py`, and
+`config.yaml` (pass `--agent <backend>` for agent-assisted setup), or copy `examples/toy_binary/`
+to start. See `src/auto_psych_harness/task.py` for the full `Task` protocol.
 `examples/refbank/` is a real-data example: a loader of a local RefBank export, listener-choice,
 message-length and speaker (utterance-embedding) tasks, and synthetic fixtures (see its README).
 
