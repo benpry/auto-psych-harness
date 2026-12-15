@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,8 @@ from auto_psych_harness.contracts import CONTRACTS, get_contract
 from auto_psych_harness.errors import InfrastructureError
 from auto_psych_harness.families import FAMILIES
 from auto_psych_harness.prompts import init_prompt
-from auto_psych_harness.runtime.sandbox import api_billing_policy
+from auto_psych_harness.runtime.cli_agents import CLI_BACKENDS
+from auto_psych_harness.runtime.sandbox import agent_network_policy, api_billing_policy
 from auto_psych_harness.runtime.spend import require_priced_model
 
 DEFAULT_INIT_TIMEOUT_S = 1800.0
@@ -25,6 +27,8 @@ _DEFAULT_FITTER = {
     "torch_distribution": "torch_mle",
     "sequential_step": "jax_mle_screened",
 }
+
+_KNOWN_BACKENDS = frozenset({"stub", *CLI_BACKENDS})
 
 
 def _sanitize_name(raw: str) -> str:
@@ -49,10 +53,22 @@ def _resolve_contract_and_fitter(
         raise ValueError(f"unknown contract {contract!r}; known: {sorted(CONTRACTS)}")
     if ":" not in family and family not in FAMILIES:
         raise ValueError(f"unknown family {family!r}; known: {sorted(FAMILIES)}")
+    if contract == "sequential_step" and family != "sequential_step":
+        raise ValueError(f"contract 'sequential_step' requires family 'sequential_step', got {family!r}")
+    if contract == "predictive" and family in {"torch_distribution", "sequential_step"}:
+        raise ValueError(f"contract 'predictive' is incompatible with family {family!r}")
+    if contract == "torch_distribution" and family in {
+        "sequential_step",
+        "categorical_varying",
+        "sequential_action",
+    }:
+        raise ValueError(f"contract 'torch_distribution' does not support family {family!r}")
+
     contract_options: dict[str, Any] = {}
     if contract == "torch_distribution":
         fam_obj = FAMILIES.get(family)
-        is_discrete = bool(getattr(fam_obj, "is_discrete", False)) if getattr(fam_obj, "is_discrete", None) is not None else False
+        declared_discrete = getattr(fam_obj, "is_discrete", None)
+        is_discrete = bool(declared_discrete) if declared_discrete is not None else False
         contract_options["is_discrete"] = is_discrete
         if not is_discrete:
             contract_options["min_scale"] = 0.05
@@ -221,6 +237,27 @@ def _render_baseline_seed(contract: str, family: str) -> str:
                 "    probs = torch.stack([1.0 - p, p]).expand(n, 2)\n"
                 "    return torch.distributions.Categorical(probs=probs)\n"
             )
+        if family == "poisson":
+            return (
+                '"""Baseline constant-rate Poisson distribution."""\n\n'
+                "import torch\n\n"
+                'PARAMS = {"log_rate": (-3.0, 5.0)}\n\n\n'
+                "def predict(params, context):\n"
+                "    n = len(next(iter(context.values()))) if context else 0\n"
+                '    rate = torch.exp(params["log_rate"]).expand(n)\n'
+                "    return torch.distributions.Poisson(rate=rate)\n"
+            )
+        if family == "negative_binomial":
+            return (
+                '"""Baseline constant NegativeBinomial distribution."""\n\n'
+                "import torch\n\n"
+                'PARAMS = {"log_total_count": (-2.0, 5.0), "logit_p": (-5.0, 5.0)}\n\n\n'
+                "def predict(params, context):\n"
+                "    n = len(next(iter(context.values()))) if context else 0\n"
+                '    total_count = torch.exp(params["log_total_count"]).expand(n)\n'
+                '    logits = params["logit_p"].expand(n)\n'
+                "    return torch.distributions.NegativeBinomial(total_count=total_count, logits=logits)\n"
+            )
         return (
             '"""Baseline constant Normal distribution."""\n\n'
             "import torch\n\n"
@@ -231,14 +268,13 @@ def _render_baseline_seed(contract: str, family: str) -> str:
         )
     # sequential_step
     return (
-        '"""Baseline uniform step-probability model."""\n\n'
+        '"""Baseline lapse-only step model (uniform over legal actions via harness lapse)."""\n\n'
         "import jax.numpy as jnp\n\n"
         "PARAM_NAMES = []\n"
         "PARAM_BOUNDS = []\n"
         "INITIAL_PARAMS = []\n\n\n"
         "def step_prob(step, values, params, tables):\n"
-        '    n = step["n_legal"]\n'
-        "    return jnp.full((1,), 1.0 / n)\n"
+        "    return jnp.zeros(())\n"
     )
 
 
@@ -267,6 +303,77 @@ def _render_config_yaml(
     return yaml.safe_dump(raw, sort_keys=False)
 
 
+def _write_scaffold(
+    dest: Path,
+    *,
+    task_name: str,
+    data_src: Path | None,
+    group_column: str,
+    response_column: str,
+    family: str,
+    contract: str,
+    contract_options: dict[str, Any],
+    fitter: str,
+    tabular: bool,
+    sandbox: bool,
+) -> Path | None:
+    """Write the deterministic scaffold files into ``dest`` and return copied data path if any."""
+    dest.mkdir(parents=True, exist_ok=True)
+    data_dir = dest / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    copied_data: Path | None = None
+    if data_src is not None:
+        copied_data = data_dir / data_src.name
+        if data_src != copied_data.resolve():
+            shutil.copyfile(data_src, copied_data)
+        data_filename = data_src.name
+    else:
+        data_filename = "data.csv"
+
+    (dest / "task.py").write_text(
+        _render_task_py(
+            task_name=task_name,
+            group_column=group_column,
+            response_column=response_column,
+            family=family,
+            data_filename=data_filename,
+            tabular=tabular,
+        ),
+        encoding="utf-8",
+    )
+    (dest / "description.md").write_text(
+        _render_description_md(
+            task_name=task_name,
+            group_column=group_column,
+            response_column=response_column,
+            family=family,
+            data_path=copied_data,
+        ),
+        encoding="utf-8",
+    )
+    seed_dir = dest / "seeds" / contract
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    (seed_dir / "baseline.py").write_text(
+        _render_baseline_seed(contract, family),
+        encoding="utf-8",
+    )
+    (dest / "config.yaml").write_text(
+        _render_config_yaml(
+            task_name=task_name,
+            contract=contract,
+            contract_options=contract_options,
+            fitter=fitter,
+            sandbox=sandbox,
+        ),
+        encoding="utf-8",
+    )
+    gitignore = dest / ".gitignore"
+    if not gitignore.exists():
+        gitignore.write_text("runs/\ndata/\n", encoding="utf-8")
+    return copied_data
+
+
 def init_task(
     target: Path,
     *,
@@ -281,17 +388,29 @@ def init_task(
     agent: str | None = None,
     model: str | None = None,
     allow_api_billing: bool = False,
+    allow_agent_network_on_macos: bool = False,
     sandbox: bool = True,
+    force: bool = False,
     budget_usd: float | None = None,
     max_call_usd: float | None = None,
     backend: AgentBackend | None = None,
 ) -> Path:
     """Create a task directory scaffold and optionally run an onboarding agent.
 
-    Returns the resolved ``target`` directory.
+    Validates target emptiness (unless ``force=True``), contract/family/fitter
+    compatibility, and agent/billing/network policies before creating any files.
+    When ``agent`` is given, the agent runs inside an isolated temporary staging
+    workspace so ``CliAgentBackend`` artifacts (``agent.jsonl``, ``.home``)
+    never pollute ``target.parent``.
     """
     target = Path(target).resolve()
     task_name = name or _sanitize_name(target.name)
+
+    if target.exists():
+        if not target.is_dir():
+            raise ValueError(f"target {target} exists and is not a directory")
+        if any(target.iterdir()) and not force:
+            raise ValueError(f"target directory {target} is not empty; pass --force to overwrite")
 
     if data is not None:
         data_src = Path(data).resolve()
@@ -303,70 +422,49 @@ def init_task(
     contract_obj, contract_options, chosen_fitter = _resolve_contract_and_fitter(contract, family, fitter)
 
     if agent is not None:
+        if backend is None and agent not in _KNOWN_BACKENDS:
+            raise ValueError(f"unknown agent backend {agent!r}; known: {sorted(_KNOWN_BACKENDS)}")
         api_billing_policy(agent, allow_api_billing=allow_api_billing)
         require_priced_model(agent, model, budget_usd, max_call_usd=max_call_usd)
+        agent_network_policy(agent, allow_agent_network_on_macos=allow_agent_network_on_macos)
 
-    # Deterministic scaffold (always runs first)
-    target.mkdir(parents=True, exist_ok=True)
-    data_dir = target / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-
-    copied_data: Path | None = None
-    if data_src is not None:
-        copied_data = data_dir / data_src.name
-        if data_src != copied_data.resolve():
-            shutil.copyfile(data_src, copied_data)
-        data_filename = data_src.name
-    else:
-        data_filename = "data.csv"
-
-    (target / "task.py").write_text(
-        _render_task_py(
+    if agent is None:
+        _write_scaffold(
+            target,
             task_name=task_name,
+            data_src=data_src,
             group_column=group_column,
             response_column=response_column,
             family=family,
-            data_filename=data_filename,
-            tabular=tabular,
-        ),
-        encoding="utf-8",
-    )
-    (target / "description.md").write_text(
-        _render_description_md(
-            task_name=task_name,
-            group_column=group_column,
-            response_column=response_column,
-            family=family,
-            data_path=copied_data,
-        ),
-        encoding="utf-8",
-    )
-    seed_dir = target / "seeds" / contract
-    seed_dir.mkdir(parents=True, exist_ok=True)
-    (seed_dir / "baseline.py").write_text(
-        _render_baseline_seed(contract, family),
-        encoding="utf-8",
-    )
-    (target / "config.yaml").write_text(
-        _render_config_yaml(
-            task_name=task_name,
             contract=contract,
             contract_options=contract_options,
             fitter=chosen_fitter,
+            tabular=tabular,
             sandbox=sandbox,
-        ),
-        encoding="utf-8",
-    )
-    gitignore = target / ".gitignore"
-    if not gitignore.exists():
-        gitignore.write_text("runs/\ndata/\n", encoding="utf-8")
+        )
+        return target
 
-    if agent is not None:
-        try:
-            fam_obj = FAMILIES.get(family)
-            contract_fragment = contract_obj.prompt_fragment(fam_obj) if fam_obj is not None else ""
-        except Exception:  # noqa: BLE001
-            contract_fragment = ""
+    try:
+        fam_obj = FAMILIES.get(family)
+        contract_fragment = contract_obj.prompt_fragment(fam_obj) if fam_obj is not None else ""
+    except Exception:  # noqa: BLE001
+        contract_fragment = ""
+
+    with tempfile.TemporaryDirectory(prefix="aph-init-") as staging:
+        workspace = Path(staging) / "workspace"
+        copied_data = _write_scaffold(
+            workspace,
+            task_name=task_name,
+            data_src=data_src,
+            group_column=group_column,
+            response_column=response_column,
+            family=family,
+            contract=contract,
+            contract_options=contract_options,
+            fitter=chosen_fitter,
+            tabular=tabular,
+            sandbox=sandbox,
+        )
         data_info = (
             f"`data/{copied_data.name}` (copied into workspace)"
             if copied_data is not None
@@ -374,7 +472,7 @@ def init_task(
         )
         prompt = init_prompt(
             task_name=task_name,
-            target=str(target),
+            target=str(workspace),
             task_mode="TabularTask" if tabular else "BaseTask",
             group_column=group_column,
             response_column=response_column,
@@ -393,7 +491,7 @@ def init_task(
             AgentCall(
                 call_id="init",
                 prompt=prompt,
-                workspace=target,
+                workspace=workspace,
                 model_filename="task.py",
                 model=model,
                 timeout_s=DEFAULT_INIT_TIMEOUT_S,
@@ -407,5 +505,7 @@ def init_task(
             )
         if outcome.status == "error":
             raise InfrastructureError(f"init agent failed: {outcome.detail}")
+
+        shutil.copytree(workspace, target, dirs_exist_ok=True)
 
     return target

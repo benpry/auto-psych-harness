@@ -138,14 +138,14 @@ def test_init_deterministic_other_families_pass_check(tmp_path, capsys, family, 
 class _RecordingBackend:
     name = "stub"
 
-    def __init__(self, refined_task: Path | None = None) -> None:
+    def __init__(self, extra_desc: str | None = None) -> None:
         self.calls: list[AgentCall] = []
-        self.refined_task = refined_task
+        self.extra_desc = extra_desc
 
     def run(self, call: AgentCall) -> AgentOutcome:
         self.calls.append(call)
-        if self.refined_task is not None:
-            (call.workspace / "task.py").write_text(self.refined_task.read_text(encoding="utf-8"), encoding="utf-8")
+        if self.extra_desc is not None:
+            (call.workspace / "description.md").write_text(self.extra_desc, encoding="utf-8")
         return AgentOutcome(status="completed")
 
 
@@ -155,7 +155,7 @@ def test_init_agent_assisted_with_stub_backend_runs_prompt_and_passes_check(tmp_
 
     data_src = _make_binary_csv(tmp_path / "study.csv")
     target = tmp_path / "assisted"
-    recorder = _RecordingBackend()
+    recorder = _RecordingBackend(extra_desc="# Refined by agent\n")
 
     init_task(
         target=target,
@@ -169,13 +169,61 @@ def test_init_agent_assisted_with_stub_backend_runs_prompt_and_passes_check(tmp_
     assert len(recorder.calls) == 1
     call = recorder.calls[0]
     assert call.call_id == "init"
-    assert call.workspace == target.resolve()
+    assert call.workspace != target.resolve()
+    assert call.workspace.parent != target.resolve().parent
     assert call.model == "stub-model"
     assert "study.csv" in call.prompt
-    assert "auto-psych-harness check" in call.prompt
+    assert "auto-psych-harness check --config" not in call.prompt
+    assert "load_task" in call.prompt
+    assert (target / "description.md").read_text(encoding="utf-8") == "# Refined by agent\n"
 
     capsys.readouterr()
     assert main(["check", "--config", str(target / "config.yaml")]) == 0, capsys.readouterr().out
+
+
+@pytest.mark.slow
+def test_init_cli_agent_runs_in_staging_workspace_without_polluting_target_parent(tmp_path, monkeypatch):
+    import stat
+    import sys
+    from auto_psych_harness import init as init_mod
+    from auto_psych_harness.runtime.cli_agents import ClaudeCodeBackend
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_claude = bin_dir / "claude"
+    fake_claude.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib\n"
+        "pathlib.Path('description.md').write_text('# Agent edited\\n', encoding='utf-8')\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False}))\n",
+        encoding="utf-8",
+    )
+    fake_claude.chmod(fake_claude.stat().st_mode | stat.S_IXUSR)
+
+    parent_dir = tmp_path / "projects"
+    parent_dir.mkdir()
+    target = parent_dir / "my_task"
+    data_src = _make_binary_csv(tmp_path / "study.csv")
+
+    monkeypatch.setattr(
+        init_mod,
+        "get_backend",
+        lambda name, **opts: ClaudeCodeBackend(binary=str(fake_claude), sandbox=False),
+    )
+    init_mod.init_task(
+        target=target,
+        data=data_src,
+        agent="claude_code",
+        model="claude-sonnet-5-5",
+        allow_agent_network_on_macos=True,
+        sandbox=False,
+    )
+
+    assert (target / "description.md").read_text(encoding="utf-8") == "# Agent edited\n"
+    assert sorted(p.name for p in parent_dir.iterdir()) == ["my_task"]
+    assert not (parent_dir / "agent.jsonl").exists()
+    assert not (parent_dir / ".home").exists()
+    assert not (parent_dir / "scratch").exists()
 
 
 def test_init_cli_agent_stub_runs_end_to_end(tmp_path):
@@ -192,15 +240,16 @@ def test_init_cli_agent_stub_runs_end_to_end(tmp_path):
     assert (target / "task.py").is_file()
 
 
-def test_init_enforces_subscription_only_and_pricing_policies(tmp_path, monkeypatch):
+def test_init_enforces_subscription_only_pricing_and_macos_network_policies(tmp_path, monkeypatch):
     from auto_psych_harness import init as init_mod
 
     target = tmp_path / "policy_test"
-    # opencode refuses without allow_api_billing=True
+    # opencode refuses without allow_api_billing=True BEFORE creating target
     with pytest.raises(ValueError, match="opencode"):
         init_mod.init_task(target=target, agent="opencode", allow_api_billing=False, sandbox=False)
+    assert not target.exists()
 
-    # require_priced_model enforces pricing when budget_usd is passed
+    # require_priced_model enforces pricing when budget_usd is passed BEFORE creating target
     with pytest.raises(ValueError, match="known price"):
         init_mod.init_task(
             target=target,
@@ -208,10 +257,32 @@ def test_init_enforces_subscription_only_and_pricing_policies(tmp_path, monkeypa
             model="unpriced-custom-model",
             budget_usd=5.0,
             max_call_usd=1.0,
+            allow_agent_network_on_macos=True,
             sandbox=False,
         )
+    assert not target.exists()
 
-    # Passes sandbox and allow_api_billing=False to real backend constructor
+    # agent_network_policy refuses real agent on macOS without allow_agent_network_on_macos=True
+    from auto_psych_harness.runtime.sandbox import agent_network_policy as real_net_policy
+
+    monkeypatch.setattr(
+        init_mod,
+        "agent_network_policy",
+        lambda backend, *, allow_agent_network_on_macos: real_net_policy(
+            backend, allow_agent_network_on_macos=allow_agent_network_on_macos, platform="darwin"
+        ),
+    )
+    with pytest.raises(ValueError, match="allow_agent_network_on_macos"):
+        init_mod.init_task(
+            target=target,
+            agent="claude_code",
+            model="claude-sonnet-5-5",
+            allow_agent_network_on_macos=False,
+            sandbox=True,
+        )
+    assert not target.exists()
+
+    # Passes sandbox and allow_api_billing=False to real backend constructor when opted in
     captured = {}
 
     class _FakeCliBackend:
@@ -226,23 +297,133 @@ def test_init_enforces_subscription_only_and_pricing_policies(tmp_path, monkeypa
         return _FakeCliBackend()
 
     monkeypatch.setattr(init_mod, "get_backend", fake_get_backend)
-    init_mod.init_task(
-        target=target,
-        agent="claude_code",
-        model="claude-sonnet-5-5",
-        allow_api_billing=False,
-        sandbox=True,
-    )
+    with pytest.warns(UserWarning, match="macOS"):
+        init_mod.init_task(
+            target=target,
+            agent="claude_code",
+            model="claude-sonnet-5-5",
+            allow_api_billing=False,
+            allow_agent_network_on_macos=True,
+            sandbox=True,
+        )
     assert captured["name"] == "claude_code"
     assert captured["opts"]["sandbox"] is True
     assert captured["opts"]["allow_api_billing"] is False
 
-    # Failed agent outcome raises InfrastructureError
+    # Failed agent outcome raises InfrastructureError without writing target
     class _FailingBackend:
         name = "claude_code"
 
         def run(self, call: AgentCall) -> AgentOutcome:
             return AgentOutcome(status="error", detail="cli crashed")
 
+    fail_target = tmp_path / "fail_test"
     with pytest.raises(InfrastructureError, match="cli crashed"):
-        init_mod.init_task(target=tmp_path / "fail_test", agent="stub", backend=_FailingBackend())
+        init_mod.init_task(
+            target=fail_target,
+            agent="stub",
+            backend=_FailingBackend(),
+        )
+    assert not fail_target.exists()
+
+
+def test_init_refuses_non_empty_target_invalid_agent_and_incompatible_contract_family(tmp_path):
+    from auto_psych_harness.init import init_task
+
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    marker = existing / "keep.txt"
+    marker.write_text("keep", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="not empty"):
+        init_task(target=existing, sandbox=False)
+    assert marker.read_text(encoding="utf-8") == "keep"
+    assert not (existing / "task.py").exists()
+
+    # --force allows overwriting existing non-empty directory
+    rc = main(["init", "--target", str(existing), "--force", "--no-sandbox"])
+    assert rc == 0
+    assert (existing / "task.py").is_file()
+    assert marker.read_text(encoding="utf-8") == "keep"
+
+    # Invalid agent backend refused before writing anything
+    bad_agent_target = tmp_path / "bad_agent"
+    with pytest.raises(ValueError, match="unknown agent backend"):
+        init_task(target=bad_agent_target, agent="nonexistent_agent", sandbox=False)
+    assert not bad_agent_target.exists()
+
+    # Incompatible (contract, family) pairs refused before writing anything
+    for contract, family in (
+        ("sequential_step", "bernoulli"),
+        ("predictive", "torch_distribution"),
+        ("predictive", "sequential_step"),
+        ("torch_distribution", "sequential_step"),
+        ("torch_distribution", "categorical_varying"),
+        ("torch_distribution", "sequential_action"),
+    ):
+        bad_target = tmp_path / f"bad_{contract}_{family}"
+        with pytest.raises(ValueError):
+            init_task(target=bad_target, contract=contract, family=family, sandbox=False)
+        assert not bad_target.exists()
+
+
+@pytest.mark.parametrize(
+    "family, expected_dist, y_vals",
+    [
+        ("bernoulli", "Categorical", [0, 1, 0, 1, 1, 0]),
+        ("poisson", "Poisson", [0, 2, 1, 3, 0, 4]),
+        ("negative_binomial", "NegativeBinomial", [0, 3, 1, 5, 2, 0]),
+    ],
+)
+def test_init_torch_distribution_discrete_starter_seeds_validate(tmp_path, family, expected_dist, y_vals):
+    pytest.importorskip("torch")
+    from auto_psych_harness.contracts import get_contract
+    from auto_psych_harness.data import ModelData
+    from auto_psych_harness.families import get_family
+    from auto_psych_harness.init import init_task
+
+    target = tmp_path / f"td_{family}"
+    init_task(target=target, contract="torch_distribution", family=family, sandbox=False)
+
+    seed = target / "seeds" / "torch_distribution" / "baseline.py"
+    src = seed.read_text(encoding="utf-8")
+    assert expected_dist in src
+    assert "Normal" not in src
+
+    cfg = load_config(target / "config.yaml")
+    assert cfg.contract == "torch_distribution"
+    assert cfg.contract_options["is_discrete"] is True
+
+    contract = get_contract(cfg.contract, **cfg.contract_options)
+    md = ModelData(
+        context={"x": np.arange(len(y_vals), dtype=float)},
+        y=np.asarray(y_vals),
+        groups=np.array([f"s{i % 3}" for i in range(len(y_vals))], dtype=object),
+    )
+    model = contract.validate(seed, md, get_family(family))
+    assert model is not None
+
+
+def test_init_sequential_step_starter_seed_validates(tmp_path):
+    pytest.importorskip("jax")
+    from pyprojroot import here
+    from auto_psych_harness.contracts import get_contract
+    from auto_psych_harness.families import get_family
+    from auto_psych_harness.fitting import get_fitter
+    from auto_psych_harness.init import init_task
+    from auto_psych_harness.task import model_data
+
+    target = tmp_path / "seq_step"
+    init_task(target=target, contract="sequential_step", family="sequential_step", tabular=False, sandbox=False)
+
+    seed = target / "seeds" / "sequential_step" / "baseline.py"
+    g24_task = load_task(here("examples/game_of_24/task_synthetic.py"))
+    df = g24_task.load_data()
+    md = model_data(g24_task, df)
+
+    contract = get_contract("sequential_step")
+    fam = get_family("sequential_step")
+    model = contract.validate(seed, md, fam)
+    fit = get_fitter("jax_mle_screened").fit(model, md, seed=0)
+    assert fit.converged
+    assert np.isfinite(fit.train_loglik)

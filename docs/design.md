@@ -549,8 +549,11 @@ entries after the best in rotation by round.
 
 - `init --target D` scaffolds a new task directory (`task.py` using `TabularTask` or `BaseTask`,
   `description.md`, `seeds/<contract>/baseline.py`, `config.yaml`, `data/`, `.gitignore`), copies
-  `--data` into `data/` when given, and with `--agent` runs an onboarding agent (`prompts/init.md`)
-  under the subscription-only billing and sandbox policies to refine the adapter and verify `check`.
+  `--data` into `data/` when given (refusing a non-empty `target` unless `--force`), and with
+  `--agent` runs an onboarding agent (`prompts/init.md`) inside an isolated staging workspace
+  under the subscription-only billing, macOS network (`--allow-agent-network-on-macos`), and
+  sandbox policies to refine the adapter and verify the task and seeds in Python before copying
+  into `target`.
 - `check --config C`, before a run: probes the OS sandbox (`check_sandbox`; skipped with
   `sandbox: false`), then opens the run and seeds the zoo exactly as `run` would, but in a
   temporary run directory with a stub agent. It never creates `run_dir` and calls no agent. Each

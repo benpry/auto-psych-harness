@@ -114,7 +114,9 @@ def init(
     agent: str | None = None,
     model: str | None = None,
     allow_api_billing: bool = False,
+    allow_agent_network_on_macos: bool = False,
     sandbox: bool = True,
+    force: bool = False,
 ) -> int:
     """Initialize a new task directory with a scaffold and optional agent onboarding.
 
@@ -131,7 +133,9 @@ def init(
         agent: Optional agent backend for onboarding assistance (e.g. ``claude_code``, ``stub``).
         model: Optional model name passed to the onboarding agent.
         allow_api_billing: Allow API-key billing instead of subscription logins only.
+        allow_agent_network_on_macos: Let real agents run on macOS (their shell has network).
         sandbox: Run the onboarding agent and generated config inside the OS sandbox.
+        force: Allow writing into an existing non-empty ``target`` directory.
     """
     try:
         resolved = init_task(
@@ -147,7 +151,9 @@ def init(
             agent=agent,
             model=model,
             allow_api_billing=allow_api_billing,
+            allow_agent_network_on_macos=allow_agent_network_on_macos,
             sandbox=sandbox,
+            force=force,
         )
     except (ValueError, FileNotFoundError, InfrastructureError) as exc:
         print(f"init FAILED: {exc}", file=sys.stderr)

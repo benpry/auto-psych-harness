@@ -2,7 +2,7 @@
 
 You are setting up a new cognitive-modeling task in `$target` for `auto-psych-harness`.
 A deterministic scaffold is already in place; inspect the data and refine the task adapter,
-description, baseline seed model(s), and run config so `auto-psych-harness check` passes cleanly.
+description, baseline seed model(s), and run config so the task and seeds pass harness checks.
 
 ## Target configuration
 
@@ -36,8 +36,9 @@ description, baseline seed model(s), and run config so `auto-psych-harness check
 3. Update `description.md` so cognitive-modeling agents understand the experimental design and
    every field in `context`.
 4. Ensure at least one valid baseline seed model exists in `seeds/$contract/` and fits cleanly.
-5. Verify everything passes by running:
+5. Verify the config, task, splits, responses, and seed models in Python (do not run
+   `auto-psych-harness check` inside the sandbox; the harness runs it outside after you finish):
 
-    auto-psych-harness check --config config.yaml
+    python -c "from pathlib import Path; from auto_psych_harness.config import load_config; from auto_psych_harness.task import load_task, model_data; from auto_psych_harness.contracts import get_contract; from auto_psych_harness.families import get_family; cfg = load_config(Path('config.yaml')); task = load_task(cfg.task, options=cfg.task_options); df = task.load_data(); md = model_data(task, df); c = get_contract(cfg.contract, **cfg.contract_options); fam = get_family(task.family); [c.validate(p, md, fam) for p in task.seed_models(cfg.contract).values()]; print('OK', len(df))"
 
 $contract_fragment
