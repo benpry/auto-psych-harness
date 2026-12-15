@@ -69,7 +69,9 @@ Rules for every `stat_*.py`:
   ```
 
   Keep it under half of $per_stat_timeout_s s (the harness's machine may be slower); a slower
-  statistic is scored as an error. Vectorize with pandas or numpy instead of looping over rows.
+  statistic is scored as an error. Vectorize with pandas or numpy instead of looping over rows; for
+  vector-valued columns (such as embeddings), `np.stack(df[col].to_numpy())` converts the column
+  to a 2-D float array in one step.
 
 ## Designing informative statistics
 

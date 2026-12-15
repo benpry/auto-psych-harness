@@ -512,14 +512,10 @@ def test_invalid_critic_configs_are_refused(tmp_path, critic, match):
         load_config(write(tmp_path, critic=critic))
 
 
-def test_the_critic_needs_the_predictive_contract(tmp_path):
-    raw = {"critic": {"enabled": True}, "contract": {"name": "torch_distribution", "is_discrete": True},
-           "fitter": {"name": "torch_mle"}}
-    try:
-        get_contract("torch_distribution", is_discrete=True)
-    except ImportError:
-        pytest.skip("torch is not installed")
-    with pytest.raises(ValueError, match="critic.*predictive"):
+def test_the_critic_needs_the_predictive_or_torch_distribution_contract(tmp_path):
+    raw = {"critic": {"enabled": True}, "contract": "sequential_step",
+           "fitter": {"name": "jax_mle_screened"}}
+    with pytest.raises(ValueError, match="critic.*predictive.*torch_distribution"):
         load_config(write(tmp_path, **raw))
 
 

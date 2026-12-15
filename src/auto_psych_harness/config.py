@@ -266,7 +266,8 @@ def _split(path: Path, raw: Any) -> SplitConfig:
 def _critic(path: Path, raw: Any, contract: str) -> CriticConfig:
     """Check the ``critic`` mapping: its keys, an ``enabled`` boolean, integer counts
     (``n_replicates`` small enough a p-value cannot reach ``CRITIC_ALPHA`` is refused), a
-    positive ``top_misfits``; an enabled critic needs the ``predictive`` contract."""
+    positive ``top_misfits``; an enabled critic needs the ``predictive`` or
+    ``torch_distribution`` contract."""
     if raw is None:
         return CriticConfig()
     if not isinstance(raw, dict):
@@ -283,8 +284,10 @@ def _critic(path: Path, raw: Any, contract: str) -> CriticConfig:
         raise ValueError(f"{path}: critic: {exc}") from exc
     if isinstance(critic.top_misfits, bool) or not isinstance(critic.top_misfits, int) or critic.top_misfits < 1:
         raise ValueError(f"{path}: critic.top_misfits must be a positive integer")
-    if critic.enabled and contract != "predictive":
-        raise ValueError(f"{path}: the critic needs the predictive contract, not {contract!r}")
+    if critic.enabled and contract not in ("predictive", "torch_distribution"):
+        raise ValueError(
+            f"{path}: the critic needs the predictive or torch_distribution contract, not {contract!r}"
+        )
     return critic
 
 

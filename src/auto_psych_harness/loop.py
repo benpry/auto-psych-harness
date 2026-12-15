@@ -55,10 +55,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import pickle
 import shutil
 import tempfile
 import threading
+import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -81,7 +83,7 @@ from auto_psych_harness.critic import (
     prepare_critic_workspace,
     render_critiques_md,
 )
-from auto_psych_harness.critic.ppc import critic_frames, replicate_responses
+from auto_psych_harness.critic.ppc import critic_frames, replicate_responses, replicate_responses_torch
 from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import ContractViolation, InfrastructureError, TaskError
 from auto_psych_harness.families import get_family, log_posterior_predictive
@@ -90,7 +92,7 @@ from auto_psych_harness.ledger import Ledger
 from auto_psych_harness.modelfile import ModelFile, read_model_file
 from auto_psych_harness.prompts import critic_prompt, ledger_digest, misfit_summary, proposer_prompt, role_brief, zoo_table
 from auto_psych_harness.ranking import RankRow, duplicate_of, rank, select_winner
-from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
+from auto_psych_harness.records import SCHEMA_VERSION, read_json, write_json, write_table, write_text_atomic
 from auto_psych_harness.runtime.provenance import code_commit
 from auto_psych_harness.runtime.sandbox import agent_network_policy, api_billing_policy
 from auto_psych_harness.runtime.spend import ModelPrice, SpendTracker, require_priced_model
@@ -120,6 +122,36 @@ def slot_roles(n_slots: int) -> list[str]:
 def derived_seed(seed: int, entry_id: str) -> int:
     """A fit's seed, from the run's seed and the entry id."""
     return int.from_bytes(hashlib.sha256(f"{seed}:{entry_id}".encode()).digest()[:4], "little")
+
+
+def _write_replicates_npz(path: Path, incumbent: str, responses: np.ndarray) -> None:
+    """Write vector/tensor critic replicates atomically without pickle."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f".{path.name}.{uuid.uuid4().hex}.partial")
+    try:
+        with partial.open("wb") as f:
+            np.savez_compressed(
+                f,
+                schema_version=np.int64(SCHEMA_VERSION),
+                incumbent=np.asarray(incumbent),
+                responses=responses,
+            )
+        os.replace(partial, path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def _read_replicates_npz(path: Path) -> np.ndarray:
+    """Read critic replicates written by :func:`_write_replicates_npz`."""
+    with np.load(path, allow_pickle=False) as data:
+        if "schema_version" in data and int(data["schema_version"]) != SCHEMA_VERSION:
+            raise ValueError(
+                f"{path}: expected replicates.npz with schema_version {SCHEMA_VERSION}, "
+                f"got {int(data['schema_version'])!r}"
+            )
+        return np.asarray(data["responses"])
 
 
 def validate_responses(task: Any, family: Any, rows: dict, visible_data: ModelData, steps: dict) -> None:
@@ -610,7 +642,8 @@ class Run:
 
         1. A model worker predicts the visible trials at the incumbent's stored draws (its fit
            to the visible data), and ``n_replicates`` datasets are simulated from those
-           predictions (``replicates.json``; ``_visible_replicates``).
+           predictions (``replicates.json`` for scalar responses or ``replicates.npz`` for
+           vector/tensor responses; ``_visible_replicates``).
         2. The critic agent gets a workspace with the visible data, the replicates, the last
            scored critique's statistics and report (``prepare_critic_workspace``), and a prompt
            with the incumbent's hypothesis and fitted parameters. It writes ``stat_*.py``.
@@ -637,18 +670,26 @@ class Run:
     def _critique(self, r: int, cdir: Path, incumbent: str) -> dict:
         """The critic stage's outcome record (see ``critic_stage``)."""
         entry = self.zoo.get(incumbent)
-        replicates_path = cdir / "replicates.json"
-        if not replicates_path.exists():
+        replicates_json = cdir / "replicates.json"
+        replicates_npz = cdir / "replicates.npz"
+        if not replicates_json.exists() and not replicates_npz.exists():
             replicates, attempts = self._marked(cdir / "replicating.json", lambda: self._visible_replicates(entry, r))
             if replicates is None:
                 return {"status": "unfinished", "attempts": attempts,
                         "reason": f"simulating the incumbent's replicates did not finish in {attempts} attempts"}
             if isinstance(replicates, str):
                 return {"status": "failed", "attempts": attempts, "reason": replicates}
-            write_json(replicates_path, {"incumbent": incumbent, "responses": replicates.tolist()})
+            if replicates.ndim > 2:
+                _write_replicates_npz(replicates_npz, incumbent, replicates)
+            else:
+                write_json(replicates_json, {"incumbent": incumbent, "responses": replicates.tolist()})
             (cdir / "replicating.json").unlink()
-        human, frames = critic_frames(self.task, self.visible_rows,
-                                      np.asarray(read_json(replicates_path)["responses"]))
+        replicates_arr = (
+            _read_replicates_npz(replicates_npz)
+            if replicates_npz.exists()
+            else np.asarray(read_json(replicates_json)["responses"])
+        )
+        human, frames = critic_frames(self.task, self.visible_rows, replicates_arr)
         workspace = cdir / "workspace"
         if not (cdir / "agent.json").exists():
             self._call_critic(r, cdir, workspace, entry, human, frames)
@@ -683,14 +724,26 @@ class Run:
             raise
 
     def _visible_replicates(self, entry: ZooEntry, r: int) -> np.ndarray | str:
-        """``n_replicates`` simulated response vectors for the visible trials
-        (``replicate_responses``), from a worker that is given the visible data only: it
-        predicts the visible trials step by step at the entry's stored draws. A reason
-        (harness-only) if the model fails or predicts invalid values."""
+        """``n_replicates`` simulated responses for the visible trials
+        (``replicate_responses`` or ``replicate_responses_torch``), from a
+        worker that is given the visible data only: it predicts the visible
+        trials step by step at the entry's stored draws. A reason (harness-only)
+        if the model fails or predicts invalid values."""
         result = self._run_job(entry.model_path.resolve(), entry.entry_id, "visible", draws=entry.fit().draws,
                                steps=reveal_steps(self.task, self.visible_rows))
         if result["status"] == "model_failure":
             return f"the incumbent failed while predicting the visible trials: {result['detail']}"
+        seed = derived_seed(self.cfg.split.seed, f"critic_replicates_{r:03d}")
+        if "distributions" in result:
+            try:
+                return replicate_responses_torch(
+                    result["distributions"]["visible"],
+                    len(self.visible_rows),
+                    n_replicates=self.cfg.critic.n_replicates,
+                    seed=seed,
+                )
+            except ContractViolation as exc:
+                return f"the incumbent's predictions for the visible trials are invalid: {exc}"
         predictions, sizes = result["predictions"]["visible"], result["sizes"]["visible"]
         try:
             for row in predictions:
@@ -699,7 +752,7 @@ class Run:
             return f"the incumbent's predictions for the visible trials are invalid: {exc}"
         return replicate_responses(self.family, predictions, sizes, result["draws"],
                                    n_replicates=self.cfg.critic.n_replicates,
-                                   seed=derived_seed(self.cfg.split.seed, f"critic_replicates_{r:03d}"))
+                                   seed=seed)
 
     def _call_critic(self, r: int, cdir: Path, workspace: Path, entry: ZooEntry, human: Any, frames: list) -> None:
         """The critic agent's call, under the budget as a slot's call is; ``agent.json`` ends it."""
