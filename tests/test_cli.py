@@ -282,3 +282,38 @@ def test_status_and_report_default_the_selection_rule_for_runs_from_before_it_ex
     assert "(best rule)" in capsys.readouterr().out
     assert main(["report", "--run-dir", str(run_dir)]) == 0
     assert "Leader (best rule)" in capsys.readouterr().out
+
+
+def test_run_tty_confirmation_abort_proceed_and_yes_flag(tmp_path, monkeypatch, capsys):
+    cfg_path = toy_config(tmp_path)
+    run_dir = tmp_path / "run"
+
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+
+    # Declined with 'n': aborts before touching run_dir
+    monkeypatch.setattr("builtins.input", lambda prompt="": (print(prompt, end="", flush=True), "n")[1])
+    assert main(["run", "--config", str(cfg_path)]) == 1
+    out = capsys.readouterr().out
+    assert "toy_binary" in out or "task.py" in out
+    assert "predictive" in out
+    assert "mle" in out
+    assert "stub" in out
+    assert "Proceed? [y/N]" in out
+    assert not run_dir.exists()
+
+    # Accepted with 'y': runs the loop
+    monkeypatch.setattr("builtins.input", lambda prompt="": (print(prompt, end="", flush=True), "y")[1])
+    assert main(["run", "--config", str(cfg_path)]) == 0
+    out_y = capsys.readouterr().out
+    assert "Proceed? [y/N]" in out_y
+    assert (run_dir / "final" / "lockbox.json").exists()
+
+    # --yes skips prompt even when stdin and stdout are TTYs
+    called = []
+    monkeypatch.setattr("builtins.input", lambda prompt="": called.append(prompt) or "n")
+    assert main(["run", "--config", str(cfg_path), "--yes"]) == 0
+    out_yes = capsys.readouterr().out
+    assert called == []
+    assert "Proceed? [y/N]" not in out_yes
+

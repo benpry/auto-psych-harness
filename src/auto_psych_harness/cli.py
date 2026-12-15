@@ -13,10 +13,11 @@ from typing import Sequence
 import tyro
 
 from auto_psych_harness.attribution import model_failure_reason
-from auto_psych_harness.config import load_config
+from auto_psych_harness.config import RunConfig, load_config
 from auto_psych_harness.contracts import get_contract
 from auto_psych_harness.families import get_family
 from auto_psych_harness.fitting import get_fitter
+from auto_psych_harness.init import init_task
 from auto_psych_harness.modelfile import read_model_file
 from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import InfrastructureError, TaskError
@@ -29,15 +30,129 @@ from auto_psych_harness.task import TaskCode, load_pickle
 from auto_psych_harness.zoo import Zoo
 
 
-def run(config: Path) -> int:
+def _print_run_summary(cfg: RunConfig) -> None:
+    """Print a concise resolved config summary before interactive TTY confirmation."""
+    billing = "api" if cfg.agent.allow_api_billing else "subscription"
+    model = cfg.agent.model or "(default)"
+    task_desc = f"{cfg.task}" + (f" (options: {cfg.task_options})" if cfg.task_options else "")
+    contract_desc = f"{cfg.contract}" + (f" ({cfg.contract_options})" if cfg.contract_options else "")
+    fitter_desc = f"{cfg.fitter.name}" + (f" ({cfg.fitter.options})" if cfg.fitter.options else "")
+    if cfg.split.strategy == "hash":
+        split_desc = (
+            f"hash ({cfg.split.visible:.0%}/{cfg.split.hidden:.0%}/{cfg.split.lockbox:.0%}, "
+            f"seed={cfg.split.seed}, lockbox_seed={cfg.split.lockbox_seed})"
+        )
+    elif cfg.split.strategy == "column":
+        split_desc = f"column ({cfg.split.column})"
+    else:
+        split_desc = f"values (by={cfg.split.by})"
+    budget_desc = (
+        f"${cfg.budget_usd:g} (max_call=${cfg.max_call_usd:g})"
+        if cfg.budget_usd is not None
+        else "none"
+    )
+    rule_desc = (
+        f"{cfg.selection_rule} (k={cfg.parsimony_k:g})"
+        if cfg.selection_rule == "one_se"
+        else cfg.selection_rule
+    )
+    critic_desc = (
+        f"enabled (replicates={cfg.critic.n_replicates}, bootstrap={cfg.critic.n_bootstrap})"
+        if cfg.critic.enabled
+        else "disabled"
+    )
+    print(
+        "\n".join([
+            f"Run summary ({cfg.label}):",
+            f"  run_dir:   {cfg.run_dir}",
+            f"  task:      {task_desc}",
+            f"  contract:  {contract_desc}",
+            f"  fitter:    {fitter_desc}",
+            f"  agent:     backend={cfg.agent.backend}, model={model}, billing={billing}",
+            f"  loop:      rounds={cfg.rounds}, slots={cfg.slots}",
+            f"  split:     {split_desc}",
+            f"  budget:    {budget_desc}",
+            f"  selection: {rule_desc}",
+            f"  critic:    {critic_desc}",
+        ])
+    )
+
+
+def run(config: Path, yes: bool = False) -> int:
     """Run (or resume) the loop a config describes, and print the result.
 
     Args:
         config: The run's YAML config.
+        yes: Skip the interactive TTY confirmation prompt.
     """
     from auto_psych_harness.loop import run as run_loop
 
-    print(json.dumps(run_loop(load_config(config)), indent=2))
+    cfg = load_config(config)
+    if not yes and sys.stdin.isatty() and sys.stdout.isatty():
+        _print_run_summary(cfg)
+        try:
+            answer = input("Proceed? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer not in {"y", "yes"}:
+            print("Aborted.")
+            return 1
+    print(json.dumps(run_loop(cfg), indent=2))
+    return 0
+
+
+def init(
+    target: Path,
+    name: str | None = None,
+    data: Path | None = None,
+    group_column: str = "subject_id",
+    response_column: str = "response",
+    family: str = "bernoulli",
+    contract: str = "predictive",
+    fitter: str | None = None,
+    tabular: bool = True,
+    agent: str | None = None,
+    model: str | None = None,
+    allow_api_billing: bool = False,
+    sandbox: bool = True,
+) -> int:
+    """Initialize a new task directory with a scaffold and optional agent onboarding.
+
+    Args:
+        target: Directory to initialize.
+        name: Task name (defaults to the sanitized target directory name).
+        data: Optional data file to copy into ``target/data/``.
+        group_column: Grouping column for splits and clustered SEs.
+        response_column: Column holding participant responses.
+        family: Response family name (or ``module:attribute``).
+        contract: Model contract name.
+        fitter: Fitter name (defaults to the contract's primary fitter).
+        tabular: Use a ``TabularTask`` adapter (else a ``BaseTask`` skeleton).
+        agent: Optional agent backend for onboarding assistance (e.g. ``claude_code``, ``stub``).
+        model: Optional model name passed to the onboarding agent.
+        allow_api_billing: Allow API-key billing instead of subscription logins only.
+        sandbox: Run the onboarding agent and generated config inside the OS sandbox.
+    """
+    try:
+        resolved = init_task(
+            target,
+            name=name,
+            data=data,
+            group_column=group_column,
+            response_column=response_column,
+            family=family,
+            contract=contract,
+            fitter=fitter,
+            tabular=tabular,
+            agent=agent,
+            model=model,
+            allow_api_billing=allow_api_billing,
+            sandbox=sandbox,
+        )
+    except (ValueError, FileNotFoundError, InfrastructureError) as exc:
+        print(f"init FAILED: {exc}", file=sys.stderr)
+        return 1
+    print(f"Initialized task in {resolved} (config: {resolved / 'config.yaml'})")
     return 0
 
 
@@ -236,7 +351,9 @@ def report(run_dir: Path | None = None, config: Path | None = None) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     return tyro.extras.subcommand_cli_from_dict(
-        {"check": check, "run": run, "check-model": check_model, "status": status, "report": report}, args=argv)
+        {"init": init, "check": check, "run": run, "check-model": check_model, "status": status, "report": report},
+        args=argv,
+    )
 
 
 if __name__ == "__main__":
