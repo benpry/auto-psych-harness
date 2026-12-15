@@ -91,6 +91,7 @@ from auto_psych_harness.modelfile import ModelFile, read_model_file
 from auto_psych_harness.prompts import critic_prompt, ledger_digest, misfit_summary, proposer_prompt, role_brief, zoo_table
 from auto_psych_harness.ranking import RankRow, duplicate_of, rank, select_winner
 from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
+from auto_psych_harness.runlog import RunLog
 from auto_psych_harness.runtime.provenance import code_commit
 from auto_psych_harness.runtime.sandbox import agent_network_policy, api_billing_policy
 from auto_psych_harness.runtime.spend import ModelPrice, SpendTracker, require_priced_model
@@ -207,7 +208,7 @@ class Run:
                            extra_args=cfg.agent.options.get("extra_args", ()))
         self.agent_network = agent_network_policy(
             cfg.agent.backend, allow_agent_network_on_macos=cfg.allow_agent_network_on_macos)
-        self.task = load_task(cfg.task)
+        self.task = load_task(cfg.task, options=cfg.task_options)
         # Workers and workspaces get this copy of the task's code, never the task directory.
         self.task_code = copy_task_code(cfg.task, Path(tempfile.mkdtemp(prefix="aph-task-code-")),
                                         family=self.task.family)
@@ -230,6 +231,7 @@ class Run:
             self.backend = get_backend(cfg.agent.backend, **agent_opts)
         self.zoo = Zoo(self.dir / "zoo")
         self.ledger = Ledger(self.dir / "ledger.jsonl")
+        self.run_log = RunLog(self.dir / "run.log")
         self.spend = SpendTracker(self.dir, prices=prices)
         self.cache = FitCache(self.dir / "fit_cache") if cfg.fit_cache else None
         self._spend_lock = threading.Condition()  # guards spend records and in-flight reservations
@@ -281,7 +283,13 @@ class Run:
                 )
             if manifest.get("task_code") != self.task_code_hashes:
                 raise ValueError(f"{self.dir} was started under different task code; use a new run_dir")
+            self._snapshot_provenance()
+            self.run_log.log(
+                f"run resumed label={self.cfg.label} task={self.task.name} contract={self.contract.name} "
+                f"fitter={self.cfg.fitter.name} split_sizes={manifest['split_sizes']}"
+            )
         else:
+            split_sizes = {s: sum(v == s for v in assignment.values()) for s in ("visible", "hidden", "lockbox")}
             write_json(self.dir / "split.json", {"groups": assignment})
             write_json(manifest_path, {
                 "label": self.cfg.label,
@@ -290,16 +298,35 @@ class Run:
                 "data_hash": data_hash,
                 "code_commit": current_commit,
                 "task": self.task.name,
+                "task_options": dict(self.cfg.task_options),
                 "contract": self.contract.name,
                 "family": self.task.family,
                 "fitter": self.cfg.fitter.name,
                 "predictive_draws": self.predictive_draws,
-                "split_sizes": {s: sum(v == s for v in assignment.values()) for s in ("visible", "hidden", "lockbox")},
+                "split_sizes": split_sizes,
                 "harness_version": version("auto-psych-harness"),
                 "spend": self.spend.summary(),
                 "agent_network": self.agent_network,
                 "task_code": self.task_code_hashes,
             })
+            self._snapshot_provenance()
+            self.run_log.log(
+                f"run opened label={self.cfg.label} task={self.task.name} contract={self.contract.name} "
+                f"fitter={self.cfg.fitter.name} split_sizes={split_sizes}"
+            )
+
+    def _snapshot_provenance(self) -> None:
+        """Write ``task.md`` and ``config.yaml`` provenance snapshots if not already present."""
+        task_md = self.dir / "task.md"
+        if not task_md.exists():
+            write_text_atomic(task_md, self.task.description())
+        cfg_snap = self.dir / "config.yaml"
+        if (
+            not cfg_snap.exists()
+            and self.cfg.config_source_path is not None
+            and Path(self.cfg.config_source_path).is_file()
+        ):
+            write_text_atomic(cfg_snap, Path(self.cfg.config_source_path).read_text(encoding="utf-8"))
 
     def _check_responses(self, rows: dict) -> None:
         validate_responses(self.task, self.family, rows, self.data["visible"], self.steps)
@@ -489,6 +516,18 @@ class Run:
             "entry_id": entry_id if ev.admitted else None,
             "heldout_score": ev.fit.score if ev.fit else None,
         })
+        if where.get("role") == "seed":
+            if ev.admitted:
+                self.run_log.log(f"seed {entry_id} admitted score={ev.fit.score:.2f}")
+            else:
+                self.run_log.log(f"seed {entry_id} rejected reason={ev.reason}")
+        else:
+            attempt = where.get("attempt", "initial")
+            if ev.admitted:
+                self.run_log.log(f"{where['call_id']} ({attempt}) admitted entry={entry_id} score={ev.fit.score:.2f}")
+            else:
+                score_str = f" score={ev.fit.score:.2f}" if ev.fit else ""
+                self.run_log.log(f"{where['call_id']} ({attempt}) rejected{score_str} reason={ev.reason}")
 
     # -- seeding -----------------------------------------------------------
 
@@ -531,7 +570,9 @@ class Run:
                 f"(reasons in {self.ledger.path})")
         if not self.zoo.entries():
             raise ValueError(f"no seed model for contract {self.contract.name!r} was admitted; see the ledger")
-        write_json(done, {"admitted": [e.entry_id for e in self.zoo.entries()]})
+        admitted_seeds = [e.entry_id for e in self.zoo.entries()]
+        write_json(done, {"admitted": admitted_seeds})
+        self.run_log.log(f"seeding complete admitted={len(admitted_seeds)}")
 
     # -- rounds ------------------------------------------------------------
 
@@ -592,14 +633,20 @@ class Run:
 
         final = rank(self.zoo.fits(), self.zoo.complexities())
         round_lines = [e for e in self.ledger.entries() if e["round"] == r]
+        admitted = [e["entry_id"] for e in round_lines if e["outcome"] == "admitted"]
+        rejected = [e["call_id"] for e in round_lines if e["outcome"] == "rejected"]
         write_json(rdir / "round_complete.json", {
             "round": r,
             "incumbent_before": ranking[0].entry_id,
             "incumbent_after": final[0].entry_id,
-            "admitted": [e["entry_id"] for e in round_lines if e["outcome"] == "admitted"],
-            "rejected": [e["call_id"] for e in round_lines if e["outcome"] == "rejected"],
+            "admitted": admitted,
+            "rejected": rejected,
             "ranking": [row.to_record() for row in final],
         })
+        self.run_log.log(
+            f"round {r:03d} complete leader={final[0].entry_id} score={final[0].score:.2f} "
+            f"admitted={len(admitted)} rejected={len(rejected)}"
+        )
 
     # -- the critic --------------------------------------------------------
 
@@ -624,11 +671,25 @@ class Run:
         code under attempt markers, so a step interrupted once runs again, and one interrupted
         ``MAX_ATTEMPTS`` times gives up the critic for this round."""
         cdir = self.dir / "rounds" / f"round_{r:03d}" / "critic"
-        if not (cdir / "critic.json").exists():
+        ran_critic = not (cdir / "critic.json").exists()
+        if ran_critic:
+            self.run_log.log(f"round {r:03d} critic started incumbent={incumbent}")
             write_json(cdir / "critic.json", {"round": r, "incumbent": incumbent, **self._critique(r, cdir, incumbent)})
             for marker in ("replicating.json", "evaluating.json"):
                 (cdir / marker).unlink(missing_ok=True)
         record = read_json(cdir / "critic.json")
+        if ran_critic:
+            if record["status"] == "ok":
+                report = CriticReport.from_record(record["report"])
+                sig = [res.name for res in report.results if res.significant]
+                misfits = f" misfits={sig}" if sig else ""
+                self.run_log.log(
+                    f"round {r:03d} critic ok stats={len(report.results)} significant={len(sig)}{misfits}"
+                )
+            else:
+                self.run_log.log(
+                    f"round {r:03d} critic {record['status']} reason={record.get('reason', '')}"
+                )
         if record["status"] != "ok":
             return ""
         return misfit_summary(CriticReport.from_record(record["report"]), incumbent=incumbent,
@@ -951,6 +1012,8 @@ class Run:
                 self._release_budget_slot()
             self._check_outcome(call_id, outcome)
             write_json(adir / "agent.json", {"call_id": call_id, **outcome.to_record()})
+            kind = "repair" if call_id.endswith("/repair") else "proposal"
+            self.run_log.log(f"{call_id} {kind} agent_status={outcome.status}")
         model_path = workspace.absolute() / self.contract.model_filename
         marker, done = adir / "evaluating.json", adir / "evaluation.json"
         stopped = marker.exists() and not done.exists()
@@ -1068,10 +1131,25 @@ class Run:
                 "ranking": [row.to_record() for row in ranking],
             })
         selection = read_json(final / "selection.json")
-        if not (final / "lockbox.json").exists():
+        scored_now = not (final / "lockbox.json").exists()
+        if scored_now:
             write_json(final / "lockbox.json", {"selected": selection["selected"], "fit_on": "visible",
                                                 "scores": self._score_lockbox()})
         lockbox = read_json(final / "lockbox.json")
+        if scored_now:
+            scores = lockbox["scores"]
+            n_scored = sum(1 for v in scores.values() if v.get("score") is not None)
+            sel_entry = selection["selected"]
+            sel_score = scores.get(sel_entry, {}).get("score")
+            sel_str = f"{sel_score:.2f}" if sel_score is not None else "unscored"
+            spend = self.spend.summary()
+            self.run_log.log(
+                f"lockbox scored selected={sel_entry} lockbox_score={sel_str} scored={n_scored}/{len(scores)}"
+            )
+            self.run_log.log(
+                f"run finished spend=${spend['total_cost_usd']:.4f} calls={spend['n_calls']} "
+                f"tokens={spend['total_tokens']}"
+            )
         return {"selected": selection["selected"], "ranking": selection["ranking"], "lockbox": lockbox["scores"]}
 
     def _score_lockbox(self) -> dict[str, dict]:
