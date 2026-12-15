@@ -357,3 +357,55 @@ def test_print_run_summary_handles_unset_max_call_usd(tmp_path, capsys):
     _print_run_summary(cfg)
     out = capsys.readouterr().out
     assert "$5 (max_call=unset)" in out
+
+
+def test_print_run_summary_displays_roles_acceptance_and_complexity_penalty(tmp_path, capsys):
+    from auto_psych_harness.cli import _print_run_summary
+    from auto_psych_harness.config import AgentConfig, FitterConfig, RunConfig
+    from auto_psych_harness.gates import AcceptanceConfig
+    from auto_psych_harness.ranking import ComplexityPenaltyConfig
+    from auto_psych_harness.roles import Role
+
+    cfg = RunConfig(
+        label="exploratory",
+        run_dir=tmp_path / "run",
+        task=tmp_path / "task.py",
+        contract="predictive",
+        fitter=FitterConfig(name="mle"),
+        agent=AgentConfig(backend="stub"),
+        rounds=1,
+        slots=2,
+        roles=(Role(name="explore", target_policy="lens"), Role(name="simplify", target_policy="best")),
+        selection_rule="penalized",
+        complexity_penalty=ComplexityPenaltyConfig(ast_weight=0.05, param_weight=1.5),
+        acceptance=AcceptanceConfig(policy="beats_incumbent_or_simpler", max_gap_se=1.5, min_improvement_se=0.5),
+    )
+    _print_run_summary(cfg)
+    out = capsys.readouterr().out
+    assert "roles:     explore, simplify" in out
+    assert "selection: penalized (ast_weight=0.05, param_weight=1.5)" in out
+    assert "penalty:   ast_weight=0.05, param_weight=1.5" in out
+    assert "acceptance: beats_incumbent_or_simpler (min_improvement_se=0.5, max_gap_se=1.5)" in out
+
+    # Handles None optional fields defensively without crashing.
+    none_cfg = RunConfig(
+        label="exploratory",
+        run_dir=tmp_path / "run",
+        task=tmp_path / "task.py",
+        contract="predictive",
+        fitter=FitterConfig(name="mle"),
+        agent=AgentConfig(backend="stub"),
+        rounds=1,
+        slots=1,
+        parsimony_k=None,  # type: ignore[arg-type]
+        complexity_penalty=None,  # type: ignore[arg-type]
+        acceptance=None,  # type: ignore[arg-type]
+        roles=None,
+        critic=None,  # type: ignore[arg-type]
+    )
+    _print_run_summary(none_cfg)
+    none_out = capsys.readouterr().out
+    assert "roles:" not in none_out
+    assert "acceptance:" not in none_out
+    assert "penalty:" not in none_out
+    assert "critic:    disabled" in none_out

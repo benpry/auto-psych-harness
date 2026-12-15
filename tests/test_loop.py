@@ -1126,12 +1126,7 @@ def test_acceptance_gate_records_rejected_score_complexity_and_rechecks_parallel
         '    z = 0.0 * params["a"] * context["x"] + 0.0 * params["b"] * context["z"] + 0.0 * params["c"]\n'
         "    return 1.0 / (1.0 + np.exp(-z))\n"
     )
-    # Parallel round: slot_0 proposes true_model, slot_1 proposes bloated (which beats seed__bias and is
-    # non-dominated vs seeds? No: seed__logistic_x has 1 param and better score than constant 0.5, so
-    # bloated is dominated even against seeds; also test beats_incumbent_or_simpler where slot_0 raises bar).
-    # Use a 2-param model that improves slightly over seed__logistic_x (score > seed__logistic_x) in slot_1,
-    # while slot_0 admits true_model (-x + z, much higher score), so slot_1 passes snapshot against
-    # seed__logistic_x under pareto_frontier or beats_incumbent_or_simpler, then fails live zoo after slot_0!
+    # Repair proposes a 2-param model that is still rejected against the admitted zoo.
     mid_model = tmp_path / "mid.py"
     mid_model.write_text(
         '"""Uses x plus small z term (between logistic_x and true_model)."""\n'

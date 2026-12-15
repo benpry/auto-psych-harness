@@ -142,13 +142,14 @@ def test_acceptance_gate_all_valid_always_passes():
 
 
 def test_acceptance_gate_within_se():
-    # Incumbent: per-group sums [-1, -1, -1, -1] = -4.0
-    # Candidate close: per-group sums [-0.5, -1.5, -1.0, -1.5] = -4.5
-    # diffs (inc - cand) = [-0.5, +0.5, 0.0, +0.5] -> sum = +0.5, var(ddof=1)=0.25, se = sqrt(4 * 0.25) = 1.0
-    inc = _fit([-0.5, -0.5, -0.5, -0.5, -0.5, -0.5, -0.5, -0.5], {"a": 1.0})
-    close = _fit([-0.25, -0.25, -0.75, -0.75, -0.5, -0.5, -0.75, -0.75], {"a": 1.0})
-    # Far candidate: diffs = [+1.5, +2.5, +2.0, +2.5] -> sum = 8.5, se = 1.0
-    far = _fit([-1.25, -1.25, -1.75, -1.75, -1.5, -1.5, -1.75, -1.75], {"a": 1.0})
+    # Incumbent: per-group sums [-2.0, -2.0, -2.0, -2.0] = -8.0
+    # Close candidate: per-group sums [-1.5, -3.5, -1.5, -4.5] = -11.0
+    # diffs (inc - cand) = [-0.5, 1.5, -0.5, 2.5] -> gap = 3.0, var(ddof=1) = 2.25, se = sqrt(4 * 2.25) = 3.0.
+    # gap=3.0 > max_gap_se=2.0 (would fail unscaled check) yet <= max_gap_se * se = 6.0 -> passes!
+    inc = _fit([-1.0] * 8, {"a": 1.0})
+    close = _fit([-0.75, -0.75, -1.75, -1.75, -0.75, -0.75, -2.25, -2.25], {"a": 1.0})
+    # Far candidate: diffs = [0.5, 2.5, 0.5, 3.5] -> gap = 7.0, se = 3.0 > max_gap_se * se = 6.0 -> rejected!
+    far = _fit([-1.25, -1.25, -2.25, -2.25, -1.25, -1.25, -2.75, -2.75], {"a": 1.0})
     zoo = {"inc": inc}
 
     gate = AcceptanceGate(AcceptanceConfig(policy="within_se", max_gap_se=2.0))
@@ -218,6 +219,35 @@ def test_acceptance_gate_pareto_frontier():
     # Candidate with complexity=None, n_params=1, score=-5.0 is NOT dominated (m_complex has 2 > 1; m_simple has -8.0 < -5.0).
     unknown_ok = gate.check(_ctx(fit=_fit([-0.625] * 8, {"a": 1.0}), complexity=None, zoo_fits=zoo, zoo_complexities=zoo_cx))
     assert unknown_ok.passed
+
+
+def test_acceptance_gate_pareto_frontier_tie_handling():
+    zoo = {"m": _fit([-0.5] * 8, {"a": 1.0, "b": 2.0})}  # score -4.0, n_params=2, ast=50
+    zoo_cx = {"m": _cx(50, 2)}
+    gate = AcceptanceGate(AcceptanceConfig(policy="pareto_frontier"))
+
+    # Exact score tie (-4.0), strictly more AST nodes (ast=70 > 50, n_params=2): dominated!
+    tie_more_ast = gate.check(_ctx(fit=_fit([-0.5] * 8, {"a": 1.0, "b": 2.0}), complexity=_cx(70, 2), zoo_fits=zoo, zoo_complexities=zoo_cx))
+    assert not tie_more_ast.passed
+    assert "m" in tie_more_ast.reason
+
+    # Exact score tie (-4.0), strictly more params (n_params=3 > 2, ast=50): dominated!
+    tie_more_params = gate.check(_ctx(fit=_fit([-0.5] * 8, {"a": 1.0, "b": 2.0, "c": 3.0}), complexity=_cx(50, 3), zoo_fits=zoo, zoo_complexities=zoo_cx))
+    assert not tie_more_params.passed
+
+    # Exact tie on score, n_params, and ast_nodes: NOT dominated (not strictly worse on any dimension).
+    exact_tie = gate.check(_ctx(fit=_fit([-0.5] * 8, {"a": 1.0, "b": 2.0}), complexity=_cx(50, 2), zoo_fits=zoo, zoo_complexities=zoo_cx))
+    assert exact_tie.passed
+
+    # Score tie, tradeoff (more params=3 > 2, fewer ast=30 < 50): NOT dominated!
+    tradeoff = gate.check(_ctx(fit=_fit([-0.5] * 8, {"a": 1.0, "b": 2.0, "c": 3.0}), complexity=_cx(30, 3), zoo_fits=zoo, zoo_complexities=zoo_cx))
+    assert tradeoff.passed
+
+    # Unknown AST complexity on tie: dominated iff z_params < cand_params.
+    unknown_more_params = gate.check(_ctx(fit=_fit([-0.5] * 8, {"a": 1.0, "b": 2.0, "c": 3.0}), complexity=None, zoo_fits=zoo, zoo_complexities=zoo_cx))
+    assert not unknown_more_params.passed
+    unknown_same_params = gate.check(_ctx(fit=_fit([-0.5] * 8, {"a": 1.0, "b": 2.0}), complexity=None, zoo_fits=zoo, zoo_complexities=zoo_cx))
+    assert unknown_same_params.passed
 
 
 def test_run_gates_short_circuits_and_respects_applies_to_seeds():

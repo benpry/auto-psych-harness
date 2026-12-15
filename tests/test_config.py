@@ -683,3 +683,17 @@ def test_acceptance_config_defaults_and_overrides(tmp_path):
 def test_invalid_acceptance_configs_are_refused(tmp_path, acc_cfg, match):
     with pytest.raises(ValueError, match=match):
         load_config(write(tmp_path, acceptance=acc_cfg))
+
+
+def test_all_example_configs_preserve_raw_config_hash():
+    import hashlib
+    import json
+
+    configs = sorted(here("examples").rglob("config*.yaml"))
+    assert configs
+    for path in configs:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        expected = hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()
+        cfg = load_config(path)
+        assert cfg.config_hash == expected, path
+        assert "config_source_path" not in cfg.to_record()

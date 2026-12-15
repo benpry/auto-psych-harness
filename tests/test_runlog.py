@@ -130,3 +130,123 @@ def test_resume_appends_to_run_log_and_preserves_snapshots(tmp_path):
     assert "run opened" in text
     assert "run resumed" in text
     assert (cfg.run_dir / "config.yaml").read_text(encoding="utf-8").startswith("# preserved snapshot\n")
+
+
+@pytest.mark.slow
+def test_run_log_records_torch_critic_roles_acceptance_rejection_and_penalized_winner(tmp_path):
+    pytest.importorskip("torch")
+
+    task_file = tmp_path / "scalar_task.py"
+    task_file.write_text(
+        """
+import numpy as np
+import pandas as pd
+
+class ScalarNormalTask:
+    name = "scalar_normal_log"
+    group_column = "subject"
+    response_column = "y"
+    family = "torch_distribution"
+    lenses = ()
+
+    def load_data(self):
+        rng = np.random.default_rng(7)
+        rows = []
+        for s in range(18):
+            for t in range(4):
+                x = float(t - 1.5)
+                rows.append({"subject": f"s{s:02d}", "x": x, "y": float(1.5 * x + rng.normal(0.0, 0.2))})
+        return pd.DataFrame(rows)
+
+    def context(self, rows, history):
+        return {"x": rows["x"].to_numpy(float)}
+
+    def description(self):
+        return "Scalar response y predicted from x."
+
+    def seed_models(self, contract):
+        return {"intercept_only": __import__("pathlib").Path(__file__).with_name("seed_intercept.py")}
+
+    def simulate(self, model, params, rng):
+        raise NotImplementedError
+
+TASK = ScalarNormalTask()
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "seed_intercept.py").write_text(
+        '"""Intercept only."""\n'
+        "import torch\n"
+        "import torch.distributions as D\n"
+        'PARAMS = {"mu": (-5.0, 5.0)}\n'
+        "def predict(params, context):\n"
+        "    n = len(context['x'])\n"
+        "    return D.Normal(params['mu'].expand(n), torch.full((n,), 1.5, dtype=torch.float64))\n",
+        encoding="utf-8",
+    )
+    bloated_cand = tmp_path / "bloated.py"
+    bloated_cand.write_text(
+        '"""Over-parameterized intercept model dominated by seed__intercept_only."""\n'
+        "import torch\n"
+        "import torch.distributions as D\n"
+        'PARAMS = {"mu": (-5.0, 5.0), "unused_a": (-5.0, 5.0), "unused_b": (-5.0, 5.0)}\n'
+        "def predict(params, context):\n"
+        "    n = len(context['x'])\n"
+        "    loc = params['mu'].expand(n) + 0.0 * params['unused_a'] + 0.0 * params['unused_b']\n"
+        "    return D.Normal(loc, torch.full((n,), 5.0, dtype=torch.float64))\n",
+        encoding="utf-8",
+    )
+    stats_dir = tmp_path / "stats"
+    stats_dir.mkdir()
+    (stats_dir / "stat_corr_xy.py").write_text(
+        "import numpy as np\n"
+        "DESCRIPTION = 'Slope-like covariance of x and y'\n"
+        "def test_statistic(df):\n"
+        "    return float(np.mean(df['x'].to_numpy(float) * df['y'].to_numpy(float)))\n",
+        encoding="utf-8",
+    )
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "label": "exploratory",
+                "run_dir": str(tmp_path / "run"),
+                "task": str(task_file),
+                "contract": {"name": "torch_distribution", "is_discrete": False, "min_scale": 0.05},
+                "fitter": {"name": "torch_mle", "n_starts": 2},
+                "agent": {
+                    "backend": "stub",
+                    "options": {
+                        "proposals": {
+                            "round_001/critic": str(stats_dir),
+                            "round_001/slot_0": str(bloated_cand),
+                        }
+                    },
+                },
+                "rounds": 1,
+                "roles": ["simplify"],
+                "acceptance": {"policy": "pareto_frontier"},
+                "selection_rule": "penalized",
+                "complexity_penalty": {"ast_weight": 0.01, "param_weight": 1.0},
+                "critic": {"enabled": True, "n_replicates": 40, "n_bootstrap": 20, "top_misfits": 2},
+                "sandbox": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    run(cfg)
+
+    text = (cfg.run_dir / "run.log").read_text(encoding="utf-8")
+    assert "run opened" in text
+    assert "contract=torch_distribution" in text
+    assert "roles=['simplify']" in text
+    assert "acceptance=pareto_frontier" in text
+    assert "rule=penalized" in text
+    assert "round 001 critic started incumbent=seed__intercept_only" in text
+    assert "round 001 critic ok stats=1 significant=1" in text
+    assert "round_001/slot_0 (initial) rejected role=simplify gate=Acceptance" in text
+    assert "round 001 complete leader=seed__intercept_only" in text
+    assert "penalized_score=" in text
+    assert "lockbox scored selected=seed__intercept_only rule=penalized penalized_score=" in text

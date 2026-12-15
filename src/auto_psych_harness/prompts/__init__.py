@@ -1,12 +1,13 @@
 """Assemble the full prompt for one agent call from markdown templates.
 
-``proposer.md`` is the frame; ``roles.md`` holds one section per role
-(``explore``, ``refine_best``, ``refine_other``, ``repair``); ``critic.md`` is
-the critic's prompt (``critic_prompt``), and ``misfit_summary`` turns its
-scored report into the section proposers see. All use
-``string.Template`` ($name) placeholders, so code in the contract fragment
-needs no escaping. The engine saves every assembled prompt to disk before the
-call.
+``proposer.md`` is the frame; ``roles.md`` holds one section per built-in role
+(``explore``, ``refine_best``, ``refine_other``, ``simplify``, ``repair``), and
+custom ``Role`` configs can supply ``prompt_template``; ``critic.md`` is the
+critic's prompt (``critic_prompt``), ``misfit_summary`` turns its scored report
+into the section proposers see, and ``init.md`` is the onboarding prompt
+(``init_prompt``). All use ``string.Template`` ($name) placeholders, so code in
+the contract fragment needs no escaping. The engine saves every assembled
+prompt to disk before the call.
 """
 
 from __future__ import annotations

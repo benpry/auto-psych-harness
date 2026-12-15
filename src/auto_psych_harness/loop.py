@@ -19,14 +19,18 @@
    (``critic_stage``): a critic agent writes test statistics, which the
    harness scores against replicates of the incumbent on the visible data
    only, and the top misfits go into every proposer prompt of the round.
-   Each slot gets a role (``slot_roles``). Its agent is called
-   with a fresh workspace (visible data only) and the full prompt, saved to
-   ``prompt.md`` first. The candidate goes through the gates (``evaluate``);
-   a rejected one gets one repair call with the reason. Admission is in slot
-   order. ``round_complete.json`` (with the ranking) makes a round immutable.
+   Each slot gets a role from ``cfg.roles`` or ``roles.default_roles``
+   (``explore``, ``refine_best``, ``refine_other``, ``simplify``, or custom
+   roles). Its agent is called with a fresh workspace (visible data only)
+   and the full prompt, saved to ``prompt.md`` first. The candidate goes
+   through composable pre-fit and post-fit gates (``gates.py``:
+   ``HandSetNumbersGate``, ``FitTrustGate``, ``DuplicateGate``,
+   ``AcceptanceGate``); a rejected one gets one repair call with the reason.
+   Admission is in slot order. ``round_complete.json`` (with the ranking)
+   makes a round immutable.
 4. **Finish.** The model chosen by ``selection_rule`` on the hidden split
-   (``best``, or ``one_se``: ``ranking.select_winner``) is written to
-   ``final/selection.json``; then every zoo entry is scored on the
+   (``best``, ``one_se``, or ``penalized``: ``ranking.select_winner``) is
+   written to ``final/selection.json``; then every zoo entry is scored on the
    lockbox, once, into ``final/lockbox.json``. Nothing reads those scores to
    select.
 
@@ -46,8 +50,9 @@ Anything else, including an agent outcome of ``limit`` or ``error``, raises
 ``InfrastructureError`` and leaves the round unrecorded.
 
 With ``parallel_slots`` a round's slots run in threads against a
-start-of-round snapshot of the zoo and ledger; admission (with the duplicate
-gate rerun against the live zoo) stays in slot order.
+start-of-round snapshot of the zoo and ledger; admission (with zoo-dependent
+gates—``DuplicateGate`` and ``AcceptanceGate``—rerun against the live zoo)
+stays in slot order.
 """
 
 from __future__ import annotations
@@ -324,9 +329,17 @@ class Run:
             if manifest.get("task_code") != self.task_code_hashes:
                 raise ValueError(f"{self.dir} was started under different task code; use a new run_dir")
             self._snapshot_provenance()
+            roles_note = f" roles={[r.name for r in self.cfg.roles]}" if self.cfg.roles is not None else ""
+            acc_note = (
+                f" acceptance={self.cfg.acceptance.policy}"
+                if self.cfg.acceptance.policy != "all_valid"
+                else ""
+            )
+            rule_note = f" rule={self.cfg.selection_rule}" if self.cfg.selection_rule != "best" else ""
             self.run_log.log(
                 f"run resumed label={self.cfg.label} task={self.task.name} contract={self.contract.name} "
                 f"fitter={self.cfg.fitter.name} split_sizes={manifest['split_sizes']}"
+                f"{roles_note}{acc_note}{rule_note}"
             )
         else:
             split_sizes = {s: sum(v == s for v in assignment.values()) for s in ("visible", "hidden", "lockbox")}
@@ -350,9 +363,17 @@ class Run:
                 "task_code": self.task_code_hashes,
             })
             self._snapshot_provenance()
+            roles_note = f" roles={[r.name for r in self.cfg.roles]}" if self.cfg.roles is not None else ""
+            acc_note = (
+                f" acceptance={self.cfg.acceptance.policy}"
+                if self.cfg.acceptance.policy != "all_valid"
+                else ""
+            )
+            rule_note = f" rule={self.cfg.selection_rule}" if self.cfg.selection_rule != "best" else ""
             self.run_log.log(
                 f"run opened label={self.cfg.label} task={self.task.name} contract={self.contract.name} "
                 f"fitter={self.cfg.fitter.name} split_sizes={split_sizes}"
+                f"{roles_note}{acc_note}{rule_note}"
             )
 
     def _snapshot_provenance(self) -> None:
@@ -584,11 +605,18 @@ class Run:
                 self.run_log.log(f"seed {entry_id} rejected reason={ev.reason}")
         else:
             attempt = where.get("attempt", "initial")
+            role_name = where.get("role")
+            role_str = f" role={role_name}" if role_name else ""
             if ev.admitted:
-                self.run_log.log(f"{where['call_id']} ({attempt}) admitted entry={entry_id} score={ev.fit.score:.2f}")
+                self.run_log.log(
+                    f"{where['call_id']} ({attempt}) admitted entry={entry_id}{role_str} score={ev.fit.score:.2f}"
+                )
             else:
+                gate_str = f" gate={ev.error_type}" if ev.error_type else ""
                 score_str = f" score={ev.fit.score:.2f}" if ev.fit else ""
-                self.run_log.log(f"{where['call_id']} ({attempt}) rejected{score_str} reason={ev.reason}")
+                self.run_log.log(
+                    f"{where['call_id']} ({attempt}) rejected{role_str}{gate_str}{score_str} reason={ev.reason}"
+                )
 
     # -- seeding -----------------------------------------------------------
 
@@ -712,8 +740,13 @@ class Run:
             "rejected": rejected,
             "ranking": [row.to_record() for row in final],
         })
+        penalty_str = (
+            f" penalized_score={final[0].penalized_score:.2f}"
+            if final[0].penalized_score is not None
+            else ""
+        )
         self.run_log.log(
-            f"round {r:03d} complete leader={final[0].entry_id} score={final[0].score:.2f} "
+            f"round {r:03d} complete leader={final[0].entry_id} score={final[0].score:.2f}{penalty_str} "
             f"admitted={len(admitted)} rejected={len(rejected)}"
         )
 
@@ -1251,8 +1284,15 @@ class Run:
             sel_score = scores.get(sel_entry, {}).get("score")
             sel_str = f"{sel_score:.2f}" if sel_score is not None else "unscored"
             spend = self.spend.summary()
+            sel_row = next((r for r in selection["ranking"] if r["entry_id"] == sel_entry), None)
+            pen_str = (
+                f" penalized_score={sel_row['penalized_score']:.2f}"
+                if sel_row and sel_row.get("penalized_score") is not None
+                else ""
+            )
             self.run_log.log(
-                f"lockbox scored selected={sel_entry} lockbox_score={sel_str} scored={n_scored}/{len(scores)}"
+                f"lockbox scored selected={sel_entry} rule={self.cfg.selection_rule}{pen_str} "
+                f"lockbox_score={sel_str} scored={n_scored}/{len(scores)}"
             )
             self.run_log.log(
                 f"run finished spend=${spend['total_cost_usd']:.4f} calls={spend['n_calls']} "

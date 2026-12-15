@@ -248,14 +248,17 @@ class AcceptanceGate:
         cand_ast = ctx.complexity.ast_nodes if ctx.complexity is not None else None
         for entry_id in sorted(ctx.zoo_fits):
             z_fit = ctx.zoo_fits[entry_id]
-            if z_fit.score <= cand_score:
+            if z_fit.score < cand_score:
                 continue
             z_params = z_fit.n_params
             z_ast = _ast_nodes_for(entry_id, ctx)
             if cand_ast is not None and z_ast is not None:
-                dominated = z_params <= cand_params and z_ast <= cand_ast
+                no_worse_complexity = z_params <= cand_params and z_ast <= cand_ast
+                strictly_simpler = z_params < cand_params or z_ast < cand_ast
             else:
-                dominated = z_params <= cand_params
+                no_worse_complexity = z_params <= cand_params
+                strictly_simpler = z_params < cand_params
+            dominated = no_worse_complexity and (z_fit.score > cand_score or strictly_simpler)
             if dominated:
                 return GateResult(
                     False,

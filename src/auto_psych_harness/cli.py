@@ -52,31 +52,50 @@ def _print_run_summary(cfg: RunConfig) -> None:
         if cfg.budget_usd is not None
         else "none"
     )
-    rule_desc = (
-        f"{cfg.selection_rule} (k={cfg.parsimony_k:g})"
-        if cfg.selection_rule == "one_se"
-        else cfg.selection_rule
-    )
+    if cfg.selection_rule == "one_se":
+        k_str = f"{cfg.parsimony_k:g}" if cfg.parsimony_k is not None else "unset"
+        rule_desc = f"{cfg.selection_rule} (k={k_str})"
+    elif cfg.selection_rule == "penalized" and cfg.complexity_penalty is not None:
+        rule_desc = f"{cfg.selection_rule} ({cfg.complexity_penalty.describe()})"
+    else:
+        rule_desc = cfg.selection_rule
     critic_desc = (
         f"enabled (replicates={cfg.critic.n_replicates}, bootstrap={cfg.critic.n_bootstrap})"
-        if cfg.critic.enabled
+        if cfg.critic is not None and cfg.critic.enabled
         else "disabled"
     )
-    print(
-        "\n".join([
-            f"Run summary ({cfg.label}):",
-            f"  run_dir:   {cfg.run_dir}",
-            f"  task:      {task_desc}",
-            f"  contract:  {contract_desc}",
-            f"  fitter:    {fitter_desc}",
-            f"  agent:     backend={cfg.agent.backend}, model={model}, billing={billing}",
-            f"  loop:      rounds={cfg.rounds}, slots={cfg.slots}",
-            f"  split:     {split_desc}",
-            f"  budget:    {budget_desc}",
-            f"  selection: {rule_desc}",
-            f"  critic:    {critic_desc}",
-        ])
-    )
+    lines = [
+        f"Run summary ({cfg.label}):",
+        f"  run_dir:   {cfg.run_dir}",
+        f"  task:      {task_desc}",
+        f"  contract:  {contract_desc}",
+        f"  fitter:    {fitter_desc}",
+        f"  agent:     backend={cfg.agent.backend}, model={model}, billing={billing}",
+        f"  loop:      rounds={cfg.rounds}, slots={cfg.slots}",
+    ]
+    if cfg.roles is not None:
+        lines.append(f"  roles:     {', '.join(r.name for r in cfg.roles)}")
+    lines.extend([
+        f"  split:     {split_desc}",
+        f"  budget:    {budget_desc}",
+        f"  selection: {rule_desc}",
+    ])
+    if cfg.complexity_penalty is not None and cfg.complexity_penalty.is_active:
+        lines.append(f"  penalty:   {cfg.complexity_penalty.describe()}")
+    if cfg.acceptance is not None and cfg.acceptance.policy != "all_valid":
+        policy = cfg.acceptance.policy
+        if policy == "within_se":
+            acc_desc = f"within_se (max_gap_se={cfg.acceptance.max_gap_se:g})"
+        elif policy == "beats_incumbent_or_simpler":
+            acc_desc = (
+                f"beats_incumbent_or_simpler (min_improvement_se={cfg.acceptance.min_improvement_se:g}, "
+                f"max_gap_se={cfg.acceptance.max_gap_se:g})"
+            )
+        else:
+            acc_desc = policy
+        lines.append(f"  acceptance: {acc_desc}")
+    lines.append(f"  critic:    {critic_desc}")
+    print("\n".join(lines))
 
 
 def run(config: Path, yes: bool = False) -> int:

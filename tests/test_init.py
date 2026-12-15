@@ -173,7 +173,7 @@ def test_init_agent_assisted_with_stub_backend_runs_prompt_and_passes_check(tmp_
     assert call.workspace.parent != target.resolve().parent
     assert call.model == "stub-model"
     assert "study.csv" in call.prompt
-    assert "auto-psych-harness check --config" not in call.prompt
+    assert "do not run" in call.prompt and "inside the sandbox" in call.prompt
     assert "load_task" in call.prompt
     assert (target / "description.md").read_text(encoding="utf-8") == "# Refined by agent\n"
 
