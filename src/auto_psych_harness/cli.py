@@ -46,8 +46,9 @@ def _print_run_summary(cfg: RunConfig) -> None:
         split_desc = f"column ({cfg.split.column})"
     else:
         split_desc = f"values (by={cfg.split.by})"
+    max_call = f"${cfg.max_call_usd:g}" if cfg.max_call_usd is not None else "unset"
     budget_desc = (
-        f"${cfg.budget_usd:g} (max_call=${cfg.max_call_usd:g})"
+        f"${cfg.budget_usd:g} (max_call={max_call})"
         if cfg.budget_usd is not None
         else "none"
     )

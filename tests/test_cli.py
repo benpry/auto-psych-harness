@@ -317,3 +317,24 @@ def test_run_tty_confirmation_abort_proceed_and_yes_flag(tmp_path, monkeypatch, 
     assert called == []
     assert "Proceed? [y/N]" not in out_yes
 
+
+def test_print_run_summary_handles_unset_max_call_usd(tmp_path, capsys):
+    from auto_psych_harness.cli import _print_run_summary
+    from auto_psych_harness.config import AgentConfig, FitterConfig, RunConfig
+
+    cfg = RunConfig(
+        label="exploratory",
+        run_dir=tmp_path / "run",
+        task=tmp_path / "task.py",
+        contract="predictive",
+        fitter=FitterConfig(name="mle"),
+        agent=AgentConfig(backend="stub"),
+        rounds=1,
+        slots=1,
+        budget_usd=5.0,
+        max_call_usd=None,
+    )
+    _print_run_summary(cfg)
+    out = capsys.readouterr().out
+    assert "$5 (max_call=unset)" in out
+
