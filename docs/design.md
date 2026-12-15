@@ -454,7 +454,7 @@ no_hand_set_numbers: false  # reject agents' models with hand-set float literals
 fit_cache: true             # reuse a trusted fit of the same bytes, data, split, options, seed and task code (fit_cache/)
 parallel_slots: true        # a round's slots run concurrently on a start-of-round snapshot; admission stays in slot order
 critic:                     # optional; absent means off, so existing configs keep their config_hash
-  enabled: false            # the critic stage before each round's slots (predictive contract only)
+  enabled: false            # the critic stage before each round's slots (predictive and torch_distribution contracts)
   n_replicates: 200         # datasets simulated from the incumbent (2 / (n + 1) must be < 0.05)
   n_bootstrap: 200          # (>= 2) whole-group bootstrap resamples of the visible data
   top_misfits: 5            # (>= 1) how many misfits go into the proposer prompts
@@ -482,11 +482,11 @@ rotation by round.
   seeding/                  <seed>.evaluating.json while a seed is evaluated
   seeding_complete.json
   rounds/round_002/
-    critic/                 with critic.enabled: prompt.md, agent.json, replicates.json (harness
-                            only), workspace/ (stat_*.py, data/visible.jsonl,
-                            data/replicates/, previous_results.json), critiques.md,
-                            critic.json (ok | failed | unfinished; the report), and
-                            replicating.json / evaluating.json markers while code runs
+    critic/                 with critic.enabled: prompt.md, agent.json, replicates.json or
+                            replicates.npz (harness only), workspace/ (stat_*.py,
+                            data/visible.jsonl, data/replicates/, previous_results.json),
+                            critiques.md, critic.json (ok | failed | unfinished; the report),
+                            and replicating.json / evaluating.json markers while code runs
     slot_1/prompt.md        the full prompt
     slot_1/agent.json       AgentOutcome (boundary: the agent is not rerun)
     slot_1/evaluating.json  written before the gates, with the attempt count
@@ -631,10 +631,14 @@ by hidden log-likelihood) and **uses the visible data only**:
 1. **Replicates.** A model worker gets the visible `ModelData` as its training data and the
    visible trials' reveal steps as the split to predict, with the incumbent's stored draws (its
    fit to the visible data), so it fits nothing and never sees a held-out context. From its
-   predictions the harness simulates `n_replicates` response vectors (`critic/ppc.py`;
-   replicate j samples every trial from draw j mod S with the family's `sample`), saved in
-   `replicates.json`. Each trial is sampled at its observed context, so for a task whose
-   contexts hold earlier responses the replicates condition on the human history.
+   predictions the harness simulates `n_replicates` responses (`critic/ppc.py`): for `predictive`,
+   replicate j samples every trial from draw j mod S with the family's `sample`; for
+   `torch_distribution`, `replicate_responses_torch` lazily imports `torch` and samples
+   `dist.sample()` from the reconstructed distributions under a forked CPU RNG (`fork_rng(devices=[])`).
+   Scalar replicates (`ndim == 2`) are saved in `replicates.json`; vector or tensor replicates
+   (`ndim > 2`) are written atomically to `replicates.npz` (`np.savez_compressed`, `allow_pickle=False`).
+   Each trial is sampled at its observed context, so for a task whose contexts hold earlier
+   responses the replicates condition on the human history.
 2. **The critic agent** runs through the run's `AgentBackend`, with its sandbox, timeout and
    budget, as call `round_RRR/critic`. Its workspace (`prepare_critic_workspace`) holds the
    visible rows and one table per replicate (both without the task's
@@ -660,8 +664,8 @@ unfinished critique adds nothing to the prompts and the round goes on. **Resume:
 code under an attempt marker (`replicating.json`, `evaluating.json`): interrupted once, the step
 runs again; after `MAX_ATTEMPTS` (2) the critic is given up for that round and recorded as
 `unfinished`. An `InfrastructureError` (a worker that fails before `ready`, an agent `limit` or
-`error`) removes the marker and stops the run, as elsewhere. The critic needs the `predictive`
-contract (refused when the config loads otherwise).
+`error`) removes the marker and stops the run, as elsewhere. The critic supports the
+`predictive` and `torch_distribution` contracts (refused when the config loads otherwise).
 
 The standalone critic package (`critic/scoring.py`, `critic/evaluator.py`, `prompts/critic.md`)
 evaluates agent-written posterior predictive statistics against visible human data and simulated
@@ -699,9 +703,8 @@ incumbent replicates without ever importing statistic code in the harness proces
 
 ## Planned
 
-- A critic for the `torch_distribution` contract (replicates from the reconstructed
-  distributions), and replicates that simulate sequential tasks forward instead of
-  conditioning on the human history.
+- Replicates that simulate sequential tasks forward instead of conditioning on the human history
+  (for `sequential_step` and sequential tasks).
 - The `pymc_full` contract (above).
 
 ## RefBank

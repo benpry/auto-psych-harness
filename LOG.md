@@ -887,3 +887,15 @@ usage limit). Game of 24 and RefBank speaker not yet run.
   count.** Storing `penalized_score` alongside raw `score` keeps rankings and `gap_se` intact,
   while counting `lens`-policy slots rather than raw slot index avoids skipping lenses when custom
   `roles` reorder slots.
+
+## 2026-12-15: posterior predictive critic for torch_distribution (branch critic-torch)
+
+- **Sample `torch_distribution` replicates under `torch.random.fork_rng(devices=[])` and lazy-import
+  `torch`.** Reconstructing allowlisted distributions already happens in the harness via Phase 2 on
+  `visible` reveal steps; sampling `dist.sample()` inside `fork_rng(devices=[])` keeps `seed`
+  deterministic without mutating global PyTorch RNG state or importing `torch` at module load time.
+- **Assign 2-D per-replicate arrays with `list(y)` and store >2-D replicates in compressed `.npz`.**
+  Pandas refuses direct column assignment of a 2-D `(n_trials, D)` ndarray (`ValueError: Expected a 1D array`);
+  `list(y)` stores per-trial vectors cleanly for JSONL serialization (`write_table`/`read_table`) and
+  pickled statistic workers, while atomic `replicates.npz` (`allow_pickle=False`, opened binary file
+  handle so NumPy does not append `.npz` to `.partial`) avoids multi-megabyte JSON files on embedding tasks.
