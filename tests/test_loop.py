@@ -668,8 +668,8 @@ TASK = PrepareVisibleToy()
     orig_model_data = loop.model_data
     orig_load = loop.load_task
 
-    def spy_load(path):
-        loaded = orig_load(path)
+    def spy_load(path, *args, **kwargs):
+        loaded = orig_load(path, *args, **kwargs)
         orig_prepare = getattr(loaded, "prepare_visible", None)
         if callable(orig_prepare):
             def wrapped_prepare(df):
