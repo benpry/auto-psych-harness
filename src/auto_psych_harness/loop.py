@@ -70,7 +70,7 @@ import numpy as np
 
 from auto_psych_harness.agents import AgentBackend, AgentCall, AgentOutcome, get_backend
 from auto_psych_harness.cache import FitCache, fit_cache_key
-from auto_psych_harness.complexity import CodeComplexity, check_no_hand_set_numbers, try_measure_complexity
+from auto_psych_harness.complexity import CodeComplexity, try_measure_complexity
 from auto_psych_harness.config import CRITIC_ALPHA, RunConfig
 from auto_psych_harness.contracts import get_contract
 from auto_psych_harness.critic import (
@@ -86,11 +86,19 @@ from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import ContractViolation, InfrastructureError, TaskError
 from auto_psych_harness.families import get_family, log_posterior_predictive
 from auto_psych_harness.fitting import FitResult, assess, get_fitter
+from auto_psych_harness.gates import (
+    GateContext,
+    default_post_fit_gates,
+    default_pre_fit_gates,
+    run_gates,
+    zoo_post_fit_gates,
+)
 from auto_psych_harness.ledger import Ledger
 from auto_psych_harness.modelfile import ModelFile, read_model_file
 from auto_psych_harness.prompts import critic_prompt, ledger_digest, misfit_summary, proposer_prompt, role_brief, zoo_table
-from auto_psych_harness.ranking import RankRow, duplicate_of, rank, select_winner
+from auto_psych_harness.ranking import ComplexityPenaltyConfig, RankRow, rank, select_winner
 from auto_psych_harness.records import read_json, write_json, write_table, write_text_atomic
+from auto_psych_harness.roles import Role, default_roles
 from auto_psych_harness.runtime.provenance import code_commit
 from auto_psych_harness.runtime.sandbox import agent_network_policy, api_billing_policy
 from auto_psych_harness.runtime.spend import ModelPrice, SpendTracker, require_priced_model
@@ -112,9 +120,7 @@ def slot_roles(n_slots: int) -> list[str]:
     """Roles for a round's slots, in slot order: ``explore`` for all but the
     last two, then ``refine_best`` and ``refine_other``; one slot only
     explores, two explore and refine the best."""
-    if n_slots < 3:
-        return ["explore", "refine_best"][:n_slots]
-    return ["explore"] * (n_slots - 2) + ["refine_best", "refine_other"]
+    return [role.name for role in default_roles(n_slots)]
 
 
 def derived_seed(seed: int, entry_id: str) -> int:
@@ -366,6 +372,7 @@ class Run:
 
     def _gate(self, model_path: Path, entry_id: str, model_file: ModelFile) -> Evaluation:
         hypothesis = model_file.docstring
+        is_seed = entry_id.startswith(SEED_PREFIX)
         complexity: CodeComplexity | None = None
         try:
             text: str | None = model_file.source.decode("utf-8")
@@ -373,18 +380,23 @@ class Run:
             text = None
         if text is not None and model_file.param_names is not None:
             complexity = try_measure_complexity(text, n_params=len(model_file.param_names))
-        if text is not None and self.cfg.no_hand_set_numbers and not entry_id.startswith(SEED_PREFIX):
-            try:
-                check_no_hand_set_numbers(text, model_file.name)
-            except ContractViolation as exc:
-                return Evaluation(
-                    False,
-                    str(exc),
-                    hypothesis,
-                    detail=str(exc),
-                    error_type="HandSetNumbers",
-                    complexity=complexity,
-                )
+        pre_ctx = GateContext(
+            model_file=model_file,
+            source=text,
+            complexity=complexity,
+            is_seed=is_seed,
+            config=self.cfg,
+        )
+        pre_res = run_gates(default_pre_fit_gates(self.cfg), pre_ctx)
+        if not pre_res.passed:
+            return Evaluation(
+                False,
+                pre_res.reason,
+                hypothesis,
+                detail=pre_res.detail,
+                error_type=pre_res.error_type,
+                complexity=complexity,
+            )
 
         seed = derived_seed(self.cfg.split.seed, entry_id)
         cache_key: str | None = None
@@ -404,6 +416,7 @@ class Run:
             )
             cached = self.cache.get(cache_key)
 
+        fit_detail = ""
         if cached is not None:
             fit = cached.fit
         else:
@@ -428,7 +441,7 @@ class Run:
                     complexity=complexity,
                 )
             is_discrete = bool(result.get("is_discrete", getattr(self.family, "is_discrete", True)))
-            trusted, why, detail = assess(
+            trusted, why, fit_detail = assess(
                 result["train_loglik"], result["converged"], result["note"], pointwise, is_discrete=is_discrete
             )
             hidden = self.data["hidden"]
@@ -444,28 +457,41 @@ class Run:
                 wall_time_s=float(result["wall_time_s"]),
                 fitter=self.cfg.fitter.name,
             )
-            if not fit.trusted:
-                return Evaluation(
-                    False,
-                    f"the fit is not trusted: {fit.reason}",
-                    hypothesis,
-                    fit,
-                    detail=f"the fit is not trusted: {detail}",
-                    complexity=complexity,
-                )
-            if self.cache is not None and cache_key is not None:
+            if fit.trusted and self.cache is not None and cache_key is not None:
                 self.cache.put(cache_key, fit, is_discrete=is_discrete)
 
-        base_fits = getattr(self._tls, "base_fits", None)
-        zoo_fits = base_fits if base_fits is not None else self.zoo.fits()
-        twin = duplicate_of(fit, zoo_fits, self.cfg.duplicate_tolerance)
-        if twin is not None:
+        snapshot = getattr(self._tls, "snapshot", None)
+        if snapshot is not None:
+            zoo_fits = snapshot.fits
+            zoo_complexities = snapshot.complexities
+            ranking = snapshot.ranking
+        else:
+            zoo_fits = self.zoo.fits()
+            zoo_complexities = self.zoo.complexities()
+            ranking = rank(zoo_fits, zoo_complexities, penalty=self._active_penalty()) if zoo_fits else []
+        incumbent = ranking[0].entry_id if ranking else None
+        post_ctx = GateContext(
+            model_file=model_file,
+            source=text,
+            complexity=complexity,
+            fit=fit,
+            zoo_fits=zoo_fits,
+            zoo_complexities=zoo_complexities,
+            ranking=ranking,
+            incumbent=incumbent,
+            is_seed=is_seed,
+            config=self.cfg,
+            fit_detail=fit_detail,
+        )
+        post_res = run_gates(default_post_fit_gates(self.cfg), post_ctx)
+        if not post_res.passed:
             return Evaluation(
                 False,
-                f"duplicate of {twin}: its held-out log-probabilities are within "
-                f"{self.cfg.duplicate_tolerance} nats per trial on average",
+                post_res.reason,
                 hypothesis,
                 fit,
+                detail=post_res.detail,
+                error_type=post_res.error_type,
                 complexity=complexity,
             )
         return Evaluation(True, "", hypothesis, fit, complexity=complexity)
@@ -488,6 +514,7 @@ class Run:
             "hypothesis": ev.hypothesis,
             "entry_id": entry_id if ev.admitted else None,
             "heldout_score": ev.fit.score if ev.fit else None,
+            "complexity": ev.complexity.to_record() if ev.complexity is not None else None,
         })
 
     # -- seeding -----------------------------------------------------------
@@ -535,11 +562,16 @@ class Run:
 
     # -- rounds ------------------------------------------------------------
 
+    def _active_penalty(self) -> ComplexityPenaltyConfig | None:
+        if self.cfg.complexity_penalty.is_active or self.cfg.selection_rule == "penalized":
+            return self.cfg.complexity_penalty
+        return None
+
     def _round_snapshot(self) -> _RoundSnapshot:
         entries = self.zoo.entries()
         fits = {e.entry_id: e.fit() for e in entries}
         complexities = self.zoo.complexities()
-        ranking = rank(fits, complexities)
+        ranking = rank(fits, complexities, penalty=self._active_penalty())
         hypotheses = {e.entry_id: e.origin()["hypothesis"] for e in entries}
         params = {k: f.params for k, f in fits.items()}
         return _RoundSnapshot(
@@ -561,18 +593,21 @@ class Run:
         snapshot = self._round_snapshot()
         ranking = snapshot.ranking
         self.critique = self.critic_stage(r, ranking[0].entry_id) if self.cfg.critic.enabled else ""
-        roles = slot_roles(self.cfg.slots)
-        n_explore = roles.count("explore")
+        roles = list(self.cfg.roles) if self.cfg.roles is not None else default_roles(self.cfg.slots)
+        n_lens = sum(1 for role in roles if role.target_policy == "lens")
         lenses = list(self.task.lenses)
-        specs: list[tuple[int, str, str | None, str | None]] = []
+        specs: list[tuple[int, Role, str | None, str | None]] = []
+        lens_idx = 0
         for s, role in enumerate(roles):
             target = None
             lens = None
-            if role == "explore" and lenses:
-                lens = lenses[((r - 1) * n_explore + s) % len(lenses)]
-            elif role == "refine_best":
+            if role.target_policy == "lens":
+                if lenses:
+                    lens = lenses[((r - 1) * n_lens + lens_idx) % len(lenses)]
+                lens_idx += 1
+            elif role.target_policy == "best":
                 target = ranking[0].entry_id
-            elif role == "refine_other":
+            elif role.target_policy == "other":
                 others = ranking[1:] or ranking
                 target = others[(r - 1) % len(others)].entry_id
             specs.append((s, role, target, lens))
@@ -590,7 +625,7 @@ class Run:
             for s, role, target, lens in specs:
                 self._run_slot(r, s, role, target, lens)
 
-        final = rank(self.zoo.fits(), self.zoo.complexities())
+        final = rank(self.zoo.fits(), self.zoo.complexities(), penalty=self._active_penalty())
         round_lines = [e for e in self.ledger.entries() if e["round"] == r]
         write_json(rdir / "round_complete.json", {
             "round": r,
@@ -752,7 +787,7 @@ class Run:
         except ContractViolation as exc:
             return f"the critic's statistics are unreadable: {exc}"
 
-    def _assignment(self, role: str, target: str | None, lens: str | None) -> str:
+    def _assignment(self, role: Role | str, target: str | None, lens: str | None) -> str:
         return role_brief(role, target=target or "", lens=f"Lens: {lens}" if lens else "")
 
     def _prompt(self, assignment: str, snapshot: _RoundSnapshot | None = None) -> str:
@@ -762,7 +797,11 @@ class Run:
         else:
             fits = self.zoo.fits()
             hypotheses = {e.entry_id: e.origin()["hypothesis"] for e in self.zoo.entries()}
-            table = zoo_table(rank(fits, self.zoo.complexities()), hypotheses, {k: f.params for k, f in fits.items()})
+            table = zoo_table(
+                rank(fits, self.zoo.complexities(), penalty=self._active_penalty()),
+                hypotheses,
+                {k: f.params for k, f in fits.items()},
+            )
             digest = ledger_digest(self.ledger.entries())
         return proposer_prompt(
             assignment=assignment,
@@ -779,7 +818,7 @@ class Run:
         self,
         r: int,
         s: int,
-        role: str,
+        role: Role,
         target: str | None,
         lens: str | None,
         snapshot: _RoundSnapshot,
@@ -789,9 +828,9 @@ class Run:
         call_id = f"round_{r:03d}/slot_{s}"
         entry_id = f"round_{r:03d}__slot_{s}"
         sdir = self.dir / "rounds" / call_id
-        where = {"round": r, "slot": s, "role": role, "lens": lens, "target": target}
+        where = {"round": r, "slot": s, "role": role.name, "lens": lens, "target": target}
         assignment = self._assignment(role, target, lens)
-        self._tls.base_fits = snapshot.fits
+        self._tls.snapshot = snapshot
         try:
             ev_initial = self._attempt(
                 sdir, call_id, self._prompt(assignment, snapshot), entry_id, previous=None, snapshot=snapshot
@@ -812,23 +851,31 @@ class Run:
             )
             return where, assignment, ev_initial, ev_repair
         finally:
-            self._tls.base_fits = None
+            self._tls.snapshot = None
 
-    def _recheck_duplicate(self, ev: Evaluation) -> Evaluation:
-        """Re-run the duplicate gate against the live zoo for sequential slot-order admission."""
+    def _recheck_zoo_gates(self, ev: Evaluation) -> Evaluation:
+        """Re-run zoo-dependent post-fit gates against the live zoo for sequential slot-order admission."""
         if not ev.admitted or ev.fit is None:
             return ev
-        twin = duplicate_of(ev.fit, self.zoo.fits(), self.cfg.duplicate_tolerance)
-        if twin is None:
-            return ev
-        return replace(
-            ev,
-            admitted=False,
-            reason=(
-                f"duplicate of {twin}: its held-out log-probabilities are within "
-                f"{self.cfg.duplicate_tolerance} nats per trial on average"
-            ),
+        zoo_fits = self.zoo.fits()
+        zoo_complexities = self.zoo.complexities()
+        ranking = rank(zoo_fits, zoo_complexities, penalty=self._active_penalty()) if zoo_fits else []
+        incumbent = ranking[0].entry_id if ranking else None
+        ctx = GateContext(
+            model_file=ModelFile(self.contract.model_filename, ev.source or b"", ev.hypothesis, None),
+            complexity=ev.complexity,
+            fit=ev.fit,
+            zoo_fits=zoo_fits,
+            zoo_complexities=zoo_complexities,
+            ranking=ranking,
+            incumbent=incumbent,
+            is_seed=False,
+            config=self.cfg,
         )
+        res = run_gates(zoo_post_fit_gates(self.cfg), ctx)
+        if res.passed:
+            return ev
+        return replace(ev, admitted=False, reason=res.reason, detail=res.detail, error_type=res.error_type)
 
     def _admit_parallel_slot(
         self,
@@ -843,7 +890,7 @@ class Run:
         call_id = f"round_{r:03d}/slot_{s}"
         entry_id = f"round_{r:03d}__slot_{s}"
         sdir = self.dir / "rounds" / call_id
-        checked_initial = self._recheck_duplicate(ev_initial)
+        checked_initial = self._recheck_zoo_gates(ev_initial)
         if checked_initial is not ev_initial:
             write_json(sdir / "evaluation.json", checked_initial.to_record())
         self._settle(checked_initial, entry_id, {**where, "call_id": call_id, "attempt": "initial"})
@@ -851,7 +898,7 @@ class Run:
             return
         repair_id = f"{call_id}/repair"
         if ev_repair is None:
-            # Initial passed the start-of-round zoo but duplicated an earlier slot in this round:
+            # Initial passed the start-of-round zoo but failed against an earlier slot in this round:
             # give it its single repair attempt now against the live zoo.
             repair_assignment = role_brief(
                 "repair",
@@ -867,17 +914,17 @@ class Run:
                 previous=checked_initial.source,
             )
         else:
-            checked_repair = self._recheck_duplicate(ev_repair)
+            checked_repair = self._recheck_zoo_gates(ev_repair)
             if checked_repair is not ev_repair:
                 write_json(sdir / "repair" / "evaluation.json", checked_repair.to_record())
             ev_repair = checked_repair
         self._settle(ev_repair, entry_id, {**where, "call_id": repair_id, "attempt": "repair"})
 
-    def _run_slot(self, r: int, s: int, role: str, target: str | None, lens: str | None) -> None:
+    def _run_slot(self, r: int, s: int, role: Role, target: str | None, lens: str | None) -> None:
         call_id = f"round_{r:03d}/slot_{s}"
         entry_id = f"round_{r:03d}__slot_{s}"
         sdir = self.dir / "rounds" / call_id
-        where = {"round": r, "slot": s, "role": role, "lens": lens, "target": target}
+        where = {"round": r, "slot": s, "role": role.name, "lens": lens, "target": target}
         assignment = self._assignment(role, target, lens)
         ev = self._attempt(sdir, call_id, self._prompt(assignment), entry_id, previous=None)
         self._settle(ev, entry_id, {**where, "call_id": call_id, "attempt": "initial"})
@@ -1050,23 +1097,29 @@ class Run:
         final = self.dir / "final"
         if not (final / "selection.json").exists():
             complexities = self.zoo.complexities()
-            ranking = rank(self.zoo.fits(), complexities)
+            ranking = rank(self.zoo.fits(), complexities, penalty=self._active_penalty())
             winner = select_winner(
                 ranking, rule=self.cfg.selection_rule, parsimony_k=self.cfg.parsimony_k
             )
-            rule_desc = (
-                SELECTION_RULE
-                if self.cfg.selection_rule == "best"
-                else f"one-SE rule (k={self.cfg.parsimony_k}) on the hidden split"
-            )
-            write_json(final / "selection.json", {
+            if self.cfg.selection_rule == "best":
+                rule_desc = SELECTION_RULE
+            elif self.cfg.selection_rule == "one_se":
+                rule_desc = f"one-SE rule (k={self.cfg.parsimony_k}) on the hidden split"
+            else:
+                rule_desc = (
+                    f"complexity-penalized score ({self.cfg.complexity_penalty.describe()}) on the hidden split"
+                )
+            selection_record = {
                 "selected": winner.entry_id,
                 "rule": rule_desc,
                 "selection_rule": self.cfg.selection_rule,
                 "parsimony_k": self.cfg.parsimony_k,
                 "complexity": {eid: cx.to_record() for eid, cx in complexities.items()},
                 "ranking": [row.to_record() for row in ranking],
-            })
+            }
+            if self._active_penalty() is not None:
+                selection_record["complexity_penalty"] = self.cfg.complexity_penalty.to_record()
+            write_json(final / "selection.json", selection_record)
         selection = read_json(final / "selection.json")
         if not (final / "lockbox.json").exists():
             write_json(final / "lockbox.json", {"selected": selection["selected"], "fit_on": "visible",

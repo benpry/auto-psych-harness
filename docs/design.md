@@ -438,8 +438,18 @@ sandbox: true               # model workers and CLI agents in the OS sandbox
 allow_agent_network_on_macos: false  # let real agents run on macOS (their shell has network)
 prices:                     # USD per 1M tokens for models not in MODEL_PRICES (or to override)
   gemini-4-neon: {input_per_m: 2.0, output_per_m: 12.0, cache_read_per_m: 0.5, cache_write_per_m: 2.0}
-selection_rule: best        # or one_se: within parsimony_k SEs of the best, fewest n_params, then ast_nodes
+selection_rule: best        # one_se: within parsimony_k SEs, fewest n_params then ast_nodes; penalized: highest penalized_score
 parsimony_k: 1.0            # (> 0) the one_se rule's width, in clustered SEs of the gap
+complexity_penalty:         # optional; non-negative finite weights for RankRow.penalized_score
+  halstead_weight: 0.0
+  line_weight: 0.0
+  ast_weight: 0.0
+  param_weight: 0.0
+acceptance:                 # optional post-fit candidate acceptance gate (default: all_valid)
+  policy: all_valid         # or within_se | beats_incumbent_or_simpler | pareto_frontier
+  max_gap_se: 2.0
+  min_improvement_se: 1.0
+# roles: [explore, simplify, {name: custom, prompt: "...", target: best}]  # optional; defaults slots = len(roles)
 no_hand_set_numbers: false  # reject agents' models with hand-set float literals outside PARAMS (complexity.py)
 fit_cache: true             # reuse a trusted fit of the same bytes, data, split, options, seed and task code (fit_cache/)
 parallel_slots: true        # a round's slots run concurrently on a start-of-round snapshot; admission stays in slot order
@@ -450,10 +460,13 @@ critic:                     # optional; absent means off, so existing configs ke
   top_misfits: 5            # (>= 1) how many misfits go into the proposer prompts
 ```
 
-`config_hash` hashes the parsed YAML before paths resolve. **Slot roles:** one slot explores;
-two explore and `refine_best`; three or more are `explore × (N−2)`, `refine_best`,
-`refine_other`. Explore slots take the task's lenses in rotation; `refine_other` targets the
-entries after the best in rotation by round.
+`config_hash` hashes the parsed YAML before paths resolve. **Slot roles (`roles.py`):** when
+`roles` is omitted, one slot explores; two explore and `refine_best`; three or more are
+`explore × (N−2)`, `refine_best`, `refine_other`. With `roles`, each entry is a built-in role
+(`explore`, `refine_best`, `refine_other`, `simplify`) or `{name, prompt, target}` with
+`target` in `{none, best, other, lens}` (and `slots` may be omitted, defaulting to `len(roles)`).
+Slots with `lens` take the task's lenses in rotation; `other` targets entries after the best in
+rotation by round.
 
 ## Run directory and records
 
@@ -544,23 +557,27 @@ entries after the best in rotation by round.
   `status` prints the label, rounds complete, zoo size, the leader under the run's selection
   rule, spend against the budget, and whether the lockbox is scored. `report` prints Markdown:
   provenance (label, contract, family, fitter, code commit, config hash, split sizes), the ranked
-  zoo with `n_params`, `ast_nodes` and the count of hand-set numbers, lockbox scores once scored,
-  every rejection with its reason, and spend.
+  zoo with `n_params`, `ast_nodes`, hand-set numbers (and `penalized_score` when configured),
+  lockbox scores once scored, every rejection with its reason, and spend.
 
 ## Gates and failure attribution
 
-A candidate is admitted only if, in order: the agent wrote `model_filename` (a regular file,
-not a link, at most 1 MiB, read once with `O_NOFOLLOW | O_NONBLOCK`; the same bytes go to the
-worker, the zoo and a repair workspace); with `no_hand_set_numbers`, it has no hand-set number
-(a float literal outside `PARAMS` other than `0.0`, `±1.0` and epsilons of at most `1e-6`;
-integers are exempt); `validate` passes; the fit is trusted; and it is not a duplicate (mean
-absolute pointwise held-out difference from every zoo entry above `duplicate_tolerance`). A
-rejected candidate gets one repair call with the reason. Admission is in slot order. The
-hand-set-numbers gate is a heuristic: `1 / 2`, `float("0.3")` or `math.pi` evade it. With the
-gate on, the proposer and repair prompts state it. Each admitted model's active-code complexity
-is recorded; for code too deeply nested to measure (a sum of hundreds of terms) it is unknown,
-shown as `-`, and never rejects the model. A rejection's `reason` reaches agents and never describes held-out rows; its
-`detail` stays in harness-only records.
+A candidate passes a composable `Gate` pipeline (`gates.py`) and is admitted only if, in order:
+the agent wrote `model_filename` (a regular file, not a link, at most 1 MiB, read once with
+`O_NOFOLLOW | O_NONBLOCK`; the same bytes go to the worker, the zoo and a repair workspace);
+`HandSetNumbersGate` (with `no_hand_set_numbers`, skipped for seeds: no float literal outside
+`PARAMS` other than `0.0`, `±1.0` and epsilons ≤ `1e-6`); `validate` and worker fit pass;
+`FitTrustGate` (`fit.trusted`); `DuplicateGate` (mean absolute pointwise held-out difference from
+every zoo entry above `duplicate_tolerance`); and `AcceptanceGate` (skipped for seeds; configured
+by `acceptance.policy`: `all_valid`, `within_se`, `beats_incumbent_or_simpler`, or
+`pareto_frontier`). With `parallel_slots`, `DuplicateGate` and `AcceptanceGate` re-check against
+the live zoo during sequential slot-order admission. A rejected candidate gets one repair call
+with the reason. Candidates rejected post-fit still record their `heldout_score` and `complexity`
+in `ledger.jsonl`. The hand-set-numbers gate is a heuristic: `1 / 2`, `float("0.3")` or `math.pi`
+evade it. With the gate on, the proposer and repair prompts state it. Each admitted model's
+active-code complexity is recorded; for code too deeply nested to measure (a sum of hundreds of
+terms) it is unknown, shown as `-`, and never rejects the model. A rejection's `reason` reaches
+agents and never describes held-out rows; its `detail` stays in harness-only records.
 
 | | Examples | Result |
 |---|---|---|

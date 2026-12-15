@@ -13,12 +13,13 @@ import pytest
 from pyprojroot import here
 
 from auto_psych_harness.agents import AccountLimit, AgentOutcome, StubAgentBackend
-from auto_psych_harness.config import SplitConfig, load_config
+from auto_psych_harness.config import AcceptanceConfig, ComplexityPenaltyConfig, SplitConfig, load_config
 from auto_psych_harness.errors import InfrastructureError, TaskError
 from auto_psych_harness.ledger import Ledger
 from auto_psych_harness import loop
 from auto_psych_harness.loop import run, slot_roles
 from auto_psych_harness.records import read_json, read_table
+from auto_psych_harness.roles import BUILTIN_ROLES, Role
 from auto_psych_harness.task import load_task
 
 from conftest import LOGISTIC, within
@@ -1111,4 +1112,142 @@ def test_parallel_slots_false_matches_parallel_slots_true(cfg, tmp_path):
     par_res = run(par_cfg)
     assert seq_res["selected"] == par_res["selected"] == "round_001__slot_0"
     assert [r["entry_id"] for r in seq_res["ranking"]] == [r["entry_id"] for r in par_res["ranking"]]
+
+
+def test_acceptance_gate_records_rejected_score_complexity_and_rechecks_parallel_slots(cfg, tmp_path):
+    # A 3-param model whose extra param is unused/redundant fits worse than true_model (2 params)
+    # and is dominated by it on the Pareto frontier once true_model is admitted in slot_0.
+    bloated = tmp_path / "bloated.py"
+    bloated.write_text(
+        '"""Three-parameter model worse than the two-parameter true model."""\n'
+        "import numpy as np\n"
+        'PARAMS = {"a": (-5.0, 5.0), "b": (-5.0, 5.0), "c": (-5.0, 5.0)}\n'
+        "def predict(params, context):\n"
+        '    z = 0.0 * params["a"] * context["x"] + 0.0 * params["b"] * context["z"] + 0.0 * params["c"]\n'
+        "    return 1.0 / (1.0 + np.exp(-z))\n"
+    )
+    # Parallel round: slot_0 proposes true_model, slot_1 proposes bloated (which beats seed__bias and is
+    # non-dominated vs seeds? No: seed__logistic_x has 1 param and better score than constant 0.5, so
+    # bloated is dominated even against seeds; also test beats_incumbent_or_simpler where slot_0 raises bar).
+    # Use a 2-param model that improves slightly over seed__logistic_x (score > seed__logistic_x) in slot_1,
+    # while slot_0 admits true_model (-x + z, much higher score), so slot_1 passes snapshot against
+    # seed__logistic_x under pareto_frontier or beats_incumbent_or_simpler, then fails live zoo after slot_0!
+    mid_model = tmp_path / "mid.py"
+    mid_model.write_text(
+        '"""Uses x plus small z term (between logistic_x and true_model)."""\n'
+        "import numpy as np\n"
+        'PARAMS = {"w": (-5.0, 5.0), "u": (-5.0, 5.0)}\n'
+        "def predict(params, context):\n"
+        '    return 1.0 / (1.0 + np.exp(-(params["w"] * context["x"] + 0.0 * params["u"] * context["z"])))\n'
+    )
+    proposals = {
+        "round_001/slot_0": TOY / "proposals/true_model.py",
+        "round_001/slot_1": bloated,
+        "round_001/slot_1/repair": mid_model,
+    }
+    acc_cfg = replace(
+        cfg,
+        rounds=1,
+        slots=2,
+        parallel_slots=True,
+        acceptance=AcceptanceConfig(policy="pareto_frontier"),
+    )
+    run(acc_cfg, backend=StubAgentBackend(proposals))
+    entries = {e["call_id"]: e for e in Ledger(acc_cfg.run_dir / "ledger.jsonl").entries() if e["round"] == 1}
+    assert entries["round_001/slot_0"]["outcome"] == "admitted"
+    rej = entries["round_001/slot_1"]
+    assert rej["outcome"] == "rejected"
+    assert rej["heldout_score"] is not None and math.isfinite(rej["heldout_score"])
+    assert rej["complexity"] is not None and rej["complexity"]["n_params"] == 3
+    assert "Pareto frontier" in rej["reason"]
+    assert rej["detail"] and rej["detail"] not in (acc_cfg.run_dir / "rounds/round_001/slot_1/repair/prompt.md").read_text()
+
+    # Repair (2 params, constant logistic_x equivalent or dominated by slot_0) is also rejected by duplicate/pareto.
+    rep = entries["round_001/slot_1/repair"]
+    assert rep["outcome"] == "rejected"
+    assert rep["heldout_score"] is not None
+
+
+def test_parallel_slots_acceptance_gate_rechecks_against_newly_admitted_slot(cfg, tmp_path):
+    # Against the start-of-round snapshot (seed__bias, seed__logistic_x), slot_1 beats seed__logistic_x.
+    # Once slot_0 (true_model) is admitted first in slot order, slot_1 is > 0.1 SE behind slot_0,
+    # so live-zoo recheck rejects slot_1 and triggers a repair attempt!
+    from auto_psych_harness.agents import TokenUsage
+
+    slightly_better = tmp_path / "slightly_better.py"
+    slightly_better.write_text(
+        '"""Logistic in z (different predictions from logistic_x, worse than true_model)."""\n'
+        "import numpy as np\n"
+        'PARAMS = {"gamma": (-10.0, 10.0)}\n'
+        "def predict(params, context):\n"
+        '    return 1.0 / (1.0 + np.exp(-params["gamma"] * context["z"]))\n'
+    )
+    barrier = threading.Barrier(2, timeout=15)
+
+    class ParallelAccBackend:
+        name = "parallel_acc_stub"
+
+        def run(self, call):
+            if call.call_id in ("round_001/slot_0", "round_001/slot_1"):
+                barrier.wait()
+            if call.call_id == "round_001/slot_0":
+                time.sleep(0.1)
+                src = TOY / "proposals/true_model.py"
+            elif call.call_id == "round_001/slot_1":
+                src = slightly_better
+            else:
+                src = slightly_better
+            (call.workspace / call.model_filename).write_bytes(src.read_bytes())
+            return AgentOutcome(status="completed", usage=TokenUsage(input_tokens=10, output_tokens=5, cost_usd=0.0))
+
+    par_cfg = replace(
+        cfg,
+        run_dir=tmp_path / "par_acc",
+        rounds=1,
+        slots=2,
+        parallel_slots=True,
+        acceptance=AcceptanceConfig(policy="within_se", max_gap_se=0.1),
+    )
+    run(par_cfg, backend=ParallelAccBackend())
+    entries = {e["call_id"]: e for e in Ledger(par_cfg.run_dir / "ledger.jsonl").entries() if e["round"] == 1}
+    assert entries["round_001/slot_0"]["outcome"] == "admitted"
+    assert entries["round_001/slot_1"]["outcome"] == "rejected"
+    assert "incumbent round_001__slot_0" in entries["round_001/slot_1"]["reason"]
+    assert "round_001/slot_1/repair" in entries
+    assert entries["round_001/slot_1/repair"]["outcome"] == "rejected"
+
+
+def test_custom_roles_and_penalized_selection_in_loop(cfg, tmp_path):
+    custom = Role(name="mechanistic", target_policy="other", prompt_template="Rework $target carefully.")
+    lens_role = Role(name="focused_explore", target_policy="lens", prompt_template="Explore angle: $lens")
+    run_cfg = replace(
+        cfg,
+        run_dir=tmp_path / "pen_run",
+        rounds=1,
+        slots=3,
+        roles=(BUILTIN_ROLES["simplify"], lens_role, custom),
+        selection_rule="penalized",
+        complexity_penalty=ComplexityPenaltyConfig(ast_weight=1.0, param_weight=5.0),
+    )
+    summary = run(run_cfg)
+    entries = {e["call_id"]: e for e in Ledger(run_cfg.run_dir / "ledger.jsonl").entries() if e["round"] == 1}
+    assert entries["round_001/slot_0"]["role"] == "simplify"
+    assert entries["round_001/slot_0"]["target"] == "seed__bias"
+    assert entries["round_001/slot_1"]["role"] == "focused_explore"
+    assert entries["round_001/slot_1"]["lens"] is not None
+    assert entries["round_001/slot_2"]["role"] == "mechanistic"
+    assert entries["round_001/slot_2"]["target"] == "seed__logistic_x"
+
+    simplify_prompt = (run_cfg.run_dir / "rounds/round_001/slot_0/prompt.md").read_text()
+    assert "Simplify the best model so far, `seed__bias`" in simplify_prompt
+    custom_prompt = (run_cfg.run_dir / "rounds/round_001/slot_2/prompt.md").read_text()
+    assert "Rework seed__logistic_x carefully." in custom_prompt
+
+    selection = read_json(run_cfg.run_dir / "final/selection.json")
+    assert selection["selection_rule"] == "penalized"
+    assert selection["ranking"][0]["entry_id"] == "round_001__slot_0"
+    assert all("penalized_score" in row for row in selection["ranking"])
+    assert summary["selected"] == "seed__bias"
+    assert selection["selected"] == "seed__bias"
+
 

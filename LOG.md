@@ -873,3 +873,17 @@ usage limit). Game of 24 and RefBank speaker not yet run.
 - **Guard numeric options against booleans and non-finite floats in both loader and task
   constructor.** Rejecting `bool`, `nan`, `inf`, `< 0`, or `>= 1` in `validate_reference_fraction`
   catches invalid `reference_fraction` values before data loading or splitting.
+
+## 2026-12-15: Composable gates, configurable roles, and complexity-penalized selection (branch gates-roles-penalties)
+
+- **Re-run all zoo-dependent gates (`DuplicateGate` and `AcceptanceGate`) on live parallel-slot
+  admission.** Snapshot-only evaluation lets two concurrent slots pass against the start-of-round
+  incumbent/Pareto frontier even when slot 0 raises the bar; generalizing `_recheck_duplicate`
+  to `_recheck_zoo_gates` preserves deterministic sequential admission without extra worker runs.
+- **Never mutate parsed YAML `raw` before computing `config_hash` when applying defaults.**
+  Computing defaulted `slots = len(roles)` into local variables keeps `config_hash` tied
+  strictly to the authored YAML and preserves hashes for existing configs that omit new keys.
+- **Keep raw `score` separate from `penalized_score` and index `lens` roles by lens-slot
+  count.** Storing `penalized_score` alongside raw `score` keeps rankings and `gap_se` intact,
+  while counting `lens`-policy slots rather than raw slot index avoids skipping lenses when custom
+  `roles` reorder slots.

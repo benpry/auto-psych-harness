@@ -21,7 +21,7 @@ from auto_psych_harness.modelfile import read_model_file
 from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import InfrastructureError, TaskError
 from auto_psych_harness.ledger import Ledger
-from auto_psych_harness.ranking import rank, select_winner
+from auto_psych_harness.ranking import ComplexityPenaltyConfig, rank, select_winner
 from auto_psych_harness.records import read_json
 from auto_psych_harness.runtime.sandbox import check_sandbox
 from auto_psych_harness.runtime.spend import SpendTracker
@@ -143,10 +143,15 @@ def _summary(target: Path) -> dict:
     manifest = read_json(target / "run.json")
     zoo = Zoo(target / "zoo")
     fits, complexities = zoo.fits(), zoo.complexities()
-    ranking = rank(fits, complexities) if fits else []
     cfg = manifest["config"]
-    final = target / "final"
     rule = cfg.get("selection_rule", "best")
+    raw_penalty = cfg.get("complexity_penalty")
+    penalty = ComplexityPenaltyConfig(**raw_penalty) if isinstance(raw_penalty, dict) else None
+    active_penalty = penalty if (penalty is not None and (penalty.is_active or rule == "penalized")) else (
+        ComplexityPenaltyConfig() if rule == "penalized" else None
+    )
+    ranking = rank(fits, complexities, penalty=active_penalty) if fits else []
+    final = target / "final"
     return {
         "manifest": manifest,
         "rounds": f"{len(list((target / 'rounds').glob('round_*/round_complete.json')))}/{cfg['rounds']}",
@@ -198,6 +203,7 @@ def report(run_dir: Path | None = None, config: Path | None = None) -> int:
         return 1
     s = _summary(target)
     m, spend = s["manifest"], s["spend"]
+    show_penalized = any(r.penalized_score is not None for r in s["ranking"]) or s["rule"] == "penalized"
     lines = [
         f"# Run report: {m['task']}", "",
         f"- Run directory: `{target}`",
@@ -208,13 +214,32 @@ def report(run_dir: Path | None = None, config: Path | None = None) -> int:
         f"- Rounds complete: {s['rounds']}",
         f"- Leader ({s['rule']} rule): `{s['leader']}`", "",
         "## Zoo (hidden split)", "",
-        "| entry | score | gap | gap SE | n_params | ast_nodes | hand_set_numbers |",
-        "|---|---:|---:|---:|---:|---:|---:|",
     ]
+    if show_penalized:
+        lines += [
+            "| entry | score | penalized_score | gap | gap SE | n_params | ast_nodes | hand_set_numbers |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    else:
+        lines += [
+            "| entry | score | gap | gap SE | n_params | ast_nodes | hand_set_numbers |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
     for row in s["ranking"]:
         cx = s["complexities"].get(row.entry_id)  # None: too deeply nested to measure
-        lines.append(f"| `{row.entry_id}` | {row.score:.2f} | {row.gap:.2f} | {row.gap_se:.2f} | {row.n_params} "
-                     f"| {'-' if cx is None else cx.ast_nodes} | {'-' if cx is None else len(cx.hand_set_numbers)} |")
+        ast_col = "-" if cx is None else cx.ast_nodes
+        hand_col = "-" if cx is None else len(cx.hand_set_numbers)
+        if show_penalized:
+            pen_col = "-" if row.penalized_score is None else f"{row.penalized_score:.2f}"
+            lines.append(
+                f"| `{row.entry_id}` | {row.score:.2f} | {pen_col} | {row.gap:.2f} | {row.gap_se:.2f} "
+                f"| {row.n_params} | {ast_col} | {hand_col} |"
+            )
+        else:
+            lines.append(
+                f"| `{row.entry_id}` | {row.score:.2f} | {row.gap:.2f} | {row.gap_se:.2f} | {row.n_params} "
+                f"| {ast_col} | {hand_col} |"
+            )
     lines += ["", "## Lockbox", ""]
     if s["lockbox"] is None:
         lines.append("Not scored yet.")

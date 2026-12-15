@@ -14,6 +14,11 @@ visible data and change the theory to fix that, rather than adding parameters th
 Improve `$target` (in `zoo/$target.py`), which is not the best model but may capture something
 the best one misses. Find where it misfits the visible data and change the theory to fix that.
 
+## simplify
+
+Simplify the best model so far, `$target` (in `zoo/$target.py`), by removing unnecessary
+parameters or code complexity while preserving or improving its fit to the data.
+
 ## repair
 
 Your previous attempt at this assignment was rejected. Your previous file, if you wrote one, is

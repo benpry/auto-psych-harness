@@ -11,14 +11,74 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
 from auto_psych_harness.complexity import CodeComplexity
 from auto_psych_harness.fitting import FitResult
 
-SELECTION_RULES = ("best", "one_se")
+SELECTION_RULES = ("best", "one_se", "penalized")
+
+
+def _validate_weight(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a non-negative finite number; got {value!r}")
+    return float(value)
+
+
+@dataclass(frozen=True)
+class ComplexityPenaltyConfig:
+    """Linear penalty weights subtracted from held-out log-likelihood under ``penalized`` ranking."""
+
+    halstead_weight: float = 0.0
+    line_weight: float = 0.0
+    ast_weight: float = 0.0
+    param_weight: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "halstead_weight", _validate_weight("halstead_weight", self.halstead_weight))
+        object.__setattr__(self, "line_weight", _validate_weight("line_weight", self.line_weight))
+        object.__setattr__(self, "ast_weight", _validate_weight("ast_weight", self.ast_weight))
+        object.__setattr__(self, "param_weight", _validate_weight("param_weight", self.param_weight))
+
+    @property
+    def has_code_weights(self) -> bool:
+        return self.halstead_weight > 0 or self.line_weight > 0 or self.ast_weight > 0
+
+    @property
+    def is_active(self) -> bool:
+        return self.has_code_weights or self.param_weight > 0
+
+    def penalize(self, score: float, n_params: int, complexity: CodeComplexity | None) -> float | None:
+        """Return ``score`` minus weighted complexity, or ``None`` if code weights apply without metrics."""
+        if complexity is None:
+            if self.has_code_weights:
+                return None
+            return float(score - self.param_weight * n_params)
+        penalty = (
+            self.halstead_weight * complexity.halstead_volume
+            + self.line_weight * complexity.active_lines
+            + self.ast_weight * complexity.ast_nodes
+            + self.param_weight * n_params
+        )
+        return float(score - penalty)
+
+    def to_record(self) -> dict[str, float]:
+        return {
+            "halstead_weight": self.halstead_weight,
+            "line_weight": self.line_weight,
+            "ast_weight": self.ast_weight,
+            "param_weight": self.param_weight,
+        }
+
+    def describe(self) -> str:
+        parts = [
+            f"{name}={val:g}"
+            for name, val in self.to_record().items()
+            if val > 0
+        ]
+        return ", ".join(parts) if parts else "no weights"
 
 
 @dataclass(frozen=True)
@@ -29,6 +89,7 @@ class RankRow:
     gap_se: float   # group-clustered SE of the gap
     n_params: int
     ast_nodes: int | None = None
+    penalized_score: float | None = None
 
     def to_record(self) -> dict:
         record = {
@@ -40,6 +101,8 @@ class RankRow:
         }
         if self.ast_nodes is not None:
             record["ast_nodes"] = self.ast_nodes
+        if self.penalized_score is not None:
+            record["penalized_score"] = self.penalized_score
         return record
 
 
@@ -54,12 +117,15 @@ def group_sums(fit: FitResult) -> dict[str, float]:
 def rank(
     fits: Mapping[str, FitResult],
     complexities: Mapping[str, CodeComplexity] | None = None,
+    *,
+    penalty: ComplexityPenaltyConfig | None = None,
 ) -> list[RankRow]:
     """Every entry, best first, with its clustered gap to the best.
 
     When ``complexities`` is provided, attaches each entry's active-code
     ``ast_nodes`` to its :class:`RankRow` for reporting and parsimony
-    tie-breaking.
+    tie-breaking. When ``penalty`` is provided, also attaches
+    ``penalized_score``.
     """
     if not fits:
         raise ValueError("cannot rank an empty zoo")
@@ -71,14 +137,17 @@ def rank(
         diffs = np.array([best[g] - sums[g] for g in sorted(best)])
         se = math.sqrt(len(diffs) * diffs.var(ddof=1)) if len(diffs) > 1 else 0.0
         cx = complexities.get(entry_id) if complexities is not None else None
+        fit = fits[entry_id]
+        penalized_score = penalty.penalize(fit.score, fit.n_params, cx) if penalty is not None else None
         rows.append(
             RankRow(
                 entry_id,
-                fits[entry_id].score,
+                fit.score,
                 float(diffs.sum()),
                 se,
-                fits[entry_id].n_params,
+                fit.n_params,
                 ast_nodes=cx.ast_nodes if cx is not None else None,
+                penalized_score=penalized_score,
             )
         )
     return rows
@@ -96,6 +165,9 @@ def select_winner(
     - ``rule == "one_se"``: among entries with ``row.gap <= parsimony_k * row.gap_se``
       (``rows[0]`` always qualifies), pick fewest ``n_params``, breaking ties by
       fewest ``ast_nodes`` (if available), then highest ``score``, then ``entry_id``.
+    - ``rule == "penalized"``: highest ``penalized_score`` (entries with
+      ``penalized_score is None`` rank last as ``-inf``), breaking ties by
+      highest raw ``score``, then ``entry_id``.
     """
     if not rows:
         raise ValueError("cannot select a winner from an empty ranking")
@@ -110,6 +182,15 @@ def select_winner(
         raise ValueError(f"parsimony_k must be a positive finite number; got {parsimony_k!r}")
     if rule == "best":
         return rows[0]
+    if rule == "penalized":
+        return min(
+            rows,
+            key=lambda r: (
+                -(r.penalized_score if r.penalized_score is not None else float("-inf")),
+                -r.score,
+                r.entry_id,
+            ),
+        )
     eligible = [row for i, row in enumerate(rows) if i == 0 or row.gap <= parsimony_k * row.gap_se]
     return min(
         eligible,

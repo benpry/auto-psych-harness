@@ -282,3 +282,23 @@ def test_status_and_report_default_the_selection_rule_for_runs_from_before_it_ex
     assert "(best rule)" in capsys.readouterr().out
     assert main(["report", "--run-dir", str(run_dir)]) == 0
     assert "Leader (best rule)" in capsys.readouterr().out
+
+
+def test_report_displays_penalized_score_when_configured(tmp_path, capsys):
+    raw = yaml.safe_load((TOY / "config.yaml").read_text())
+    raw["run_dir"] = str(tmp_path / "run")
+    raw["task"] = str(TOY / "task.py")
+    raw["rounds"] = 1
+    raw["slots"] = 1
+    raw["selection_rule"] = "penalized"
+    raw["complexity_penalty"] = {"ast_weight": 0.5, "param_weight": 5.0}
+    raw["agent"]["options"]["proposals"] = {k: str(TOY / v) for k, v in raw["agent"]["options"]["proposals"].items()}
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(raw))
+
+    assert main(["run", "--config", str(cfg_path)]) == 0
+    capsys.readouterr()
+    assert main(["report", "--config", str(cfg_path)]) == 0
+    out = capsys.readouterr().out
+    assert "penalized_score" in out
+    assert "Leader (penalized rule): `seed__bias`" in out

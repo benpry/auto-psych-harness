@@ -23,8 +23,10 @@ import yaml
 from auto_psych_harness.contracts import CONTRACTS, get_contract
 from auto_psych_harness.critic.scoring import validate_critic_params
 from auto_psych_harness.fitting import get_fitter
-from auto_psych_harness.ranking import SELECTION_RULES
+from auto_psych_harness.gates import ACCEPTANCE_POLICIES, AcceptanceConfig
+from auto_psych_harness.ranking import SELECTION_RULES, ComplexityPenaltyConfig
 from auto_psych_harness.records import SCHEMA_VERSION
+from auto_psych_harness.roles import Role, parse_roles
 
 LABELS = ("exploratory", "confirmatory")
 SPLIT_STRATEGIES = ("hash", "column", "values")
@@ -102,6 +104,9 @@ class RunConfig:
     contract_options: dict[str, Any] = field(default_factory=dict)
     selection_rule: str = "best"
     parsimony_k: float = 1.0
+    complexity_penalty: ComplexityPenaltyConfig = field(default_factory=ComplexityPenaltyConfig)
+    acceptance: AcceptanceConfig = field(default_factory=AcceptanceConfig)
+    roles: tuple[Role, ...] | None = None
     no_hand_set_numbers: bool = False
     fit_cache: bool = True
     parallel_slots: bool = True
@@ -125,9 +130,11 @@ class RunConfig:
         return record
 
 
-REQUIRED_KEYS = ("schema_version", "label", "run_dir", "task", "contract", "agent", "rounds", "slots")
+REQUIRED_KEYS = ("schema_version", "label", "run_dir", "task", "contract", "agent", "rounds")
 TOP_LEVEL_KEYS = {
     *REQUIRED_KEYS,
+    "slots",
+    "roles",
     "fitter",
     "split",
     "duplicate_tolerance",
@@ -139,6 +146,8 @@ TOP_LEVEL_KEYS = {
     "prices",
     "selection_rule",
     "parsimony_k",
+    "complexity_penalty",
+    "acceptance",
     "no_hand_set_numbers",
     "fit_cache",
     "parallel_slots",
@@ -288,6 +297,38 @@ def _critic(path: Path, raw: Any, contract: str) -> CriticConfig:
     return critic
 
 
+def _complexity_penalty(path: Path, raw: Any) -> ComplexityPenaltyConfig:
+    """Validate and parse the ``complexity_penalty`` mapping."""
+    if raw is None:
+        return ComplexityPenaltyConfig()
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: complexity_penalty must be a mapping")
+    keys = {"halstead_weight", "line_weight", "ast_weight", "param_weight"}
+    unknown = sorted(set(raw) - keys)
+    if unknown:
+        raise ValueError(f"{path}: unknown complexity_penalty keys {unknown}; known: {sorted(keys)}")
+    try:
+        return ComplexityPenaltyConfig(**raw)
+    except ValueError as exc:
+        raise ValueError(f"{path}: complexity_penalty: {exc}") from exc
+
+
+def _acceptance(path: Path, raw: Any) -> AcceptanceConfig:
+    """Validate and parse the ``acceptance`` mapping."""
+    if raw is None:
+        return AcceptanceConfig()
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: acceptance must be a mapping")
+    keys = {"policy", "max_gap_se", "min_improvement_se"}
+    unknown = sorted(set(raw) - keys)
+    if unknown:
+        raise ValueError(f"{path}: unknown acceptance keys {unknown}; known: {sorted(keys)}")
+    try:
+        return AcceptanceConfig(**raw)
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
 def _finite_number(path: Path, name: str, raw: Any, *, allow_zero: bool = False) -> float:
     kind = "non-negative" if allow_zero else "positive"
     if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
@@ -372,10 +413,27 @@ def load_config(path: Path) -> RunConfig:
         raise ValueError(f"{path}: agent.allow_api_billing must be a boolean")
     if agent_raw["backend"] == "stub":
         options["proposals"] = {k: root / v for k, v in (options.get("proposals") or {}).items()}
-    for key in ("rounds", "slots"):
-        val = raw.get(key)
-        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
-            raise ValueError(f"{path}: {key} must be a positive integer")
+    rounds_val = raw.get("rounds")
+    if isinstance(rounds_val, bool) or not isinstance(rounds_val, int) or rounds_val < 1:
+        raise ValueError(f"{path}: rounds must be a positive integer")
+    roles_raw = raw.get("roles")
+    roles: tuple[Role, ...] | None = None
+    if roles_raw is not None or "roles" in raw:
+        try:
+            roles = parse_roles(roles_raw)
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+    slots_raw = raw.get("slots")
+    if slots_raw is None:
+        if roles is None:
+            raise ValueError(f"{path}: missing required config keys ['slots']")
+        slots = len(roles)
+    else:
+        if isinstance(slots_raw, bool) or not isinstance(slots_raw, int) or slots_raw < 1:
+            raise ValueError(f"{path}: slots must be a positive integer")
+        if roles is not None and len(roles) != slots_raw:
+            raise ValueError(f"{path}: len(roles) ({len(roles)}) must match slots ({slots_raw})")
+        slots = slots_raw
     sandbox = raw.get("sandbox", True)
     if not isinstance(sandbox, bool):
         raise ValueError(f"{path}: sandbox must be a boolean")
@@ -395,6 +453,8 @@ def load_config(path: Path) -> RunConfig:
     if not isinstance(selection_rule, str) or selection_rule not in SELECTION_RULES:
         raise ValueError(f"{path}: selection_rule must be one of {SELECTION_RULES}; got {selection_rule!r}")
     parsimony_k = _finite_number(path, "parsimony_k", raw.get("parsimony_k", 1.0))
+    complexity_penalty = _complexity_penalty(path, raw.get("complexity_penalty"))
+    acceptance = _acceptance(path, raw.get("acceptance"))
     no_hand_set_numbers = raw.get("no_hand_set_numbers", False)
     if not isinstance(no_hand_set_numbers, bool):
         raise ValueError(f"{path}: no_hand_set_numbers must be a boolean")
@@ -412,8 +472,8 @@ def load_config(path: Path) -> RunConfig:
         contract_options=contract_options,
         fitter=fitter,
         agent=AgentConfig(**agent_raw, options=options),
-        rounds=raw["rounds"],
-        slots=raw["slots"],
+        rounds=rounds_val,
+        slots=slots,
         split=_split(path, raw.get("split")),
         duplicate_tolerance=duplicate_tolerance,
         model_timeout_s=model_timeout_s,
@@ -424,6 +484,9 @@ def load_config(path: Path) -> RunConfig:
         prices=prices,
         selection_rule=selection_rule,
         parsimony_k=parsimony_k,
+        complexity_penalty=complexity_penalty,
+        acceptance=acceptance,
+        roles=roles,
         no_hand_set_numbers=no_hand_set_numbers,
         fit_cache=fit_cache,
         parallel_slots=parallel_slots,

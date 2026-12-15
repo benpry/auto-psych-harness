@@ -8,7 +8,13 @@ import pytest
 from auto_psych_harness.complexity import CodeComplexity
 from auto_psych_harness.fitting import FitResult
 from auto_psych_harness.prompts import zoo_table
-from auto_psych_harness.ranking import RankRow, rank, select_winner
+from auto_psych_harness.ranking import (
+    SELECTION_RULES,
+    ComplexityPenaltyConfig,
+    RankRow,
+    rank,
+    select_winner,
+)
 
 GROUPS = np.array(["g1", "g1", "g2", "g2", "g3", "g3"], dtype=object)
 
@@ -133,3 +139,87 @@ def test_zoo_table_surfaces_ast_nodes():
     assert "ast_nodes" in table
     assert "| 47 |" in table
     assert "| - |" in table
+
+
+def test_complexity_penalty_config_validation():
+    assert "penalized" in SELECTION_RULES
+    default = ComplexityPenaltyConfig()
+    assert (default.halstead_weight, default.line_weight, default.ast_weight, default.param_weight) == (
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    )
+    for field in ("halstead_weight", "line_weight", "ast_weight", "param_weight"):
+        for bad in (-0.1, float("nan"), float("inf"), True):
+            with pytest.raises(ValueError, match=field):
+                ComplexityPenaltyConfig(**{field: bad})
+
+
+def test_rank_with_complexity_penalty_computes_penalized_score_and_preserves_raw_score():
+    fits = {
+        "complex": _fit([-0.1, -0.1, -0.1, -0.1, -0.1, -0.1], {"a": 1.0, "b": 2.0, "c": 3.0}),
+        "simple": _fit([-0.2, -0.2, -0.2, -0.2, -0.2, -0.2], {"a": 1.0}),
+    }
+    complexities = {
+        "complex": CodeComplexity(
+            active_lines=20, ast_nodes=100, halstead_volume=200.0, zlib_bytes=80, n_params=3, hand_set_numbers=[]
+        ),
+        "simple": CodeComplexity(
+            active_lines=4, ast_nodes=20, halstead_volume=30.0, zlib_bytes=30, n_params=1, hand_set_numbers=[]
+        ),
+    }
+    penalty = ComplexityPenaltyConfig(
+        halstead_weight=0.01, line_weight=0.1, ast_weight=0.02, param_weight=0.5
+    )
+    rows = rank(fits, complexities=complexities, penalty=penalty)
+    # Raw score order is still highest raw score first.
+    assert [r.entry_id for r in rows] == ["complex", "simple"]
+    assert rows[0].score == pytest.approx(-0.6)
+    assert rows[1].score == pytest.approx(-1.2)
+    # complex: -0.6 - (0.01*200 + 0.1*20 + 0.02*100 + 0.5*3) = -0.6 - (2 + 2 + 2 + 1.5) = -8.1
+    assert rows[0].penalized_score == pytest.approx(-8.1)
+    # simple: -1.2 - (0.01*30 + 0.1*4 + 0.02*20 + 0.5*1) = -1.2 - (0.3 + 0.4 + 0.4 + 0.5) = -2.8
+    assert rows[1].penalized_score == pytest.approx(-2.8)
+    assert rows[0].to_record()["penalized_score"] == pytest.approx(-8.1)
+
+    winner = select_winner(rows, rule="penalized")
+    assert winner.entry_id == "simple"
+
+
+def test_rank_penalized_score_handles_unknown_complexity():
+    fits = {
+        "known": _fit([-0.5] * 6, {"a": 1.0}),
+        "unknown_cx": _fit([-0.1] * 6, {"a": 1.0, "b": 2.0}),
+    }
+    complexities = {"known": _cx(20, 1)}
+
+    # With code weights > 0, missing complexity keeps penalized_score=None and ranks last under penalized selection.
+    code_pen = ComplexityPenaltyConfig(ast_weight=0.01)
+    rows = rank(fits, complexities=complexities, penalty=code_pen)
+    by_id = {r.entry_id: r for r in rows}
+    assert by_id["unknown_cx"].penalized_score is None
+    assert "penalized_score" not in by_id["unknown_cx"].to_record()
+    assert by_id["known"].penalized_score == pytest.approx(-3.0 - 0.2)
+    assert select_winner(rows, rule="penalized").entry_id == "known"
+
+    # With only param_weight > 0, missing CodeComplexity still allows computing penalized_score via n_params.
+    param_only = ComplexityPenaltyConfig(param_weight=1.0)
+    rows_param = rank(fits, complexities=complexities, penalty=param_only)
+    by_id_param = {r.entry_id: r for r in rows_param}
+    assert by_id_param["unknown_cx"].penalized_score == pytest.approx(-0.6 - 2.0)
+    assert select_winner(rows_param, rule="penalized").entry_id == "unknown_cx"
+
+
+def test_select_winner_penalized_tie_breaks_by_raw_score_then_entry_id():
+    rows = [
+        RankRow("z_high_raw", score=-1.0, gap=0.0, gap_se=0.0, n_params=2, penalized_score=-5.0),
+        RankRow("a_low_raw", score=-2.0, gap=1.0, gap_se=0.5, n_params=1, penalized_score=-5.0),
+    ]
+    assert select_winner(rows, rule="penalized").entry_id == "z_high_raw"
+
+    tied_both = [
+        RankRow("z_model", score=-1.0, gap=0.0, gap_se=0.0, n_params=1, penalized_score=-5.0),
+        RankRow("a_model", score=-1.0, gap=0.0, gap_se=0.0, n_params=1, penalized_score=-5.0),
+    ]
+    assert select_winner(tied_both, rule="penalized").entry_id == "a_model"

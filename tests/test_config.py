@@ -546,3 +546,144 @@ def test_a_refbank_embeddings_config_preserves_its_config_hash(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(raw))
     assert load_config(path).config_hash == "7bfffdcc84d36b21e490232d72b539d1e8002a6e91cea6d295243ec62934d498"
+
+
+def test_complexity_penalty_config_defaults_and_overrides(tmp_path):
+    default_cfg = load_config(write(tmp_path))
+    assert (
+        default_cfg.complexity_penalty.halstead_weight,
+        default_cfg.complexity_penalty.line_weight,
+        default_cfg.complexity_penalty.ast_weight,
+        default_cfg.complexity_penalty.param_weight,
+    ) == (0.0, 0.0, 0.0, 0.0)
+
+    custom = load_config(
+        write(
+            tmp_path,
+            selection_rule="penalized",
+            complexity_penalty={"halstead_weight": 0.01, "line_weight": 0.1, "ast_weight": 0.02, "param_weight": 1},
+        )
+    )
+    assert custom.selection_rule == "penalized"
+    assert custom.complexity_penalty.halstead_weight == 0.01
+    assert custom.complexity_penalty.line_weight == 0.1
+    assert custom.complexity_penalty.ast_weight == 0.02
+    assert custom.complexity_penalty.param_weight == 1.0
+    assert custom.to_record()["complexity_penalty"] == {
+        "halstead_weight": 0.01,
+        "line_weight": 0.1,
+        "ast_weight": 0.02,
+        "param_weight": 1.0,
+    }
+
+
+@pytest.mark.parametrize(
+    "cp_cfg, match",
+    [
+        ("bad", "complexity_penalty"),
+        ([], "complexity_penalty"),
+        ({"unknown_weight": 1.0}, "complexity_penalty"),
+        ({"ast_weight": -0.1}, "ast_weight"),
+        ({"line_weight": float("nan")}, "line_weight"),
+        ({"halstead_weight": float("inf")}, "halstead_weight"),
+        ({"param_weight": True}, "param_weight"),
+        ({"param_weight": "1.0"}, "param_weight"),
+    ],
+)
+def test_invalid_complexity_penalty_configs_are_refused(tmp_path, cp_cfg, match):
+    with pytest.raises(ValueError, match=match):
+        load_config(write(tmp_path, complexity_penalty=cp_cfg))
+
+
+def test_roles_config_omits_slots_or_matches_slots_and_preserves_hash(tmp_path):
+    base_cfg = load_config(write(tmp_path))
+    assert base_cfg.roles is None
+
+    # Omitting slots when roles is provided defaults slots = len(roles) without mutating raw before hashing.
+    raw = {k: v for k, v in BASE.items() if k != "slots"}
+    raw["roles"] = ["explore", "simplify"]
+    p = tmp_path / "roles_only.yaml"
+    p.write_text(yaml.safe_dump(raw))
+    cfg = load_config(p)
+    assert cfg.slots == 2
+    assert [r.name for r in cfg.roles] == ["explore", "simplify"]
+    # Explicit matching slots differs in raw YAML, so hashes differ (raw was not mutated to add slots).
+    raw_with_slots = {**raw, "slots": 2}
+    p2 = tmp_path / "roles_and_slots.yaml"
+    p2.write_text(yaml.safe_dump(raw_with_slots))
+    cfg2 = load_config(p2)
+    assert cfg2.slots == 2
+    assert cfg.config_hash != cfg2.config_hash
+
+    custom_cfg = load_config(
+        write(
+            tmp_path,
+            slots=2,
+            roles=[
+                "explore",
+                {"name": "alt", "prompt": "Improve $target.", "target": "other"},
+            ],
+        )
+    )
+    assert custom_cfg.roles[1].target_policy == "other"
+    assert custom_cfg.to_record()["roles"][1]["prompt_template"] == "Improve $target."
+
+
+@pytest.mark.parametrize(
+    "changes, match",
+    [
+        ({"roles": []}, "roles"),
+        ({"roles": "explore"}, "roles"),
+        ({"roles": ["unknown"]}, "unknown"),
+        ({"roles": ["explore", "simplify"], "slots": 3}, "slots"),
+        ({"roles": [{"name": "x"}]}, "prompt"),
+        ({"roles": [{"name": "x", "prompt": "p", "target": "bogus"}]}, "target"),
+    ],
+)
+def test_invalid_roles_configs_are_refused(tmp_path, changes, match):
+    with pytest.raises(ValueError, match=match):
+        load_config(write(tmp_path, **changes))
+
+
+def test_acceptance_config_defaults_and_overrides(tmp_path):
+    default_cfg = load_config(write(tmp_path))
+    assert default_cfg.acceptance.policy == "all_valid"
+    assert default_cfg.acceptance.max_gap_se == 2.0
+    assert default_cfg.acceptance.min_improvement_se == 1.0
+
+    custom = load_config(
+        write(
+            tmp_path,
+            acceptance={"policy": "beats_incumbent_or_simpler", "max_gap_se": 1.5, "min_improvement_se": 0.5},
+        )
+    )
+    assert custom.acceptance.policy == "beats_incumbent_or_simpler"
+    assert custom.acceptance.max_gap_se == 1.5
+    assert custom.acceptance.min_improvement_se == 0.5
+    assert custom.to_record()["acceptance"] == {
+        "policy": "beats_incumbent_or_simpler",
+        "max_gap_se": 1.5,
+        "min_improvement_se": 0.5,
+    }
+    assert custom.config_hash != default_cfg.config_hash
+
+
+@pytest.mark.parametrize(
+    "acc_cfg, match",
+    [
+        ("all_valid", "acceptance"),
+        ([], "acceptance"),
+        ({"policy": "aic"}, "policy"),
+        ({"policy": 123}, "policy"),
+        ({"unknown": 1}, "unknown"),
+        ({"max_gap_se": -0.1}, "max_gap_se"),
+        ({"max_gap_se": float("nan")}, "max_gap_se"),
+        ({"max_gap_se": True}, "max_gap_se"),
+        ({"min_improvement_se": -1.0}, "min_improvement_se"),
+        ({"min_improvement_se": float("inf")}, "min_improvement_se"),
+        ({"min_improvement_se": False}, "min_improvement_se"),
+    ],
+)
+def test_invalid_acceptance_configs_are_refused(tmp_path, acc_cfg, match):
+    with pytest.raises(ValueError, match=match):
+        load_config(write(tmp_path, acceptance=acc_cfg))

@@ -19,16 +19,23 @@ from typing import Sequence
 
 from auto_psych_harness.critic.evaluator import CriticReport
 from auto_psych_harness.ranking import RankRow
+from auto_psych_harness.roles import Role
 
 
 def _template(name: str) -> str:
     return files("auto_psych_harness.prompts").joinpath(name).read_text(encoding="utf-8")
 
 
-def role_brief(role: str, **values: str) -> str:
-    """The ``roles.md`` section for ``role``, with its placeholders filled."""
+def role_brief(role: str | Role, **values: str) -> str:
+    """The brief for ``role``, from ``Role.prompt_template`` if set or ``roles.md``."""
+    if isinstance(role, Role):
+        if role.prompt_template is not None:
+            return Template(role.prompt_template.strip()).safe_substitute(values).strip()
+        role_name = role.name
+    else:
+        role_name = role
     sections = dict(re.findall(r"^## (\w+)\n(.*?)(?=^## |\Z)", _template("roles.md"), flags=re.S | re.M))
-    return Template(sections[role].strip()).substitute(values).strip()
+    return Template(sections[role_name].strip()).substitute(values).strip()
 
 
 def first_line(text: str) -> str:
