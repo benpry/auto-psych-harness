@@ -146,10 +146,12 @@ def _write_replicates_npz(path: Path, incumbent: str, responses: np.ndarray) -> 
 def _read_replicates_npz(path: Path) -> np.ndarray:
     """Read critic replicates written by :func:`_write_replicates_npz`."""
     with np.load(path, allow_pickle=False) as data:
-        if "schema_version" in data and int(data["schema_version"]) != SCHEMA_VERSION:
+        if "schema_version" not in data:
+            raise ValueError(f"{path}: expected replicates.npz with schema_version {SCHEMA_VERSION}, got none")
+        version_found = int(data["schema_version"])
+        if version_found != SCHEMA_VERSION:
             raise ValueError(
-                f"{path}: expected replicates.npz with schema_version {SCHEMA_VERSION}, "
-                f"got {int(data['schema_version'])!r}"
+                f"{path}: expected replicates.npz with schema_version {SCHEMA_VERSION}, got {version_found!r}"
             )
         return np.asarray(data["responses"])
 

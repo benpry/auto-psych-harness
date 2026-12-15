@@ -444,7 +444,7 @@ no_hand_set_numbers: false  # reject agents' models with hand-set float literals
 fit_cache: true             # reuse a trusted fit of the same bytes, data, split, options, seed and task code (fit_cache/)
 parallel_slots: true        # a round's slots run concurrently on a start-of-round snapshot; admission stays in slot order
 critic:                     # optional; absent means off, so existing configs keep their config_hash
-  enabled: false            # the critic stage before each round's slots (predictive contract only)
+  enabled: false            # the critic stage before each round's slots (predictive and torch_distribution contracts)
   n_replicates: 200         # datasets simulated from the incumbent (2 / (n + 1) must be < 0.05)
   n_bootstrap: 200          # (>= 2) whole-group bootstrap resamples of the visible data
   top_misfits: 5            # (>= 1) how many misfits go into the proposer prompts

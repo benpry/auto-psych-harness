@@ -319,6 +319,23 @@ def test_critic_prompt_documents_vector_column_handling():
     assert "$" not in text
 
 
+def test_read_replicates_npz_requires_matching_schema_version(tmp_path):
+    missing = tmp_path / "missing.npz"
+    np.savez_compressed(missing, responses=np.zeros((2, 3, 4), dtype=np.float64))
+    with pytest.raises(ValueError, match="schema_version"):
+        loop._read_replicates_npz(missing)
+
+    wrong = tmp_path / "wrong.npz"
+    np.savez_compressed(wrong, schema_version=np.int64(999), responses=np.zeros((2, 3, 4), dtype=np.float64))
+    with pytest.raises(ValueError, match="schema_version"):
+        loop._read_replicates_npz(wrong)
+
+    good = tmp_path / "good.npz"
+    arr = np.ones((2, 3, 4), dtype=np.float64)
+    loop._write_replicates_npz(good, "seed__x", arr)
+    np.testing.assert_array_equal(loop._read_replicates_npz(good), arr)
+
+
 @pytest.mark.slow
 def test_end_to_end_sandboxed_critic_on_speaker_fixture_with_replicates_npz_and_resume(tmp_path, monkeypatch):
     refbank = here("examples/refbank")
@@ -603,7 +620,7 @@ def test_speaker_critic_heldout_and_lockbox_sentinels_never_leak(tmp_path):
         if tid in hidden_tids:
             embs[i] = 987654.321
         elif tid in lockbox_tids:
-            embs[i] = -987654.321
+            embs[i] = -765432.123
     sd.write_cache(sd.cache_path(data, "utterances", "synthetic-bow16"),
                    keys=utt["keys"], embeddings=embs, model="synthetic-bow16", texts=utt["texts"])
 
@@ -671,4 +688,4 @@ TASK = SentinelSpeakerTask(Path({str(data)!r}), utterance_model="synthetic-bow16
         if f.is_file() and f.suffix != ".npz":
             text = f.read_bytes().decode("utf-8", errors="ignore")
             assert "HELDOUT-TAG-9941" not in text, f
-            assert not re.search(r"(?<![.\d])987654", text), f
+            assert not re.search(r"(?<![.\d])(?:987654|765432)", text), f
