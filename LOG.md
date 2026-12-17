@@ -950,3 +950,40 @@ From the first RefBank speaker run on Della (768-D responses), and the fix on th
   draws of a reply together; a check at one draw is looser for S > 1, so it may pass a model the
   worker rejects. A peek at a refused reply's first bytes tells a malformed spec from values
   over the byte cap without reading the rest.
+
+## 2026-12-17: critic failures reported as ok (branch critic-failures)
+
+From the second RefBank speaker run on Della (`speaker_sonnet_v2`, 768-D): every statistic of
+all three critic rounds errored, yet `critic.json` said `ok` and `run.log` said
+`critic ok stats=8 significant=0`. Proposers got no misfit section (`misfit_summary` returns `""`
+when nothing computed), so they were not misled, but the failure was invisible.
+
+- **A critic with no computed statistic is a failure, not a clean bill of health.** The stage is
+  now `failed` (report kept, first error in the reason) when no statistic was written or every one
+  errored; `run.log` counts `computed=` and `failed=`; `status` and `report` show each critic
+  round. The next critic's `previous_results.json` is the latest scored report even if it failed,
+  so it sees the errors.
+- **Tell agents to read tables the way the harness passes them.** The prompt said
+  `pd.read_json(path, lines=True)`, which turns digit strings into integers (`game_id` "1000" ->
+  1000). The round-2 and round-3 critics subsampled with `game_id % 10 == 0`, which worked in
+  their workspace and raised `TypeError: not all arguments converted during string formatting`
+  on the string ids the harness passes. The prompt now loads tables with `load_table` (below).
+- **2 s per statistic is too tight for 768-D responses.** Each statistic runs on n_bootstrap +
+  n_replicates + 1 = 401 tables, so 2 s is ~5 ms per table. The round-1 statistics (a Python loop
+  over trials, ~15-20 ms per table) timed out; the critic knew it ("about 20 ms per table across
+  roughly 400 tables is over the budget") and submitted anyway. The fixes it then made for speed
+  (first 8 embedding dimensions, 1 game in 10) are what triggered the `% 10` bug. The limit is now
+  `critic.per_stat_timeout_s` (default 2.0), and the prompt states the per-table budget.
+- **Don't make a timing check read gigabytes.** The old timing command read all 200 replicate
+  JSONL files (13 GB for RefBank); critics timed on 30 instead. It now times the visible table
+  n_bootstrap + 1 times and one replicate n_replicates times.
+- **Give the critic the harness's tables, not a JSON approximation of them.** JSON loses
+  dtypes (digit strings become integers under pandas' default) and arrays (they come back as
+  lists). `np.stack` of 6,293 x 768 lists takes ~60 ms per table on a Mac (0.15-0.23 s on
+  Della) but ~2.4 ms for the arrays the harness passes, so critics timed vector statistics ~25x
+  too slow and cut them down. The workspace now has `load_table.py` (a standalone copy of
+  `critic/load_table.py`) and `data/schema.json` (each table kind's column dtypes and array
+  dtypes); the prompt loads every table with it, and a test checks that the prompt's own load
+  calls reproduce the harness's tables value by value and type by type.
+- **Open:** the critic has no repair call within a round; each statistic worker is sent the
+  pickled visible table, replicates and bootstrap indices (~8 GB for RefBank at 200 replicates).

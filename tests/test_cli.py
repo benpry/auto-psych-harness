@@ -409,3 +409,39 @@ def test_print_run_summary_displays_roles_acceptance_and_complexity_penalty(tmp_
     assert "acceptance:" not in none_out
     assert "penalty:" not in none_out
     assert "critic:    disabled" in none_out
+
+
+def test_status_and_report_show_each_critic_round_and_a_critic_whose_statistics_all_failed(tmp_path, capsys):
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "stat_boom.py").write_text("DESCRIPTION = 'd'\ndef test_statistic(df):\n    return 1 / 0\n")
+    raw = yaml.safe_load((TOY / "config_critic.yaml").read_text())
+    raw["run_dir"] = str(tmp_path / "run")
+    raw["task"] = str(TOY / "task.py")
+    proposals = {k: str(TOY / v) for k, v in raw["agent"]["options"]["proposals"].items()}
+    proposals["round_002/critic"] = proposals["round_001/critic"]
+    proposals["round_001/critic"] = str(broken)
+    raw["agent"]["options"]["proposals"] = proposals
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(raw))
+    assert main(["run", "--config", str(cfg_path)]) == 0
+    capsys.readouterr()
+
+    assert main(["status", "--config", str(cfg_path)]) == 0
+    assert "critic: 1 ok, 1 failed (round 001)" in capsys.readouterr().out
+    assert main(["report", "--config", str(cfg_path)]) == 0
+    out = capsys.readouterr().out
+    section = out[out.index("## Critic"):]
+    assert ("- Round 001 (`seed__bias`): failed: none of the critic's 1 statistics could be computed; "
+            "stat_boom: ZeroDivisionError") in section
+    assert "- Round 002 (`round_001__slot_0`): ok: 2 of 2 statistics computed, " in section
+
+
+def test_status_and_report_say_nothing_of_a_critic_that_was_off(tmp_path, capsys):
+    config = toy_config(tmp_path)
+    assert main(["run", "--config", str(config)]) == 0
+    capsys.readouterr()
+    assert main(["status", "--config", str(config)]) == 0
+    assert "critic" not in capsys.readouterr().out
+    assert main(["report", "--config", str(config)]) == 0
+    assert "## Critic" not in capsys.readouterr().out

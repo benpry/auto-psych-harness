@@ -483,6 +483,40 @@ class TestPrepareCriticWorkspace:
         restored = CriticReport.from_record(loaded)
         assert restored == prev_report
 
+    def test_the_staged_loader_gives_the_tables_statistics_are_scored_on(self, tmp_path, monkeypatch):
+        """A real critic read ``game_id`` "1000" as int64 and embeddings as lists; the harness
+        scored its statistics on string ids and NumPy arrays, so ``%`` raised in every statistic
+        and its timings (stacking lists) were ~25x too slow."""
+        import importlib.util
+
+        from auto_psych_harness.critic.ppc import critic_frames
+
+        class Task:
+            response_column = "y"
+
+        rows = pd.DataFrame({
+            "game_id": ["1000", "1000", "1010"], "rep_num": [1, 2, 1], "rt": [0.5, np.nan, 1.25],
+            "modified": [3, 4, 5], "option_set": [["A", "B"], ["B", "A"], ["A", "C"]],
+            "y": [np.array([0.5, 1.0]), np.array([0.25, 0.0]), np.array([1.0, 1.0])],
+        })
+        human, frames = critic_frames(Task(), rows, np.arange(12, dtype=float).reshape(2, 3, 2))
+        prepare_critic_workspace(tmp_path, visible_df=human, replicate_dfs=frames)
+        spec = importlib.util.spec_from_file_location("staged_load_table", tmp_path / "load_table.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        monkeypatch.chdir(tmp_path)   # relative paths, as the agent uses them
+        for path, expected in (("data/visible.jsonl", human), ("data/replicates/rep_0001.jsonl", frames[1])):
+            loaded = module.load_table(path)
+            assert list(loaded.columns) == list(expected.columns)
+            for column in expected.columns:
+                assert loaded[column].dtype == expected[column].dtype, (path, column)
+                for got, want in zip(loaded[column], expected[column], strict=True):
+                    assert type(got) is type(want), (path, column)
+                    if isinstance(want, np.ndarray):
+                        assert got.dtype == want.dtype and np.array_equal(got, want)
+                    elif not (isinstance(want, float) and math.isnan(want)):
+                        assert got == want, (path, column)
+
 
 class TestCriticPrompt:
     def test_critic_prompt_exists_and_documents_contract(self):
@@ -778,9 +812,44 @@ class TestCriticPrompts:
         from auto_psych_harness.prompts import critic_prompt
 
         text = critic_prompt(task_description="TASK TEXT", incumbent_summary="INCUMBENT TEXT",
-                             group_column="stimulus", max_stats=12, per_stat_timeout_s=2.0, n_bootstrap=37)
+                             group_column="stimulus", max_stats=12, per_stat_timeout_s=2.0, n_bootstrap=37,
+                             n_replicates=62)
         assert "TASK TEXT" in text and "INCUMBENT TEXT" in text and "stimulus" in text
         assert "$" not in text
+
+    def test_every_table_load_in_the_critic_prompt_gives_the_tables_statistics_are_scored_on(
+            self, tmp_path, monkeypatch):
+        """The prompt's own load commands, run in a staged workspace, give the harness's tables
+        (string ids stay strings, arrays stay arrays), and never read JSON with plain pandas:
+        its default turned a real critic's ``game_id`` "1000" into 1000."""
+        import re
+
+        from auto_psych_harness.critic.ppc import critic_frames
+        from auto_psych_harness.prompts import critic_prompt
+
+        class Task:
+            response_column = "y"
+
+        rows = pd.DataFrame({"game_id": ["1000", "1000", "1010"], "rep_num": [1, 2, 1],
+                             "y": [np.array([0.5, 1.0]), np.array([0.25, 0.0]), np.array([1.0, 1.0])]})
+        human, frames = critic_frames(Task(), rows, np.zeros((2, 3, 2)))
+        prepare_critic_workspace(tmp_path, visible_df=human, replicate_dfs=frames)
+        text = critic_prompt(task_description="T", incumbent_summary="I", group_column="game_id", max_stats=12,
+                             per_stat_timeout_s=2.0, n_bootstrap=37,
+                             n_replicates=62)
+        assert "read_json" not in text
+        calls = re.findall(r"load_table\(([^()]*)\)", text)
+        assert len(calls) >= 2 and "from load_table import load_table" in text
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.syspath_prepend(str(tmp_path))
+        from load_table import load_table
+
+        for args in calls:
+            # eval of the harness's own prompt text (no outside input), as the agent would run it
+            loaded = eval(f"load_table({args})", {"load_table": load_table, "glob": __import__("glob")})  # noqa: S307
+            expected = frames[0] if "replicates" in args else human
+            assert [type(v) for v in loaded["game_id"]] == [type(v) for v in expected["game_id"]], args
+            assert all(isinstance(v, np.ndarray) for v in loaded["y"]), args
 
     def test_the_critic_prompt_says_no_misfit_is_a_result_to_write_early_and_how_to_time_a_statistic(self):
         """The first real critic call explored for ~70 tool calls before writing anything, on an
@@ -788,9 +857,14 @@ class TestCriticPrompts:
         from auto_psych_harness.prompts import critic_prompt
 
         text = critic_prompt(task_description="T", incumbent_summary="I", group_column="g", max_stats=12,
-                             per_stat_timeout_s=2.0, n_bootstrap=37)
+                             per_stat_timeout_s=2.0, n_bootstrap=37,
+                             n_replicates=62)
         assert "no substantial misfit is a valid" in text
         assert "first `stat_*.py` early" in text
-        # A command that times a statistic on as many tables as the harness scores it on.
-        assert "time.perf_counter()" in text and "[human] * (37 + 1)" in text
-        assert "data/replicates/rep_*.jsonl" in text and "test_statistic(" in text
+        # A command that times a statistic on as many tables as the harness scores it on, copied
+        # as the harness copies them: the visible table stands in for the bootstraps and one
+        # replicate for all (reading 200 replicate files of 768-D embeddings took a real critic
+        # many minutes).
+        assert "time.perf_counter()" in text and "[human] * (37 + 1) + [rep] * 62" in text
+        assert "test_statistic(t.copy(deep=True))" in text
+        assert "about 20 ms per table" in text   # 2 s over 100 tables

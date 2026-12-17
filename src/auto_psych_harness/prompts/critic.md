@@ -22,10 +22,16 @@ $incumbent_summary
 
 ## Your workspace
 
-- `data/visible.jsonl`: visible human trials, one JSON object per line
-  (`pandas.read_json("data/visible.jsonl", lines=True)`).
+- `data/visible.jsonl`: visible human trials, one JSON object per line.
 - `data/replicates/rep_*.jsonl`: simulated replicate datasets from the incumbent model with the
   exact same columns as `data/visible.jsonl`.
+- `load_table.py`: load every table with it (`from load_table import load_table`, then
+  `load_table("data/visible.jsonl")` or `load_table("data/replicates/rep_0000.jsonl")`). It gives
+  the exact table your statistics are scored on: the same dtypes (an id such as `"1000"` stays a
+  string) and NumPy arrays wherever the harness passes arrays (such as vector-valued responses).
+  Plain JSON reading differs (pandas turns digit strings into integers, and arrays come back as
+  lists), so a statistic tried on it can fail or run at a different speed when scored. Do not
+  import `load_table` in a `stat_*.py`: each statistic runs on its own.
 - `previous_results.json` (if present): the previous round's evaluated critic report.
 - Any carried-over `stat_*.py` files from the previous round: you may keep, revise, or delete them.
 
@@ -44,7 +50,8 @@ Rules for every `stat_*.py`:
 
 - Must be a regular file (never a symlink) and self-contained.
 - Must be fast: the harness enforces a per-statistic time limit (`$per_stat_timeout_s` s across the
-  human table, all replicates, and all $n_bootstrap human bootstrap resamples).
+  human table, all $n_replicates replicates, and all $n_bootstrap human bootstrap resamples),
+  about $ms_per_table ms per table.
 - Must not mutate `df` in place, perform network or filesystem I/O, or depend on random state.
 - Must handle bootstrap resamples where some groups appear multiple times or are absent (never
   crash on missing categories or empty subsets).
@@ -56,15 +63,18 @@ Rules for every `stat_*.py`:
   discrepancy.
 - Write a first `stat_*.py` early, after a brief look at the data, then compare, revise, and add.
 - Before you finish, time each statistic on as many tables as the harness scores it on (the
-  visible table stands in for the bootstrap resamples), replacing `stat_NAME`:
+  visible table stands in for the bootstrap resamples, and one replicate for all of them),
+  replacing `stat_NAME`:
 
   ```sh
   python -c "
-  import glob, time, pandas as pd, stat_NAME as s
-  human = pd.read_json('data/visible.jsonl', lines=True)
-  tables = [human] * ($n_bootstrap + 1) + [pd.read_json(p, lines=True) for p in glob.glob('data/replicates/rep_*.jsonl')]
+  import time, stat_NAME as s
+  from load_table import load_table
+  human = load_table('data/visible.jsonl')
+  rep = load_table('data/replicates/rep_0000.jsonl')
+  tables = [human] * ($n_bootstrap + 1) + [rep] * $n_replicates
   start = time.perf_counter()
-  for t in tables: s.test_statistic(t)
+  for t in tables: s.test_statistic(t.copy(deep=True))
   print(f'{time.perf_counter() - start:.2f} s')"
   ```
 

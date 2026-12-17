@@ -488,6 +488,8 @@ critic:                     # optional; absent means off, so existing configs ke
   n_replicates: 200         # datasets simulated from the incumbent (2 / (n + 1) must be < 0.05)
   n_bootstrap: 200          # (>= 2) whole-group bootstrap resamples of the visible data
   top_misfits: 5            # (>= 1) how many misfits go into the proposer prompts
+  per_stat_timeout_s: 2.0   # (> 0) seconds each statistic gets for all its tables; raise it for large
+                            # responses (768-D embeddings: stacking one table's column takes ~0.2 s)
 ```
 
 `config_hash` hashes the parsed YAML before paths resolve. **Slot roles (`roles.py`):** when
@@ -516,9 +518,11 @@ rotation by round.
   seeding_complete.json
   rounds/round_002/
     critic/                 with critic.enabled: prompt.md, agent.json, replicates.json or
-                            replicates.npz (harness only), workspace/ (stat_*.py,
-                            data/visible.jsonl, data/replicates/, previous_results.json),
-                            critiques.md, critic.json (ok | failed | unfinished; the report),
+                            replicates.npz (harness only), workspace/ (stat_*.py, load_table.py,
+                            data/visible.jsonl, data/replicates/, data/schema.json,
+                            previous_results.json),
+                            critiques.md, critic.json (ok | failed | unfinished; the report
+                            once scored, also when failed because no statistic was computed),
                             and replicating.json / evaluating.json markers while code runs
     slot_1/prompt.md        the full prompt
     slot_1/agent.json       AgentOutcome (boundary: the agent is not rerun)
@@ -687,9 +691,17 @@ by hidden log-likelihood) and **uses the visible data only**:
    `response_derived_columns`, which a replicate cannot keep consistent), the statistics and
    report of the latest earlier round whose critique was scored, and nothing else; its prompt
    (`prompts/critic.md`) gives the task, the incumbent's id, hypothesis and visible-fit
-   parameters, says that finding no misfit is a valid result and to write a statistic early, and
-   gives a command that times a statistic on the visible table `n_bootstrap + 1` times plus every
-   replicate. It writes `stat_*.py`. The stub backend maps the call id to a directory of
+   parameters, says that finding no misfit is a valid result and to write a statistic early,
+   states the time limit per table (`per_stat_timeout_s / (n_bootstrap + n_replicates + 1)`), and
+   gives a command that times a statistic, copied as the harness copies it, on the visible table
+   `n_bootstrap + 1` times and one replicate `n_replicates` times (reading every replicate file of
+   a 768-D task took a real critic many minutes). It tells the agent to load every table with the
+   workspace's `load_table.py` (a standalone copy of `critic/load_table.py`), which reads the JSON
+   and restores what `data/schema.json` records of the harness's tables: column dtypes and NumPy
+   array values (per table kind, visible or replicate). Plain JSON reading differs: pandas turned
+   RefBank's `game_id` "1000" into an integer, a real critic's `game_id % 10` then failed in every
+   statistic when scored, and its timings stacked lists (~25x slower than the arrays the harness
+   passes). It writes `stat_*.py`. The stub backend maps the call id to a directory of
    statistics.
 3. **Scoring.** `evaluate_statistics` (below) scores each statistic on the visible rows, the
    replicates and `n_bootstrap` whole-group bootstraps of the visible rows (BH at 0.05). Workers
@@ -698,10 +710,17 @@ by hidden log-likelihood) and **uses the visible data only**:
    direction, human value, model mean ± SD, gap and q (`prompts.misfit_summary`), follow the
    hypotheses tried in every proposer and repair prompt of the round.
 
-`critic.json` ends the stage: `ok` with the report, `failed` (the incumbent failed or predicted
-invalid values on the visible trials, the critic wrote more than `MAX_STATS` statistics, a
-statistic file is unreadable, or the agent removed its workspace), or `unfinished`. A failed or
-unfinished critique adds nothing to the prompts and the round goes on. **Resume:** a call whose
+`critic.json` ends the stage: `ok` with the report (at least one statistic computed), `failed`
+(the incumbent failed or predicted invalid values on the visible trials, the critic wrote more
+than `MAX_STATS` statistics, a statistic file is unreadable, the agent removed its workspace, or
+it was scored but no statistic could be computed: none written, or every one errored, which keeps
+the report and names the first error), or `unfinished`. A failed or unfinished critique adds
+nothing to the prompts (proposers are never told "no misfits" by a critic whose statistics all
+failed) and the round goes on. `run.log` records `critic ok stats=N computed=C failed=F
+significant=S` or `critic failed reason=...`; `status` counts the stages by outcome and names the
+rounds that were not ok, and `report` gives each round's outcome. The next critic's
+`previous_results.json` is the latest scored report, including a failed one, so it sees the
+errors; errored statistics are never carried over. The critic has no repair call within a round. **Resume:** a call whose
 `agent.json` exists is not made again (its cost is charged once). The replicate job and the scoring each run model or critic
 code under an attempt marker (`replicating.json`, `evaluating.json`): interrupted once, the step
 runs again; after `MAX_ATTEMPTS` (2) the critic is given up for that round and recorded as
@@ -723,7 +742,7 @@ incumbent replicates without ever importing statistic code in the harness proces
   worker starts its own process group, unpickles the visible data, replicates and bootstrap index
   arrays, and sends `ready` before importing the statistic file. Failures before `ready` raise
   `InfrastructureError`; after `ready`, each statistic has a fresh `per_stat_timeout_s` deadline
-  (default 2.0 s) and strict byte-capped JSON reply (never unpickled). Timeouts (killed by process
+  (`critic.per_stat_timeout_s`, default 2.0 s) and strict byte-capped JSON reply (never unpickled). Timeouts (killed by process
   group), crashes, exceptions, and sandbox denials are isolated in `StatisticResult.error` without
   affecting other statistics.
 - **Statistical scoring.** The harness owns all scoring: `validate_critic_params` refuses any
@@ -740,6 +759,7 @@ incumbent replicates without ever importing statistic code in the harness proces
   raises `ValueError` if any statistic file was added, removed, or modified. `render_critiques_md`
   ranks computed findings by `|gap_human_sds|` descending (not p-value) and lists failed statistics
   separately. `prepare_critic_workspace` stages `data/visible.jsonl`, `data/replicates/rep_*.jsonl`,
+  `data/schema.json` and `load_table.py` (above),
   valid non-errored `stat_*.py` files carried over from the prior round, and versioned atomic
   `previous_results.json`.
 

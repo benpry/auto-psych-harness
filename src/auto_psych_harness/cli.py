@@ -278,6 +278,23 @@ def _existing_run(run_dir: Path | None, config: Path | None) -> Path | None:
     return target
 
 
+def _critic_rounds(target: Path) -> list[tuple[str, dict]]:
+    """Each critic stage's record, ``("RRR", critic.json)``, in round order."""
+    return [(path.parent.parent.name.removeprefix("round_"), read_json(path))
+            for path in sorted(target.glob("rounds/round_*/critic/critic.json"))]
+
+
+def _critic_outcome(record: dict) -> str:
+    """One critic stage's outcome: ``ok`` with how many statistics were computed and
+    significant, or its status and reason."""
+    if record["status"] != "ok":
+        return f"{record['status']}: {record.get('reason', '')}"
+    results = record["report"]["results"]
+    computed = [r for r in results if not r["error"]]
+    significant = sum(1 for r in computed if r["significant"])
+    return f"ok: {len(computed)} of {len(results)} statistics computed, {significant} significant"
+
+
 def _summary(target: Path) -> dict:
     """What ``status`` and ``report`` show, read from the run directory only. A run from
     before selection rules existed has none in its config: it selected with ``best``."""
@@ -303,13 +320,16 @@ def _summary(target: Path) -> dict:
                    if ranking else None),
         "lockbox": read_json(final / "lockbox.json") if (final / "lockbox.json").exists() else None,
         "spend": SpendTracker(target).summary(),
+        "critic": _critic_rounds(target),
     }
 
 
 def status(run_dir: Path | None = None, config: Path | None = None) -> int:
     """Print a short summary of a run: label, rounds done, zoo size, the
-    leader under the run's selection rule, spend, and whether the lockbox
-    has been scored. Reads the run directory only; writes nothing.
+    leader under the run's selection rule, spend, whether the lockbox
+    has been scored, and (with critic stages) how many critic stages were ok,
+    failed or unfinished, naming the rounds that were not ok. Reads the run
+    directory only; writes nothing.
 
     Args:
         run_dir: The run directory.
@@ -326,13 +346,20 @@ def status(run_dir: Path | None = None, config: Path | None = None) -> int:
     print(f"spend: ${spend['total_cost_usd']:.4f} over {spend['n_calls']} calls "
           f"(budget: {m['config']['budget_usd']})")
     print(f"lockbox scored: {'yes' if s['lockbox'] is not None else 'no'}")
+    if s["critic"]:
+        statuses = [record["status"] for _, record in s["critic"]]
+        counts = ", ".join(f"{statuses.count(k)} {k}" for k in ("ok", "failed", "unfinished") if k in statuses)
+        not_ok = [r for r, record in s["critic"] if record["status"] != "ok"]
+        print(f"critic: {counts}" + (f" (round {', '.join(not_ok)})" if not_ok else ""))
     return 0
 
 
 def report(run_dir: Path | None = None, config: Path | None = None) -> int:
     """Print a Markdown report of a run: provenance, the ranked zoo with its
     complexity (``n_params``, ``ast_nodes``, hand-set numbers; ``-`` where unknown), the leader,
-    lockbox scores (once scored), every rejection with its reason, and spend.
+    lockbox scores (once scored), each critic stage's outcome (with critic stages: how many
+    statistics were computed and significant, or why it failed), every rejection with its
+    reason, and spend.
     Reads the run directory only; writes nothing.
 
     Args:
@@ -389,6 +416,9 @@ def report(run_dir: Path | None = None, config: Path | None = None) -> int:
         for entry_id, info in sorted(s["lockbox"]["scores"].items()):
             score = "" if info["score"] is None else f"{info['score']:.2f}"
             lines.append(f"| `{entry_id}` | {score} | {info['error'] or ''} |")
+    if s["critic"]:
+        lines += ["", "## Critic", ""]
+        lines += [f"- Round {r} (`{record['incumbent']}`): {_critic_outcome(record)}" for r, record in s["critic"]]
     rejected = [e for e in Ledger(target / "ledger.jsonl").entries() if e["outcome"] == "rejected"]
     lines += ["", f"## Rejections ({len(rejected)})", ""]
     lines += [f"- `{e['call_id']}`: {e['reason']}" for e in rejected]
