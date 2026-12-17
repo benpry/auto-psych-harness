@@ -518,8 +518,9 @@ rotation by round.
   seeding_complete.json
   rounds/round_002/
     critic/                 with critic.enabled: prompt.md, agent.json, replicates.json or
-                            replicates.npz (harness only), workspace/ (stat_*.py,
-                            data/visible.jsonl, data/replicates/, previous_results.json),
+                            replicates.npz (harness only), workspace/ (stat_*.py, load_table.py,
+                            data/visible.jsonl, data/replicates/, data/schema.json,
+                            previous_results.json),
                             critiques.md, critic.json (ok | failed | unfinished; the report
                             once scored, also when failed because no statistic was computed),
                             and replicating.json / evaluating.json markers while code runs
@@ -692,13 +693,16 @@ by hidden log-likelihood) and **uses the visible data only**:
    (`prompts/critic.md`) gives the task, the incumbent's id, hypothesis and visible-fit
    parameters, says that finding no misfit is a valid result and to write a statistic early,
    states the time limit per table (`per_stat_timeout_s / (n_bootstrap + n_replicates + 1)`), and
-   gives a command that times a statistic on the visible table `n_bootstrap + n_replicates + 1`
-   times (the replicates have its shape; reading every replicate file of a 768-D task took a real
-   critic many minutes). Every table read it shows uses `pandas.read_json(..., dtype=False)`,
-   which keeps the values as stored and so as statistics are scored on them: pandas' default
-   turns digit strings such as RefBank's `game_id` into integers, and a real critic's
-   `game_id % 10` then failed in every statistic when scored. It writes `stat_*.py`. The stub
-   backend maps the call id to a directory of statistics.
+   gives a command that times a statistic, copied as the harness copies it, on the visible table
+   `n_bootstrap + 1` times and one replicate `n_replicates` times (reading every replicate file of
+   a 768-D task took a real critic many minutes). It tells the agent to load every table with the
+   workspace's `load_table.py` (a standalone copy of `critic/load_table.py`), which reads the JSON
+   and restores what `data/schema.json` records of the harness's tables: column dtypes and NumPy
+   array values (per table kind, visible or replicate). Plain JSON reading differs: pandas turned
+   RefBank's `game_id` "1000" into an integer, a real critic's `game_id % 10` then failed in every
+   statistic when scored, and its timings stacked lists (~25x slower than the arrays the harness
+   passes). It writes `stat_*.py`. The stub backend maps the call id to a directory of
+   statistics.
 3. **Scoring.** `evaluate_statistics` (below) scores each statistic on the visible rows, the
    replicates and `n_bootstrap` whole-group bootstraps of the visible rows (BH at 0.05). Workers
    cannot read the task or run directory.
@@ -755,6 +759,7 @@ incumbent replicates without ever importing statistic code in the harness proces
   raises `ValueError` if any statistic file was added, removed, or modified. `render_critiques_md`
   ranks computed findings by `|gap_human_sds|` descending (not p-value) and lists failed statistics
   separately. `prepare_critic_workspace` stages `data/visible.jsonl`, `data/replicates/rep_*.jsonl`,
+  `data/schema.json` and `load_table.py` (above),
   valid non-errored `stat_*.py` files carried over from the prior round, and versioned atomic
   `previous_results.json`.
 

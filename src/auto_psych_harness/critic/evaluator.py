@@ -804,6 +804,17 @@ def _write_bytes_atomic(path: Path, data: bytes) -> None:
     os.replace(partial, path)
 
 
+def _table_schema(df: pd.DataFrame) -> dict[str, dict[str, str | None]]:
+    """Each column's pandas dtype and, when every non-null value is a NumPy array, the arrays'
+    dtype (``None`` otherwise), for ``load_table.py``."""
+    schema: dict[str, dict[str, str | None]] = {}
+    for column in df.columns:
+        values = [v for v in df[column] if v is not None]
+        arrays = bool(values) and all(isinstance(v, np.ndarray) for v in values)
+        schema[str(column)] = {"dtype": str(df[column].dtype), "array": str(values[0].dtype) if arrays else None}
+    return schema
+
+
 def prepare_critic_workspace(
     workspace: Path,
     *,
@@ -814,11 +825,17 @@ def prepare_critic_workspace(
     max_stats: int = MAX_STATS,
 ) -> Path:
     """Stage visible human data, incumbent replicates, carried-over valid
-    ``stat_*.py`` files, and versioned ``previous_results.json`` in ``workspace``."""
+    ``stat_*.py`` files, and versioned ``previous_results.json`` in ``workspace``, with
+    ``load_table.py`` and ``data/schema.json`` (the visible and replicate tables' column
+    dtypes and array dtypes), so that ``load_table`` gives the tables statistics are scored on."""
     ws = Path(workspace)
     ws.mkdir(parents=True, exist_ok=True)
 
     write_table(ws / "data" / "visible.jsonl", visible_df)
+    schema = {"visible": _table_schema(visible_df),
+              "replicates": _table_schema(replicate_dfs[0]) if replicate_dfs else {}}
+    write_json(ws / "data" / "schema.json", schema)
+    _write_bytes_atomic(ws / "load_table.py", Path(__file__).with_name("load_table.py").read_bytes())
 
     def _stage_replicates(staging: Path) -> None:
         width = max(4, len(str(max(len(replicate_dfs) - 1, 0))))

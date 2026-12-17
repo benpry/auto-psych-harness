@@ -22,13 +22,16 @@ $incumbent_summary
 
 ## Your workspace
 
-- `data/visible.jsonl`: visible human trials, one JSON object per line
-  (`pandas.read_json("data/visible.jsonl", lines=True, dtype=False)`). Always read tables with
-  `dtype=False`: your statistics are scored on the values as stored, so a column of digit strings
-  (an id such as `"1000"`) stays strings, while pandas' default would turn it into integers and a
-  statistic that does arithmetic on it would fail when scored.
+- `data/visible.jsonl`: visible human trials, one JSON object per line.
 - `data/replicates/rep_*.jsonl`: simulated replicate datasets from the incumbent model with the
   exact same columns as `data/visible.jsonl`.
+- `load_table.py`: load every table with it (`from load_table import load_table`, then
+  `load_table("data/visible.jsonl")` or `load_table("data/replicates/rep_0000.jsonl")`). It gives
+  the exact table your statistics are scored on: the same dtypes (an id such as `"1000"` stays a
+  string) and NumPy arrays wherever the harness passes arrays (such as vector-valued responses).
+  Plain JSON reading differs (pandas turns digit strings into integers, and arrays come back as
+  lists), so a statistic tried on it can fail or run at a different speed when scored. Do not
+  import `load_table` in a `stat_*.py`: each statistic runs on its own.
 - `previous_results.json` (if present): the previous round's evaluated critic report.
 - Any carried-over `stat_*.py` files from the previous round: you may keep, revise, or delete them.
 
@@ -60,16 +63,18 @@ Rules for every `stat_*.py`:
   discrepancy.
 - Write a first `stat_*.py` early, after a brief look at the data, then compare, revise, and add.
 - Before you finish, time each statistic on as many tables as the harness scores it on (the
-  visible table stands in for the bootstrap resamples and the replicates, which have its shape),
+  visible table stands in for the bootstrap resamples, and one replicate for all of them),
   replacing `stat_NAME`:
 
   ```sh
   python -c "
-  import time, pandas as pd, stat_NAME as s
-  human = pd.read_json('data/visible.jsonl', lines=True, dtype=False)
-  tables = [human] * ($n_bootstrap + $n_replicates + 1)
+  import time, stat_NAME as s
+  from load_table import load_table
+  human = load_table('data/visible.jsonl')
+  rep = load_table('data/replicates/rep_0000.jsonl')
+  tables = [human] * ($n_bootstrap + 1) + [rep] * $n_replicates
   start = time.perf_counter()
-  for t in tables: s.test_statistic(t)
+  for t in tables: s.test_statistic(t.copy(deep=True))
   print(f'{time.perf_counter() - start:.2f} s')"
   ```
 

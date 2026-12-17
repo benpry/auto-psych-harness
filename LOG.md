@@ -967,8 +967,7 @@ when nothing computed), so they were not misled, but the failure was invisible.
   `pd.read_json(path, lines=True)`, which turns digit strings into integers (`game_id` "1000" ->
   1000). The round-2 and round-3 critics subsampled with `game_id % 10 == 0`, which worked in
   their workspace and raised `TypeError: not all arguments converted during string formatting`
-  on the string ids the harness passes. Every `read_json` in the prompt now has `dtype=False`
-  (as `records.read_table` already did), and a test evaluates the prompt's own read calls.
+  on the string ids the harness passes. The prompt now loads tables with `load_table` (below).
 - **2 s per statistic is too tight for 768-D responses.** Each statistic runs on n_bootstrap +
   n_replicates + 1 = 401 tables, so 2 s is ~5 ms per table. The round-1 statistics (a Python loop
   over trials, ~15-20 ms per table) timed out; the critic knew it ("about 20 ms per table across
@@ -977,8 +976,14 @@ when nothing computed), so they were not misled, but the failure was invisible.
   `critic.per_stat_timeout_s` (default 2.0), and the prompt states the per-table budget.
 - **Don't make a timing check read gigabytes.** The old timing command read all 200 replicate
   JSONL files (13 GB for RefBank); critics timed on 30 instead. It now times the visible table
-  n_bootstrap + n_replicates + 1 times, which has the replicates' shape.
-- **Vector columns differ between workspace and harness.** The workspace's JSON gives lists; the
-  harness passes NumPy arrays (task loader, `critic_frames`). `np.stack` of 6,293 x 768 lists takes
-  ~60 ms per table on a Mac (0.15-0.23 s on Della) but ~2.4 ms for arrays, so a critic's timing
-  check overestimates vector-heavy statistics by ~25x. Not changed here.
+  n_bootstrap + 1 times and one replicate n_replicates times.
+- **Give the critic the harness's tables, not a JSON approximation of them.** JSON loses
+  dtypes (digit strings become integers under pandas' default) and arrays (they come back as
+  lists). `np.stack` of 6,293 x 768 lists takes ~60 ms per table on a Mac (0.15-0.23 s on
+  Della) but ~2.4 ms for the arrays the harness passes, so critics timed vector statistics ~25x
+  too slow and cut them down. The workspace now has `load_table.py` (a standalone copy of
+  `critic/load_table.py`) and `data/schema.json` (each table kind's column dtypes and array
+  dtypes); the prompt loads every table with it, and a test checks that the prompt's own load
+  calls reproduce the harness's tables value by value and type by type.
+- **Open:** the critic has no repair call within a round; each statistic worker is sent the
+  pickled visible table, replicates and bootstrap indices (~8 GB for RefBank at 200 replicates).
