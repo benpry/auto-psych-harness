@@ -894,3 +894,46 @@ def test_the_max_dist_elements_hint_adds_to_the_runs_options_rather_than_replaci
     message = str(info.value)
     assert "{name: torch_distribution" not in message
     assert f"add max_dist_elements: {5462 * 768} (or more) to the run's contract options" in message
+
+
+class _TwoDraws:
+    """torch_mle with two identical predictive draws, as a sampling fitter would report them."""
+
+    predictive_draws = 2
+
+    def __init__(self):
+        from auto_psych_harness.fitting import get_fitter
+
+        self.inner = get_fitter("torch_mle", n_starts=1)
+
+    def fit(self, model, data, seed):
+        from dataclasses import replace
+
+        fit = self.inner.fit(model, data, seed=seed)
+        return replace(fit, draws={k: [v, v] for k, v in fit.params.items()})
+
+    def predict(self, model, params, context, n):
+        return self.inner.predict(model, params, context, n)
+
+
+@pytest.mark.parametrize("cap", ["elements", "values"])
+def test_check_model_applies_the_size_caps_at_the_fitters_draw_count(write_model, monkeypatch, cap):
+    """The worker caps all S draws of a reply together, so check-model does too:
+    10 trials x 8 dimensions (80 elements, 160 values per draw) fit caps of 100
+    elements or 200 values for one draw, not for two."""
+    import auto_psych_harness.contracts.torch_distribution as td
+    from auto_psych_harness.fitting import get_fitter
+
+    options = {"is_discrete": False, "min_scale": 0.05}
+    if cap == "elements":
+        options["max_dist_elements"] = 100
+        expected = "they span 160 broadcast elements (8 per trial and draw, over 10 trials x 2 draws)"
+    else:
+        monkeypatch.setattr(td, "DIST_BINARY_MAX_CAP", 8 * 200)
+        expected = "they hold 320 float64 parameter values (16 per trial and draw, over 10 trials x 2 draws)"
+    contract = get_contract("torch_distribution", **options)
+    path, data, fam = write_model(_EMBEDDING_SRC, "emb.py"), _embedding_data(), TorchDistributionFamily(event_shape=(8,))
+    contract.check_model(path, data, fam, get_fitter("torch_mle", n_starts=1))
+    with pytest.raises(td.SizeCapExceeded) as info:
+        contract.check_model(path, data, fam, _TwoDraws())
+    assert expected in str(info.value)

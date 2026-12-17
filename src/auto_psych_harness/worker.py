@@ -122,6 +122,21 @@ class _OverCap(str):
     """A phase-2 detail for a reply over a size cap (``_held_out_distributions``)."""
 
 
+def _oversized_step(receiver: Connection, deadline: float | None, where: str, spec_cap: int) -> str:
+    """The detail for a phase-2 ``torch_distribution`` reply that announced more
+    bytes than its step allows. Its first 5 bytes (the success byte and the spec
+    length) tell an oversized spec, a malformed reply, from parameter values over
+    the byte cap (``_OverCap``)."""
+    try:
+        head = _read_exact(receiver.fileno(), 5, deadline)
+    except (EOFError, _Stalled):
+        return f"{where}: the reply exceeded the size cap"
+    (spec_len,) = struct.unpack("!I", head[1:5])
+    if head[:1] == b"\x01" and spec_len > spec_cap:
+        return f"{where}: a distribution spec of {spec_len} bytes (the cap is {spec_cap})"
+    return _OverCap(f"{where}: the reply's parameter values exceed the byte cap")
+
+
 def _clip(text: str) -> str:
     return text if len(text) <= TEXT_LIMIT else text[:TEXT_LIMIT] + " [...]"
 
@@ -548,7 +563,7 @@ def _held_out_distributions(
             except _Stalled:
                 return f"phase 2, {split} step {t}: the time limit passed"
             except _TooLarge:
-                return _OverCap(f"phase 2, {split} step {t}: the reply exceeded the size cap")
+                return _oversized_step(receiver, deadline, f"phase 2, {split} step {t}", spec_cap)
             except EOFError:
                 return f"phase 2, {split} step {t}: the worker died"
             if len(payload) < 5 or payload[:1] != b"\x01":
@@ -898,7 +913,7 @@ def run_job(
                 train_loglik = float(np.sum(log_posterior_predictive_torch(visible_dists, y_vis)))
             except ContractViolation as exc:
                 return _failure(f"its predictions for the visible trials are invalid: {exc}", str(exc),
-                                "ContractViolation")
+                                type(exc).__name__)
             held_out_dists = _held_out_distributions(
                 receiver,
                 held_out_sender,

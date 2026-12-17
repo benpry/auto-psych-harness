@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -1130,6 +1131,7 @@ def test_max_dist_elements_sets_the_harness_cap_on_the_visible_reply(write_model
     else:
         assert res["status"] == "model_failure", res
         assert res["reason"].startswith("its predictions for the visible trials are invalid"), res
+        assert res["error_type"] == "SizeCapExceeded", res
         assert "they span 20 broadcast elements (1 per trial, over 20 trials), but the cap is 19" in res["reason"]
 
 
@@ -1220,3 +1222,53 @@ def predict(params, context):
         predict={"hidden": [Step({"x": np.zeros(n)}, n, np.arange(n))]},
     ), sandbox=True)
     assert res["status"] == "ok", res
+
+
+_PAD_HELD_OUT_SPEC = '''
+import auto_psych_harness.contracts.torch_distribution as td
+
+_real_serialize = td.serialize_distributions
+
+def _padded(dists, **kwargs):
+    specs, raw = _real_serialize(dists, **kwargs)
+    if tuple(dists[0].batch_shape) == (6,):
+        specs[0]["pad"] = "x" * (65 * 2**20)
+    return specs, raw
+
+td.serialize_distributions = _padded
+'''
+
+
+@pytest.mark.parametrize("oversized", ["spec", "values"])
+def test_a_held_out_reply_over_the_byte_limit_is_reported_for_what_overflowed(write_model, oversized):
+    """A held-out step's reply is capped at 64 KiB of spec JSON per draw plus the
+    byte cap on parameter values. A 65 MiB spec is a malformed reply, not a size-
+    budget failure: the fixed reason, with the spec named in the detail. A step whose
+    parameter values overflow (a 470,000-component mixture over 6 trials, 67.7 MB)
+    is the size cap, with the visible-size budget."""
+    preamble = _PAD_HELD_OUT_SPEC if oversized == "spec" else ""
+    k = 1 if oversized == "spec" else 470_000
+    src = f'''"""Huge held-out replies."""
+import torch
+import torch.distributions as D
+{preamble}
+PARAMS = {{"mu": (-1.0, 1.0)}}
+
+def predict(params, context):
+    n = len(context["x"])
+    if n != 6 or {k} == 1:
+        return D.Normal(params["mu"].expand(n), torch.ones(n, dtype=torch.float64))
+    comp = D.Normal(params["mu"].expand(n, {k}), torch.ones(n, {k}, dtype=torch.float64))
+    return D.MixtureSameFamily(D.Categorical(logits=torch.zeros(n, {k}, dtype=torch.float64)), comp)
+'''
+    hid = [Step({"x": np.zeros(6)}, 6, np.arange(6))]
+    job = replace(_normal_job(write_model, "normal.py", 2**24, 20, hid),
+                  model_path=str(write_model(src, f"huge_{oversized}.py")))
+    res = run_job(job, sandbox=True)
+    assert res["status"] == "model_failure", res
+    if oversized == "spec":
+        assert res["reason"] == HELD_OUT_FAILURE, res
+        assert "spec" in res["detail"], res
+    else:
+        assert res["reason"].startswith(f"{HELD_OUT_FAILURE}: its distributions exceeded the run's size cap"), res
+        assert "parameter values" in res["detail"], res

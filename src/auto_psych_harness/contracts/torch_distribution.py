@@ -1081,21 +1081,32 @@ class TorchDistributionContract:
 
     def check_model(self, path: Path, data: ModelData, family: Any, fitter: Any) -> str:
         """Validate, then fit on ``data`` (the visible split). Returns a concise
-        report including distribution type, log-likelihood, and parameters."""
+        report including distribution type, log-likelihood, and parameters.
+
+        Like the worker's phase 1, it predicts at each of the fitter's
+        ``predictive_draws`` draws and applies the byte cap and
+        ``max_dist_elements`` to all draws together. (``validate`` applies
+        them to one draw: looser for S > 1, so it never refuses what the
+        worker would accept.)"""
         model = self.validate(path, data, family)
         fit = fitter.fit(model, data, seed=0)
         if not np.isfinite(fit.train_loglik):
             raise ModelFailure("the fit is not trusted: the in-sample log-likelihood is not finite at any start")
         if not fit.converged:
             raise ModelFailure(f"the fit is not trusted: {fit.note}")
-        dist = model.predict(fit.params, data.context, len(data))
+        n_draws = fitter.predictive_draws
+        draws = fit.draws if fit.draws is not None else {k: [v] for k, v in fit.params.items()}
+        dists = [model.predict({k: float(v[s]) for k, v in draws.items()}, data.context, len(data))
+                 for s in range(n_draws)]
+        dist = dists[0]
         y_np = _stack_y(family, data.y)
         expected_event = getattr(family, "event_shape", None)
         if expected_event is None:
             expected_event = tuple(y_np.shape[1:])
-        spec, raw = serialize_distribution(dist)
-        rebuilt, _ = deserialize_distribution(
-            spec,
+        specs, raw = serialize_distributions(dists)
+        check_value_cap(len(raw) // 8, n_trials=len(data), n_draws=n_draws)
+        rebuilt, _ = deserialize_distributions(
+            specs,
             raw,
             expected_batch=len(data),
             expected_event_shape=expected_event,
@@ -1103,7 +1114,7 @@ class TorchDistributionContract:
             expected_is_discrete=model.is_discrete,
             max_elements=self.max_dist_elements,
         )
-        rebuilt_lp = log_posterior_predictive_torch([rebuilt], y_np)
+        rebuilt_lp = log_posterior_predictive_torch(rebuilt, y_np)
         if not bool(np.all(np.isfinite(rebuilt_lp))):
             raise ModelFailure("the fit is not trusted: log_prob is not finite at the fitted parameters")
         lines = [

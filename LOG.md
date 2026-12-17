@@ -946,3 +946,7 @@ From the first RefBank speaker run on Della (768-D responses), and the fix on th
   `SizeCapExceeded` survive the "at params ..." prefix and name the `error_type` in `run.log`.
 - **An empty `_RoundSnapshot` lets a fast test build a proposer prompt from an opened `Run`**
   without seeding the zoo (which spawns workers).
+- **Make a self-check apply caps at the same draw count as the worker.** The worker caps all S
+  draws of a reply together; a check at one draw is looser for S > 1, so it may pass a model the
+  worker rejects. A peek at a refused reply's first bytes tells a malformed spec from values
+  over the byte cap without reading the rest.

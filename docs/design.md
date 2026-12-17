@@ -69,6 +69,8 @@ the harness or other jobs.
   byte cap or `max_dist_elements`) adds only that it was the size cap and the run's budget per
   trial at the visible split's size (`held_out_size_cap_reason`): never a held-out split's size,
   nor the size of what the model sent, which model code could use to encode held-out contexts.
+  A reply whose spec JSON overflows its cap is malformed, not over the budget, and gets the
+  fixed reason.
 - Replies are read from the raw pipe against a deadline with a size cap (phase-1 JSON: 256 KiB
   plus 40 bytes per parameter number, plus 64 KiB/draw for distribution specs; phase-1 and
   phase-2 binary frames capped per contract), and never unpickled: the model controls the worker.
@@ -260,7 +262,9 @@ is written. The agent prompt states the run's discreteness and its `min_scale`, 
 appends a size budget (`size_budget`): the `float64` parameter values and broadcast elements one
 trial's distribution may use, the byte cap and `max_dist_elements` spread over the visible
 trials (`budget_per_trial`), with both totals. It is computed from the visible split and the
-contract options only.
+contract options only, so it suffices on held-out trials only if each held-out split is no
+bigger than the visible one (a phase-2 job caps a whole split at `max_dist_elements`); stating a
+held-out budget would disclose the split's size.
 
 Only exact allowlisted classes (`type(dist) is cls`, never `isinstance`, so custom subclasses
 cannot forge `.log_prob()`) are accepted: `Normal`, `Categorical`, `Poisson`, `NegativeBinomial`,
@@ -279,8 +283,11 @@ PyTorch would broadcast them, rejects any mismatch with the expected shapes, and
 broadcast size of one reply's distributions at the contract's `max_dist_elements` (default
 `MAX_DIST_ELEMENTS`, 2^22; phase 2 caps all its steps together, since it keeps them until
 scoring), so a small payload cannot exhaust harness memory. `validate`, `check_model` and both
-worker phases apply the same cap, and `validate` (so `check_model` too) and phase 1 also apply
-the byte cap (`dist_binary_cap`, below) at the visible size. A reply over either cap raises
+worker phases apply the same cap, and `validate`, `check_model` and phase 1 also apply the byte
+cap (`dist_binary_cap`, below) at the visible size. `check_model`, like phase 1, predicts at all
+of the fitter's S draws and caps them together; `validate` caps one draw, which is looser for
+S > 1 and so never refuses what the worker would accept (`torch_mle`, this contract's only
+fitter, has S = 1). A reply over either cap raises
 `SizeCapExceeded`, whose reason reaches agents and the repair prompt: "its distributions exceed
 the run's size cap: they hold 8,392,704 float64 parameter values (4,098 per trial, over 2,048
 trials), but the cap is 8,388,608 (4,096 per trial)", the model's size and the cap per trial and
