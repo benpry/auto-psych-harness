@@ -1079,8 +1079,8 @@ def predict(params, context):
         ),
         sandbox=True,
     )
-    assert res["status"] == "model_failure" and res["reason"] == HELD_OUT_FAILURE, res
-    assert "elements" in res["detail"]
+    assert res["status"] == "model_failure" and res["reason"].startswith(HELD_OUT_FAILURE), res
+    assert "size cap" in res["reason"] and "elements" in res["detail"]
 
 
 _SKIP_CHILD_ELEMENT_CAP = '''
@@ -1130,7 +1130,7 @@ def test_max_dist_elements_sets_the_harness_cap_on_the_visible_reply(write_model
     else:
         assert res["status"] == "model_failure", res
         assert res["reason"].startswith("its predictions for the visible trials are invalid"), res
-        assert "more than 19 elements" in res["detail"]
+        assert "they span 20 broadcast elements (1 per trial, over 20 trials), but the cap is 19" in res["reason"]
 
 
 @pytest.mark.parametrize("cap", [17, 18])
@@ -1141,9 +1141,55 @@ def test_max_dist_elements_sets_the_phase2_cap_on_all_steps_together(write_model
     if cap == 18:
         assert res["status"] == "ok", res
     else:
-        assert res["status"] == "model_failure" and res["reason"] == HELD_OUT_FAILURE, res
+        # The reason names the size cap and the budget at the visible size (17 // 4 elements per
+        # trial), but no held-out size and nothing the model sent for held-out trials.
+        assert res["status"] == "model_failure" and res["reason"] == (
+            f"{HELD_OUT_FAILURE}: its distributions exceeded the run's size cap. Keep each trial's "
+            "distribution within the run's size budget: at most 2,097,152 float64 parameter values and "
+            "4 broadcast elements per trial (at the visible split's size)."), res
         # The third step is refused: the first two kept 12 of the 17 elements.
-        assert "hidden step 2: the distributions broadcast to more than 5 elements" in res["detail"]
+        assert "hidden step 2: the held-out steps so far exceed max_dist_elements (17)" in res["detail"]
+
+
+_SKIP_CHILD_VALUE_CAP = '''
+import auto_psych_harness.contracts.torch_distribution as td
+
+td.check_value_cap = lambda *args, **kwargs: None
+'''
+
+
+def test_a_visible_reply_over_the_byte_cap_is_rejected_with_its_size_per_trial(write_model):
+    """The model lifts the child's byte cap, so the harness's phase-1 check decides.
+    2,048 trials get the 64 MiB floor, 4,096 values per trial; a 1,366-component
+    scalar mixture holds 4,098. The reason says so, per trial and in all."""
+    n_vis, k = 2048, 1366
+    src = f'''"""A wide scalar mixture."""
+import torch
+import torch.distributions as D
+{_SKIP_CHILD_VALUE_CAP}
+PARAMS = {{"mu": (-1.0, 1.0)}}
+
+def predict(params, context):
+    n = len(context["x"])
+    comp = D.Normal(params["mu"].expand(n, {k}), torch.ones(n, {k}, dtype=torch.float64))
+    return D.MixtureSameFamily(D.Categorical(logits=torch.zeros(n, {k}, dtype=torch.float64)), comp)
+'''
+    vis = ModelData({"x": np.zeros(n_vis)}, np.zeros(n_vis), np.array([f"g{i % 4}" for i in range(n_vis)], dtype=object))
+    res = run_job(FitJob(
+        model_path=str(write_model(src, "wide.py")),
+        contract="torch_distribution",
+        contract_options={"is_discrete": False, "min_scale": 0.05, "max_dist_elements": 2**23},
+        family="torch_distribution",
+        fitter="torch_mle",
+        fitter_options={"n_starts": 1},
+        seed=0,
+        train=vis,
+        predict={"hidden": [Step({"x": np.zeros(6)}, 6, np.arange(6))]},
+    ), sandbox=True)
+    assert res["status"] == "model_failure" and res["error_type"] == "SizeCapExceeded", res
+    assert res["reason"].startswith(
+        "its distributions exceed the run's size cap: they hold 8,392,704 float64 parameter values "
+        "(4,098 per trial, over 2,048 trials), but the cap is 8,388,608 (4,096 per trial)."), res
 
 
 def test_a_max_dist_elements_above_the_default_admits_a_reply_past_2_to_the_22(write_model):

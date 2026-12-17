@@ -23,6 +23,9 @@ Security & wire protocol:
 - The harness reconstructs genuine ``torch.distributions`` objects with
   ``validate_args=True``, enforces ``min_scale`` recursively on continuous
   distributions, and evaluates ``dist.log_prob(y)`` itself.
+- A reply's size is capped: its ``float64`` values by ``dist_binary_cap``, its
+  broadcast elements by ``max_dist_elements``. ``SizeCapExceeded`` states the
+  model's size and the cap, per trial and in all.
 
 Core imports stay free of PyTorch via lazy ``_require_torch(...)`` calls.
 """
@@ -58,6 +61,8 @@ MAX_TENSOR_NDIM = 8
 # wire shapes before any distribution is built, so a small payload cannot
 # inflate in the harness. Phase 2 caps all its steps together.
 MAX_DIST_ELEMENTS = 2**22
+DIST_BINARY_MIN_CAP = 64 * 2**20      # 64 MiB minimum binary distribution buffer cap
+DIST_BINARY_MAX_CAP = 512 * 2**20     # 512 MiB hard ceiling on binary distribution buffers
 _MAX_WIRE_DIM = 2**31 - 1
 _MIN_SCALE_REL_TOL = 1e-12
 
@@ -86,6 +91,54 @@ ALL_ALLOWLISTED_NAMES = (
     + tuple(sorted(_DISCRETE_LEAF_NAMES))
     + ("Independent", "MixtureSameFamily")
 )
+
+
+class SizeCapExceeded(ContractViolation):
+    """Distributions over the run's size cap: the worker's byte cap on their
+    parameter values (``dist_binary_cap``) or the contract's
+    ``max_dist_elements``. The message (``_over_size_cap``) states both sizes,
+    per trial and in all."""
+
+
+def dist_binary_cap(n_draws: int, n_trials: int) -> int:
+    """Byte cap on one reply's serialized ``float64`` parameter buffer:
+    4,096 values per trial and draw, but at least ``DIST_BINARY_MIN_CAP`` and at
+    most ``DIST_BINARY_MAX_CAP``."""
+    return min(DIST_BINARY_MAX_CAP, max(DIST_BINARY_MIN_CAP, 8 * n_draws * max(n_trials, 1) * 4096))
+
+
+def budget_per_trial(n_trials: int, n_draws: int, max_elements: int) -> tuple[int, int]:
+    """``(float64 parameter values, broadcast elements)`` one trial's
+    distribution may use, per draw, in a reply over ``n_trials`` trials: the
+    byte cap and ``max_elements`` spread evenly over the trials and draws."""
+    per = n_draws * max(n_trials, 1)
+    return dist_binary_cap(n_draws, n_trials) // (8 * per), max_elements // per
+
+
+def per_trial_unit(n_draws: int) -> str:
+    """How a per-trial budget is counted: per trial, or per trial and draw."""
+    return "per trial" if n_draws == 1 else "per trial and draw"
+
+
+def _over_size_cap(verb: str, noun: str, size: int, cap: int, *, n_trials: int, n_draws: int) -> str:
+    """The reason for a reply over a size cap: the model's ``size`` (counting
+    ``noun``) against ``cap``, per trial and in all."""
+    per = n_draws * max(n_trials, 1)
+    unit = per_trial_unit(n_draws)
+    over = f"{n_trials:,} trials" + ("" if n_draws == 1 else f" x {n_draws} draws")
+    return (f"its distributions exceed the run's size cap: they {verb} {size:,} {noun} "
+            f"({size / per:,.0f} {unit}, over {over}), but the cap is {cap:,} ({cap // per:,} {unit}). "
+            f"Use fewer mixture components or dimensions per trial.")
+
+
+
+def check_value_cap(n_values: int, *, n_trials: int, n_draws: int) -> None:
+    """``SizeCapExceeded`` if ``n_values`` float64 parameter values (one reply
+    of ``n_draws`` draws over ``n_trials`` trials) exceed ``dist_binary_cap``."""
+    cap = dist_binary_cap(n_draws, n_trials) // 8
+    if n_values > cap:
+        raise SizeCapExceeded(_over_size_cap("hold", "float64 parameter values", n_values, cap,
+                                             n_trials=n_trials, n_draws=n_draws))
 
 
 def _require_torch(who: str) -> Any:
@@ -598,7 +651,8 @@ def deserialize_distributions(
 
     Every spec's batch and event shapes are computed from its tensor shapes
     and checked, and the broadcast size of all specs together is capped at
-    ``max_elements``, before any distribution is constructed."""
+    ``max_elements`` (``SizeCapExceeded``, with the sizes per trial), before
+    any distribution is constructed."""
     torch = _require_torch("torch_distribution")
     if not isinstance(specs, (list, tuple)) or len(specs) < 1:
         raise ContractViolation("expected at least one distribution spec")
@@ -621,8 +675,9 @@ def deserialize_distributions(
         elif event != tuple(event_shape_seen):
             raise ContractViolation(f"expected distribution event_shape {tuple(event_shape_seen)}; got {event}")
         elements += spec_elements
-        if elements > max_elements:
-            raise ContractViolation(f"the distributions broadcast to more than {max_elements} elements")
+    if elements > max_elements:
+        raise SizeCapExceeded(_over_size_cap("span", "broadcast elements", elements, max_elements,
+                                             n_trials=expected_batch, n_draws=len(specs)))
     cls_to_name, name_to_cls = _allowlisted_classes(torch)
     dists: list[Any] = []
     is_discrete_seen: bool | None = expected_is_discrete
@@ -809,8 +864,11 @@ class TorchDistributionContract:
     ``allow_unbounded_density: true``. ``max_dist_elements`` (default
     ``MAX_DIST_ELEMENTS``, 2**22) caps the broadcast elements one reply's
     distributions may span (phase 2: all its steps together), in ``validate``,
-    ``check_model`` and both worker phases; ``check_dist_elements`` refuses a
-    run whose data no reply could fit. All are contract options, so
+    ``check_model`` and both worker phases; ``validate`` also applies the
+    worker's byte cap (``dist_binary_cap``), and either raises
+    ``SizeCapExceeded`` with the sizes per trial. ``check_dist_elements``
+    refuses a run whose data no reply could fit, and ``size_budget`` states
+    the per-trial budget for the agent prompt. All are contract options, so
     ``run.json`` records them.
     """
 
@@ -910,6 +968,25 @@ class TorchDistributionContract:
             event_shape_clause=event_shape_clause,
         )
 
+    def size_budget(self, n_trials: int, n_draws: int) -> str:
+        """The agent prompt's section on the run's size caps, per trial at the
+        visible split's size (``n_trials``), for ``n_draws`` predictive draws.
+        It names no held-out split or its size."""
+        values, elements = budget_per_trial(n_trials, n_draws, self.max_dist_elements)
+        cap_bytes = dist_binary_cap(n_draws, n_trials)
+        return (
+            "## Size budget\n\n"
+            f"The harness caps the size of the distributions `predict` returns. For this run's {n_trials:,} "
+            f"visible trials, each trial's distribution may hold at most **{values:,} float64 parameter values** "
+            f"and span at most **{elements:,} broadcast elements** {per_trial_unit(n_draws)} (in all, "
+            f"{cap_bytes // 8:,} values ({cap_bytes / 2**20:,.0f} MiB) and {self.max_dist_elements:,} elements). "
+            "Parameter values are the numbers in the distributions' tensors after PyTorch broadcasts them (a "
+            "`Normal`'s `loc` and `scale` both count in full); broadcast elements count each leaf distribution's "
+            "trials, components and dimensions. A `K`-component mixture of `D`-dimensional `Normal`s holds "
+            "2·K·D + K values and spans K·D + K elements per trial. A model over either cap is rejected, and "
+            "`check-model` reports it."
+        )
+
     def validate(self, path: Path, data: ModelData, family: Any) -> TorchDistributionModel:
         torch = _require_torch("torch_distribution")
         path = Path(path).resolve()
@@ -961,6 +1038,7 @@ class TorchDistributionContract:
                     )
                 # Round-trip through the wire protocol with validate_args=True for exact harness parity.
                 spec, raw = serialize_distribution(dist)
+                check_value_cap(len(raw) // 8, n_trials=len(data), n_draws=1)
                 rebuilt, _ = deserialize_distribution(
                     spec,
                     raw,
@@ -998,7 +1076,7 @@ class TorchDistributionContract:
                         if g is not None and not bool(torch.all(torch.isfinite(g.detach()))):
                             raise ContractViolation(f"autograd gradient for parameter {name_k!r} is not finite")
             except ContractViolation as exc:
-                raise ContractViolation(f"at params {params}: {exc}") from None
+                raise type(exc)(f"at params {params}: {exc}") from None
         return model
 
     def check_model(self, path: Path, data: ModelData, family: Any, fitter: Any) -> str:

@@ -952,13 +952,16 @@ class Run:
                 {k: f.params for k, f in fits.items()},
             )
             digest = ledger_digest(self.ledger.entries())
+        contract = self.contract.prompt_fragment(self.family)
+        if hasattr(self.contract, "size_budget"):  # torch_distribution: the size caps, at the visible size only
+            contract += "\n\n" + self.contract.size_budget(len(self.data["visible"]), self.predictive_draws)
         return proposer_prompt(
             assignment=assignment,
             task_description=self.task.description(),
             group_column=self.task.group_column,
             zoo=table,
             ledger=digest,
-            contract=self.contract.prompt_fragment(self.family),
+            contract=contract,
             no_hand_set_numbers=self.cfg.no_hand_set_numbers,
             critique=self.critique,
         )

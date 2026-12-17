@@ -755,9 +755,86 @@ def test_validate_caps_a_reply_at_the_contracts_max_dist_elements(write_model):
     """Ten trials of 8-D responses span 80 elements: a cap of 80 admits them, 79 does not."""
     path, data, fam = write_model(_EMBEDDING_SRC, "emb.py"), _embedding_data(), TorchDistributionFamily(event_shape=(8,))
     get_contract("torch_distribution", is_discrete=False, min_scale=0.05, max_dist_elements=80).validate(path, data, fam)
-    with pytest.raises(ContractViolation, match="more than 79 elements"):
+    with pytest.raises(ContractViolation, match="the cap is 79 "):
         get_contract("torch_distribution", is_discrete=False, min_scale=0.05, max_dist_elements=79).validate(
             path, data, fam)
+
+
+def test_an_element_cap_violation_states_the_size_cap_and_both_sizes_per_trial_and_in_total(write_model):
+    """The reason names the size cap, the model's size and the cap, per trial and in all,
+    so a repair agent can size its next model."""
+    from auto_psych_harness.contracts.torch_distribution import SizeCapExceeded
+
+    path, data, fam = write_model(_EMBEDDING_SRC, "emb.py"), _embedding_data(), TorchDistributionFamily(event_shape=(8,))
+    with pytest.raises(SizeCapExceeded) as info:
+        get_contract("torch_distribution", is_discrete=False, min_scale=0.05, max_dist_elements=79).validate(
+            path, data, fam)
+    message = str(info.value)
+    assert "exceed the run's size cap" in message
+    assert "they span 80 broadcast elements (8 per trial, over 10 trials)" in message
+    assert "the cap is 79 (7 per trial)" in message
+
+
+def _mixture_src(k: int) -> str:
+    """A ``k``-component mixture of 8-D Normals: 2 * 8 * k + k parameter values per trial."""
+    return f'''"""A mixture of {k} isotropic Normals."""
+import torch
+import torch.distributions as D
+
+PARAMS = {{"mu": (-1.0, 1.0)}}
+
+def predict(params, context):
+    n = len(context["x"])
+    loc = params["mu"].expand(n, {k}, 8)
+    comp = D.Independent(D.Normal(loc, torch.ones(n, {k}, 8, dtype=torch.float64)), 1)
+    return D.MixtureSameFamily(D.Categorical(logits=torch.zeros(n, {k}, dtype=torch.float64)), comp)
+'''
+
+
+def test_validate_and_check_model_refuse_a_reply_over_the_workers_byte_cap(write_model, monkeypatch):
+    """Without the 64 MiB floor the worker's byte cap allows 4,096 float64 values per trial:
+    241 components (4,097 values per trial) are refused with the sizes, 240 (4,080) pass."""
+    import auto_psych_harness.contracts.torch_distribution as td
+    from auto_psych_harness.fitting import get_fitter
+
+    monkeypatch.setattr(td, "DIST_BINARY_MIN_CAP", 0)
+    contract = get_contract("torch_distribution", is_discrete=False, min_scale=0.05)
+    data, fam = _embedding_data(), TorchDistributionFamily(event_shape=(8,))
+    contract.validate(write_model(_mixture_src(240), "k240.py"), data, fam)
+    over = write_model(_mixture_src(241), "k241.py")
+    expected = ("they hold 40,970 float64 parameter values (4,097 per trial, over 10 trials), "
+                "but the cap is 40,960 (4,096 per trial)")
+    with pytest.raises(td.SizeCapExceeded, match="exceed the run's size cap") as info:
+        contract.validate(over, data, fam)
+    assert expected in str(info.value)
+    with pytest.raises(td.SizeCapExceeded) as info:
+        contract.check_model(over, data, fam, get_fitter("torch_mle", n_starts=1))
+    assert expected in str(info.value)
+
+
+@pytest.mark.parametrize("n_trials, n_draws, max_elements, budget", [
+    # The RefBank speaker run: 7,426 visible trials, 15 million elements.
+    (7426, 1, 15_000_000, (4096, 2019)),
+    # Few trials: the 64 MiB floor sets the byte cap.
+    (10, 1, 2**22, (2**23 // 10, 2**22 // 10)),
+    # Many trials: the 512 MiB ceiling sets it; draws share the budget.
+    (40_000, 2, 2**30, (2**26 // 80_000, 2**30 // 80_000)),
+])
+def test_the_size_budget_per_trial_follows_the_byte_and_element_caps(n_trials, n_draws, max_elements, budget):
+    from auto_psych_harness.contracts.torch_distribution import budget_per_trial
+
+    assert budget_per_trial(n_trials, n_draws, max_elements) == budget
+
+
+def test_the_size_budget_section_states_the_per_trial_budget_at_the_visible_size():
+    contract = get_contract("torch_distribution", is_discrete=False, min_scale=0.01, max_dist_elements=15_000_000)
+    text = contract.size_budget(7426, 1)
+    assert text.startswith("## Size budget")
+    assert "this run's 7,426 visible trials" in text
+    assert "at most **4,096 float64 parameter values** and span at most **2,019 broadcast elements**" in text
+    assert "30,416,896 values (232 MiB) and 15,000,000 elements" in text
+    assert "check-model" in text
+    assert "per trial and draw" in contract.size_budget(7426, 2)
 
 
 def test_check_model_deserializes_under_the_contracts_max_dist_elements(write_model, monkeypatch):

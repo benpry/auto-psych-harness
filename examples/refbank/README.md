@@ -306,15 +306,20 @@ trials in 2,774 games (the RefBank dataset paper, Table 2). With all games kept
 - **Elements** (`max_dist_elements`, default 2^22): a 768-D `Normal` spans 768 elements per
   trial, so the default fits about 5,400 trials. The run refuses to open, naming the value
   needed, when the data need more. Each element costs about 40 bytes at peak.
-- **Bytes** (the worker's reply buffer, `dist_binary_cap` in `worker.py`: 4,096 floats per
-  trial, but at least 64 MiB and at most 512 MiB). The buffer holds every parameter at its full
-  broadcast shape: 1,536 floats per trial for a 768-D `Normal`, 3,074 for a two-component
-  mixture, 4,611 for a three-component one. A `Normal` fits at most 43,690 trials per reply and
-  a two-component mixture 21,831 (both past the 512 MiB ceiling, which applies from 16,384
-  trials on), whatever `max_dist_elements` says. A three-component mixture exceeds 4,096 floats
+- **Bytes** (the worker's reply buffer, `dist_binary_cap` in `contracts/torch_distribution.py`:
+  4,096 floats per trial, but at least 64 MiB and at most 512 MiB). The buffer holds every
+  parameter at its full broadcast shape: 1,536 floats per trial for a 768-D `Normal`, 3,074
+  for a two-component mixture, 4,611 for a three-component one. A `Normal` fits at most 43,690
+  trials per reply and a two-component mixture 21,831 (both past the 512 MiB ceiling, which
+  applies from 16,384 trials on), whatever `max_dist_elements` says. A three-component mixture exceeds 4,096 floats
   per trial, so it fits only under the 64 MiB floor: at most 1,819 trials per reply (phase-2
   steps, one trial per game, are usually that small; a visible split rarely is). The run-open
   check does not cover this cap.
+
+Agents see both caps as a per-trial budget at the visible size in their prompt ("Size budget";
+about 4,096 values and 2,019 elements per trial for the configs below, so at most two mixture
+components), and a model over either cap is rejected with its size and the cap, per trial and
+in all; `check-model` reports the same.
 
 So the speaker task takes a dataset subset (`datasets=`), and the real-data task files model
 `hawkins2020_characterizing` only: 12,376 trials, about 7,426 visible. The configs set

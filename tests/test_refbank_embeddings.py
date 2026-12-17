@@ -200,3 +200,49 @@ def test_a_run_too_big_for_max_dist_elements_fails_when_it_opens(tmp_path):
     with pytest.raises(TaskError, match=rf"max_dist_elements \({need - 1}\).*max_dist_elements: {need}\b"):
         loop.Run(config("too_small", cap=need - 1), None)
     assert not (tmp_path / "too_small" / "run.json").exists()
+
+
+def test_the_proposer_prompt_states_the_runs_size_budget_at_the_visible_size(tmp_path):
+    """Agents learn the per-trial size budget before they write code. It is
+    computed from the visible split and the contract options alone."""
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(yaml.safe_dump({
+        "schema_version": 1, "label": "exploratory", "run_dir": str(tmp_path / "run"), "task": str(TASK_FILE),
+        "contract": {"name": "torch_distribution", "is_discrete": False, "min_scale": 0.05,
+                     "max_dist_elements": 100_000},
+        "fitter": {"name": "torch_mle", "n_starts": 1},
+        "agent": {"backend": "stub", "options": {"proposals": {}}}, "rounds": 1, "slots": 1,
+    }), encoding="utf-8")
+    run = loop.Run(load_config(cfg_file), None)
+    empty_zoo = loop._RoundSnapshot(fits={}, complexities={}, ranking=[], hypotheses={}, params={},
+                                    ledger_entries=[], zoo_entries=[])
+    prompt = run._prompt("Propose a model.", empty_zoo)
+    budget = run.contract.size_budget(len(run.data["visible"]), 1)
+    assert budget in prompt
+    assert f"this run's {len(run.data['visible']):,} visible trials" in budget
+
+
+@pytest.mark.slow
+def test_an_over_cap_proposal_is_rejected_with_its_size_and_the_repair_prompt_says_so(tmp_path):
+    """With 132 visible trials and max_dist_elements 2,000 the budget is 15 elements per trial;
+    the two-component 8-D mixture spans 18. The proposer saw the budget, and the rejection
+    (in the ledger digest and the repair prompt) names the cap and both sizes."""
+    run_dir = tmp_path / "run"
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(yaml.safe_dump({
+        "schema_version": 1, "label": "exploratory", "run_dir": str(run_dir), "task": str(TASK_FILE),
+        "contract": {"name": "torch_distribution", "is_discrete": False, "min_scale": 0.05,
+                     "max_dist_elements": 2000},
+        "fitter": {"name": "torch_mle", "n_starts": 1},
+        "agent": {"backend": "stub", "options": {"proposals": {
+            "round_001/slot_0": str(PROPOSALS_DIR / "mixture_history.py")}}},
+        "rounds": 1, "slots": 1,
+    }), encoding="utf-8")
+    loop.run(load_config(cfg_file))
+
+    reason = {row["call_id"]: row for row in read_jsonl(run_dir / "ledger.jsonl")}["round_001/slot_0"]["reason"]
+    assert ("its distributions exceed the run's size cap: they span 2,376 broadcast elements "
+            "(18 per trial, over 132 trials), but the cap is 2,000 (15 per trial)") in reason
+    initial = (run_dir / "rounds" / "round_001" / "slot_0" / "prompt.md").read_text()
+    assert "this run's 132 visible trials" in initial and "**15 broadcast elements**" in initial
+    assert reason in (run_dir / "rounds" / "round_001" / "slot_0" / "repair" / "prompt.md").read_text()
