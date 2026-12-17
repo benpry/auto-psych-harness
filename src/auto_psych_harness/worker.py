@@ -36,7 +36,9 @@ handshake must finish within ``START_TIMEOUT_S``, or the harness raises
   step t + 1, whose contexts may hold step t's responses. Anything else (an
   error, a wrong size, an allowlist or ``min_scale`` violation, death, the
   time limit) rejects the candidate with the fixed reason
-  ``HELD_OUT_FAILURE``.
+  ``HELD_OUT_FAILURE``; a ``torch_distribution`` reply over a size cap adds
+  only the run's per-trial budget at the visible size
+  (``held_out_size_cap_reason``).
 
 **Attribution follows a handshake.** Before any model code is imported, the
 child starts its own process group, starts a thread that kills it if the
@@ -77,6 +79,13 @@ from typing import Any, Sequence
 import numpy as np
 
 from auto_psych_harness.attribution import model_failure_reason
+from auto_psych_harness.contracts.torch_distribution import (
+    SizeCapExceeded,
+    budget_per_trial,
+    check_value_cap,
+    dist_binary_cap,
+    per_trial_unit,
+)
 from auto_psych_harness.data import ModelData
 from auto_psych_harness.errors import ContractViolation, InfrastructureError
 from auto_psych_harness.modelfile import ModelFile, read_model_file
@@ -90,8 +99,6 @@ TEXT_LIMIT = 2**15            # characters of a reason, detail or note the child
 FIT_REPLY_BASE_BYTES = 2**18  # room in a phase-1 JSON metadata frame for everything but the numbers
 BYTES_PER_NUMBER = 40         # a JSON float and its separator, with room to spare
 DIST_SPEC_CAP_PER_DRAW = 64 * 2**10   # 64 KiB JSON distribution spec tree per draw
-DIST_BINARY_MIN_CAP = 64 * 2**20      # 64 MiB minimum binary distribution buffer cap
-DIST_BINARY_MAX_CAP = 512 * 2**20     # 512 MiB hard ceiling on binary distribution buffers
 
 
 def fit_reply_cap(n_numbers: int) -> int:
@@ -100,9 +107,34 @@ def fit_reply_cap(n_numbers: int) -> int:
     return FIT_REPLY_BASE_BYTES + BYTES_PER_NUMBER * n_numbers
 
 
-def dist_binary_cap(n_draws: int, n_trials: int) -> int:
-    """Generous byte cap for a serialized ``torch_distribution`` float64 buffer."""
-    return min(DIST_BINARY_MAX_CAP, max(DIST_BINARY_MIN_CAP, 8 * n_draws * max(n_trials, 1) * 4096))
+def held_out_size_cap_reason(n_visible: int, n_draws: int, max_elements: int) -> str:
+    """The reason for a held-out reply over a size cap. It states the budget
+    per trial at the visible split's size only: neither a held-out split's size
+    nor anything the model sent for held-out trials, which may encode their
+    contexts, reaches agents."""
+    values, elements = budget_per_trial(n_visible, n_draws, max_elements)
+    return (f"{HELD_OUT_FAILURE}: its distributions exceeded the run's size cap. Keep each trial's distribution "
+            f"within the run's size budget: at most {values:,} float64 parameter values and {elements:,} "
+            f"broadcast elements {per_trial_unit(n_draws)} (at the visible split's size).")
+
+
+class _OverCap(str):
+    """A phase-2 detail for a reply over a size cap (``_held_out_distributions``)."""
+
+
+def _oversized_step(receiver: Connection, deadline: float | None, where: str, spec_cap: int) -> str:
+    """The detail for a phase-2 ``torch_distribution`` reply that announced more
+    bytes than its step allows. Its first 5 bytes (the success byte and the spec
+    length) tell an oversized spec, a malformed reply, from parameter values over
+    the byte cap (``_OverCap``)."""
+    try:
+        head = _read_exact(receiver.fileno(), 5, deadline)
+    except (EOFError, _Stalled):
+        return f"{where}: the reply exceeded the size cap"
+    (spec_len,) = struct.unpack("!I", head[1:5])
+    if head[:1] == b"\x01" and spec_len > spec_cap:
+        return f"{where}: a distribution spec of {spec_len} bytes (the cap is {spec_cap})"
+    return _OverCap(f"{where}: the reply's parameter values exceed the byte cap")
 
 
 def _clip(text: str) -> str:
@@ -531,7 +563,7 @@ def _held_out_distributions(
             except _Stalled:
                 return f"phase 2, {split} step {t}: the time limit passed"
             except _TooLarge:
-                return f"phase 2, {split} step {t}: the reply exceeded the size cap"
+                return _oversized_step(receiver, deadline, f"phase 2, {split} step {t}", spec_cap)
             except EOFError:
                 return f"phase 2, {split} step {t}: the worker died"
             if len(payload) < 5 or payload[:1] != b"\x01":
@@ -558,6 +590,9 @@ def _held_out_distributions(
                     expected_is_discrete=expected_is_discrete,
                     max_elements=max_elements - kept_elements,
                 )
+            except SizeCapExceeded:
+                return _OverCap(f"phase 2, {split} step {t}: the held-out steps so far exceed "
+                                f"max_dist_elements ({max_elements})")
             except ContractViolation as exc:
                 return f"phase 2, {split} step {t}: {exc}"
             kept_elements += spec_elements(spec_obj["specs"])
@@ -814,12 +849,11 @@ def run_job(
 
         if is_dist:
             expected_visible_bytes = 8 * result["_visible_floats"]
-            if expected_visible_bytes > dist_binary_cap(n_draws, len(job.train)):
-                return _failure(
-                    INVALID_RESULT,
-                    f"visible distribution buffer of {expected_visible_bytes} bytes exceeds cap",
-                    "InvalidResult",
-                )
+            try:
+                check_value_cap(result["_visible_floats"], n_trials=len(job.train), n_draws=n_draws)
+            except SizeCapExceeded as exc:
+                return _failure(str(exc), f"visible distribution buffer of {expected_visible_bytes} bytes exceeds "
+                                f"cap of {dist_binary_cap(n_draws, len(job.train))}", "SizeCapExceeded")
         else:
             expected_visible_bytes = 8 * n_visible
 
@@ -879,7 +913,7 @@ def run_job(
                 train_loglik = float(np.sum(log_posterior_predictive_torch(visible_dists, y_vis)))
             except ContractViolation as exc:
                 return _failure(f"its predictions for the visible trials are invalid: {exc}", str(exc),
-                                "ContractViolation")
+                                type(exc).__name__)
             held_out_dists = _held_out_distributions(
                 receiver,
                 held_out_sender,
@@ -892,6 +926,9 @@ def run_job(
                 min_scale=eff_min_scale,
                 max_elements=contract_obj.max_dist_elements,
             )
+            if isinstance(held_out_dists, _OverCap):
+                reason = held_out_size_cap_reason(len(job.train), n_draws, contract_obj.max_dist_elements)
+                return _failure(reason, held_out_dists, "HeldOutFailure")
             if isinstance(held_out_dists, str):
                 return _failure(HELD_OUT_FAILURE, held_out_dists, "HeldOutFailure")
             return {

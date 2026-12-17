@@ -916,3 +916,37 @@ usage limit). Game of 24 and RefBank speaker not yet run.
 - **Gate TTY pre-run confirmation on both `stdin.isatty()` and `stdout.isatty()` (and pass
   backend options conditionally).** Non-interactive test and Slurm invocations skip prompting,
   and `init` avoids passing `sandbox`/`allow_api_billing` kwargs to `StubAgentBackend`.
+
+## 2026-12-17: size-cap feedback for torch_distribution agents (branch worker-cap-feedback)
+
+From the first RefBank speaker run on Della (768-D responses), and the fix on this branch.
+
+- **Put a 768-D harness `run_dir` on GRIFFITHS scratch (`/scratch/gpfs/GRIFFITHS/benpry/`), not
+  Della home.** Home is near quota, and such a run writes gigabytes.
+- **Refresh the Claude OAuth token on the login node, over ssh to `$SLURM_SUBMIT_HOST`.** On
+  compute nodes `claude -p` cannot refresh it (401 through the proxy).
+- **Export `REDIVIS_API_TOKEN` where non-interactive shells see it.** It lives in `.bash_profile`,
+  which non-interactive ssh does not load.
+- **Give 768-D runs with a critic at least 64 GB of RAM.** The critic wrote a ~7.4 GB
+  `replicates.npz` per round and the job peaked at 56.6 GB.
+- **Tell agents a cap's numbers, not just that something failed.** The worker's byte cap
+  rejected 5 of 6 round-1 proposals (3-component 768-D mixtures, 4,611 values per trial over a
+  4,096 budget) as "the model's worker returned an invalid result", and repairs repeated the
+  mistake. Now the prompt states the per-trial budget, and `SizeCapExceeded` reasons give the
+  model's size and the cap, per trial and in all; `validate` (so `check-model`) applies the byte
+  cap too.
+- **Compute agent-facing budgets from the visible split and the config only; never echo what a
+  model sent for held-out trials.** Held-out contexts hold earlier held-out responses, so the
+  size of a held-out reply is a channel model code controls. A held-out cap failure says only
+  that it was the size cap and repeats the visible-size budget.
+- **PyTorch broadcasts `Normal`'s `loc` and `scale` to one shape at construction, so a shared
+  `scale` does not shrink the wire buffer.** Count 2·K·D + K values per trial for a K-component
+  D-dimensional mixture (`docs/design.md` had claimed a shared scale doubled the trials).
+- **Re-raise a wrapped `ContractViolation` as `type(exc)(...)`** so subclasses such as
+  `SizeCapExceeded` survive the "at params ..." prefix and name the `error_type` in `run.log`.
+- **An empty `_RoundSnapshot` lets a fast test build a proposer prompt from an opened `Run`**
+  without seeding the zoo (which spawns workers).
+- **Make a self-check apply caps at the same draw count as the worker.** The worker caps all S
+  draws of a reply together; a check at one draw is looser for S > 1, so it may pass a model the
+  worker rejects. A peek at a refused reply's first bytes tells a malformed spec from values
+  over the byte cap without reading the rest.
