@@ -245,7 +245,7 @@ TASK = ScalarNormalTask()
     assert "acceptance=pareto_frontier" in text
     assert "rule=penalized" in text
     assert "round 001 critic started incumbent=seed__intercept_only" in text
-    assert "round 001 critic ok stats=1 significant=1" in text
+    assert "round 001 critic ok stats=1 computed=1 failed=0 significant=1" in text
     assert "round_001/slot_0 (initial) rejected role=simplify gate=Acceptance" in text
     assert "round 001 complete leader=seed__intercept_only" in text
     assert "penalized_score=" in text

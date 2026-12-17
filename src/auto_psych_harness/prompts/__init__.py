@@ -106,13 +106,17 @@ def misfit_summary(report: CriticReport, *, incumbent: str, top: int) -> str:
 
 
 def critic_prompt(*, task_description: str, incumbent_summary: str, group_column: str, max_stats: int,
-                  per_stat_timeout_s: float, n_bootstrap: int) -> str:
-    """The critic agent's full prompt (``critic.md``); ``n_bootstrap``, the number of human
-    bootstrap resamples each statistic is scored on, sets the tables in its timing check."""
+                  per_stat_timeout_s: float, n_bootstrap: int, n_replicates: int) -> str:
+    """The critic agent's full prompt (``critic.md``). Each statistic is scored on
+    ``n_bootstrap + n_replicates + 1`` tables (the human bootstraps, the replicates and the
+    visible table) within ``per_stat_timeout_s``: those counts set the tables in its timing
+    check and the time per table it states."""
+    n_tables = n_bootstrap + n_replicates + 1
     return Template(_template("critic.md")).substitute(
         task_description=task_description.strip(), incumbent_summary=incumbent_summary.strip(),
         group_column=group_column, max_stats=max_stats, per_stat_timeout_s=f"{per_stat_timeout_s:g}",
-        n_bootstrap=n_bootstrap,
+        n_bootstrap=n_bootstrap, n_replicates=n_replicates,
+        ms_per_table=f"{1000 * per_stat_timeout_s / n_tables:.2g}",
     ).rstrip() + "\n"
 
 

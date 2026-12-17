@@ -81,7 +81,6 @@ from auto_psych_harness.complexity import CodeComplexity, try_measure_complexity
 from auto_psych_harness.config import CRITIC_ALPHA, RunConfig
 from auto_psych_harness.contracts import get_contract
 from auto_psych_harness.critic import (
-    DEFAULT_PER_STAT_TIMEOUT_S,
     MAX_STATS,
     CriticReport,
     evaluate_statistics,
@@ -762,14 +761,17 @@ class Run:
            predictions (``replicates.json`` for scalar responses or ``replicates.npz`` for
            vector/tensor responses; ``_visible_replicates``).
         2. The critic agent gets a workspace with the visible data, the replicates, the last
-           scored critique's statistics and report (``prepare_critic_workspace``), and a prompt
+           scored critique's statistics and report, failed or not (``prepare_critic_workspace``,
+           ``_previous_critique``), and a prompt
            with the incumbent's hypothesis and fitted parameters. It writes ``stat_*.py``.
         3. The harness scores them in sandboxed workers against the visible data, the
            replicates and whole-group bootstraps of the visible data (``evaluate_statistics``).
 
         No step reads hidden or lockbox data. ``critic.json`` ends the stage: ``ok`` (with the
-        report), ``failed`` (the incumbent could not predict, or the critic broke the
-        statistic contract) or ``unfinished``. On resume the agent is not called again once
+        report; at least one statistic computed), ``failed`` (the incumbent could not predict,
+        the critic broke the statistic contract, or no statistic could be computed: none
+        written or every one errored, with the report kept) or ``unfinished``. Only ``ok``
+        reaches the proposer prompts. On resume the agent is not called again once
         ``agent.json`` exists, so its cost is charged once; steps 1 and 3 run model or critic
         code under attempt markers, so a step interrupted once runs again, and one interrupted
         ``MAX_ATTEMPTS`` times gives up the critic for this round."""
@@ -785,9 +787,11 @@ class Run:
             if record["status"] == "ok":
                 report = CriticReport.from_record(record["report"])
                 sig = [res.name for res in report.results if res.significant]
+                n_failed = sum(1 for res in report.results if res.error)
                 misfits = f" misfits={sig}" if sig else ""
                 self.run_log.log(
-                    f"round {r:03d} critic ok stats={len(report.results)} significant={len(sig)}{misfits}"
+                    f"round {r:03d} critic ok stats={len(report.results)} "
+                    f"computed={len(report.results) - n_failed} failed={n_failed} significant={len(sig)}{misfits}"
                 )
             else:
                 self.run_log.log(
@@ -836,7 +840,15 @@ class Run:
         if isinstance(report, str):
             return {"status": "failed", "attempts": attempts, "reason": report}
         write_text_atomic(cdir / "critiques.md", render_critiques_md(report))
-        return {"status": "ok", "attempts": attempts, "report": report.to_record()}
+        scored = {"attempts": attempts, "report": report.to_record()}
+        if not report.results:
+            return {"status": "failed", "reason": "the critic wrote no statistics", **scored}
+        if all(res.error for res in report.results):   # proposers must not read this as "no misfits"
+            first = report.results[0]
+            return {"status": "failed", **scored,
+                    "reason": (f"none of the critic's {len(report.results)} statistics could be computed; "
+                               f"{first.name}: {first.error}")}
+        return {"status": "ok", **scored}
 
     @staticmethod
     def _marked(marker: Path, work: Any) -> tuple[Any, int]:
@@ -896,7 +908,8 @@ class Run:
                                f"Hypothesis: {entry.origin()['hypothesis'].strip() or '(none given)'}\n\n"
                                f"Parameters fitted to the visible data: {params}"),
             group_column=self.task.group_column, max_stats=MAX_STATS,
-            per_stat_timeout_s=DEFAULT_PER_STAT_TIMEOUT_S, n_bootstrap=self.cfg.critic.n_bootstrap)
+            per_stat_timeout_s=self.cfg.critic.per_stat_timeout_s, n_bootstrap=self.cfg.critic.n_bootstrap,
+            n_replicates=self.cfg.critic.n_replicates)
         self._acquire_budget_slot()
         try:
             shutil.rmtree(workspace, ignore_errors=True)
@@ -914,11 +927,13 @@ class Run:
         write_json(cdir / "agent.json", {"call_id": call_id, **outcome.to_record()})
 
     def _previous_critique(self, r: int) -> tuple[Path | None, CriticReport | None]:
-        """The workspace and report of the latest earlier round whose critique was scored."""
+        """The workspace and report of the latest earlier round whose critique was scored,
+        including one that failed because none of its statistics could be computed (so the
+        next critic sees their errors)."""
         for q in range(r - 1, 0, -1):
             path = self.dir / "rounds" / f"round_{q:03d}" / "critic" / "critic.json"
-            if path.exists() and read_json(path)["status"] == "ok":
-                return path.parent / "workspace", CriticReport.from_record(read_json(path)["report"])
+            if path.exists() and "report" in (record := read_json(path)):
+                return path.parent / "workspace", CriticReport.from_record(record["report"])
         return None, None
 
     def _evaluate_critic(self, workspace: Path, human: Any, frames: list, r: int) -> CriticReport | str:
@@ -932,6 +947,7 @@ class Run:
                 workspace, human, frames, group_column=self.task.group_column,
                 n_bootstrap=self.cfg.critic.n_bootstrap, alpha=CRITIC_ALPHA,
                 seed=derived_seed(self.cfg.split.seed, f"critic_bootstrap_{r:03d}"),
+                per_stat_timeout_s=self.cfg.critic.per_stat_timeout_s,
                 sandbox=self.cfg.sandbox, blocked_paths=(self.cfg.task.parent, self.dir))
         except ContractViolation as exc:
             return f"the critic's statistics are unreadable: {exc}"

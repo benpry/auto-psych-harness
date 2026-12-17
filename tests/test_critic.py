@@ -778,9 +778,35 @@ class TestCriticPrompts:
         from auto_psych_harness.prompts import critic_prompt
 
         text = critic_prompt(task_description="TASK TEXT", incumbent_summary="INCUMBENT TEXT",
-                             group_column="stimulus", max_stats=12, per_stat_timeout_s=2.0, n_bootstrap=37)
+                             group_column="stimulus", max_stats=12, per_stat_timeout_s=2.0, n_bootstrap=37,
+                             n_replicates=62)
         assert "TASK TEXT" in text and "INCUMBENT TEXT" in text and "stimulus" in text
         assert "$" not in text
+
+    def test_every_table_read_in_the_critic_prompt_gives_the_types_statistics_are_scored_on(
+            self, tmp_path, monkeypatch):
+        """pandas' default ``read_json`` turns digit strings into integers: a real critic read
+        ``game_id`` ("1000") as int64, wrote ``game_id % 10``, and every statistic raised
+        TypeError when scored on the string ids the harness passes."""
+        import re
+
+        from auto_psych_harness.prompts import critic_prompt
+
+        human = pd.DataFrame({"game_id": ["1000", "1000", "1010"], "rep_num": [1, 2, 1],
+                              "modified": [3, 4, 5], "y": [[0.5, 1.0], [0.25, 0.0], [1.0, 1.0]]})
+        prepare_critic_workspace(tmp_path, visible_df=human, replicate_dfs=[human])
+        text = critic_prompt(task_description="T", incumbent_summary="I", group_column="game_id", max_stats=12,
+                             per_stat_timeout_s=2.0, n_bootstrap=37,
+                             n_replicates=62)
+        calls = re.findall(r"read_json\(([^()]*)\)", text)
+        assert len(calls) >= 2
+        monkeypatch.chdir(tmp_path)
+        for args in calls:
+            # eval of the harness's own prompt text (no outside input), as the agent would run it
+            read = eval(f"pd.read_json({args})", {"pd": pd, "p": "data/replicates/rep_0000.jsonl"})  # noqa: S307
+            for column in human.columns:
+                assert list(read[column]) == list(human[column]), (args, column)
+                assert type(read[column].iloc[0]) is type(human[column].iloc[0]), (args, column)
 
     def test_the_critic_prompt_says_no_misfit_is_a_result_to_write_early_and_how_to_time_a_statistic(self):
         """The first real critic call explored for ~70 tool calls before writing anything, on an
@@ -788,9 +814,13 @@ class TestCriticPrompts:
         from auto_psych_harness.prompts import critic_prompt
 
         text = critic_prompt(task_description="T", incumbent_summary="I", group_column="g", max_stats=12,
-                             per_stat_timeout_s=2.0, n_bootstrap=37)
+                             per_stat_timeout_s=2.0, n_bootstrap=37,
+                             n_replicates=62)
         assert "no substantial misfit is a valid" in text
         assert "first `stat_*.py` early" in text
-        # A command that times a statistic on as many tables as the harness scores it on.
-        assert "time.perf_counter()" in text and "[human] * (37 + 1)" in text
-        assert "data/replicates/rep_*.jsonl" in text and "test_statistic(" in text
+        # A command that times a statistic on as many tables as the harness scores it on, with
+        # the visible table standing in for every one of them: the replicates have its shape, and
+        # reading 200 replicate files of 768-D embeddings took a real critic many minutes.
+        assert "time.perf_counter()" in text and "[human] * (37 + 62 + 1)" in text
+        assert "glob" not in text and "test_statistic(" in text
+        assert "about 20 ms per table" in text   # 2 s over 100 tables

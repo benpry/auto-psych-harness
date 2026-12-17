@@ -60,7 +60,7 @@ def test_the_toy_runs_end_to_end_with_the_critic_on(cfg):
     # The critic saw the incumbent's description and visible data with its replicates.
     critic_prompt = prompt(cfg, "round_001/critic")
     assert "seed__bias" in critic_prompt and "fixed rate" in critic_prompt
-    assert f"[human] * ({cfg.critic.n_bootstrap} + 1)" in critic_prompt   # its timing check uses the run's count
+    assert f"[human] * ({cfg.critic.n_bootstrap} + {cfg.critic.n_replicates} + 1)" in critic_prompt   # its timing check uses the run's count
     ws = cfg.run_dir / "rounds/round_001/critic/workspace"
     assert len(list((ws / "data/replicates").glob("rep_*.jsonl"))) == 100
     assert (cfg.run_dir / "rounds/round_001/critic/critiques.md").read_text().count("stat_") >= 2
@@ -219,7 +219,9 @@ def test_a_critic_stage_interrupted_twice_is_given_up_for_the_round_and_recorded
     assert MISFITS not in prompt(cfg, "round_001/slot_0")
     assert backend.call_ids.count("round_001/critic") == (1 if agent_called else 0)
     assert critic_calls(cfg).count("round_001/critic") == (1 if agent_called else 0)
-    assert critic_record(cfg, 2)["status"] == "ok"   # the next round's critic runs as usual
+    # The next round's critic runs as usual: the stub writes nothing for it and round 1 left no
+    # statistics to carry over, so it is scored and fails for having none.
+    assert critic_record(cfg, 2)["reason"] == "the critic wrote no statistics"
     assert read_json(cfg.run_dir / "rounds/round_001/round_complete.json")["round"] == 1
 
 
@@ -232,6 +234,69 @@ def test_a_critic_that_writes_too_many_statistics_fails_for_the_round(cfg, tmp_p
     record = critic_record(cfg, 1)
     assert record["status"] == "failed" and "13" in record["reason"]
     assert MISFITS not in prompt(cfg, "round_001/slot_0")
+
+
+def write_stats(directory, **bodies):
+    """``stat_<name>.py`` files in ``directory``, each returning ``body`` from ``test_statistic``."""
+    directory.mkdir()
+    for name, body in bodies.items():
+        (directory / f"stat_{name}.py").write_text(
+            f"DESCRIPTION = 'd'\ndef test_statistic(df):\n    return {body}\n")
+    return directory
+
+
+def test_a_critic_whose_every_statistic_errors_fails_for_the_round_and_proposers_hear_nothing(cfg, tmp_path):
+    # As in a real run: integer arithmetic on a column of strings raises in every statistic.
+    stats = write_stats(tmp_path / "broken", digits="float((df['stimulus'].to_numpy() % 10).mean())",
+                        boom="1 / 0")
+    run(cfg, backend=stub(cfg, **{"round_001/critic": stats}))
+    record = critic_record(cfg, 1)
+    assert record["status"] == "failed"
+    assert record["reason"].startswith("none of the critic's 2 statistics could be computed")
+    assert "stat_boom: ZeroDivisionError" in record["reason"]
+    errors = {name: res.error for name, res in results(record).items()}   # the report is kept
+    assert "TypeError" in errors["stat_digits"] and "ZeroDivisionError" in errors["stat_boom"]
+    log = (cfg.run_dir / "run.log").read_text()
+    assert "round 001 critic failed reason=none of the critic's 2 statistics" in log
+    assert "round 001 critic ok" not in log
+    assert "Failed statistics" in (cfg.run_dir / "rounds/round_001/critic/critiques.md").read_text()
+    for call_id in ("round_001/slot_0", "round_001/slot_1", "round_001/slot_2"):
+        assert MISFITS not in prompt(cfg, call_id)
+
+
+def test_the_next_critic_sees_the_errors_of_a_critique_whose_every_statistic_failed(cfg, tmp_path):
+    stats = write_stats(tmp_path / "broken", boom="1 / 0")
+    run(cfg, backend=stub(cfg, **{"round_001/critic": stats}))
+    ws = cfg.run_dir / "rounds/round_002/critic/workspace"
+    previous = CriticReport.from_record(read_json(ws / "previous_results.json"))
+    assert [(r.name, r.error.split(":")[0]) for r in previous.results] == [("stat_boom", "ZeroDivisionError")]
+    assert not list(ws.glob("stat_*.py"))   # a failed statistic is not carried over
+
+
+def test_the_configured_per_statistic_time_limit_is_enforced_and_told_to_the_critic(cfg, tmp_path):
+    cfg = replace(cfg, critic=replace(cfg.critic, per_stat_timeout_s=0.3))
+    stats = write_stats(tmp_path / "slow", slow="__import__('time').sleep(0.01) or 0.0",
+                        yes="float(df['choice'].mean())")
+    run(cfg, backend=stub(cfg, **{"round_001/critic": stats}))
+    record = critic_record(cfg, 1)
+    assert results(record)["stat_slow"].error == "statistic exceeded time limit of 0.3 s"
+    assert not results(record)["stat_yes"].error
+    assert "time limit (`0.3` s" in prompt(cfg, "round_001/critic")
+
+
+def test_a_critic_with_some_failed_statistics_is_ok_and_the_log_counts_the_failures(cfg, tmp_path):
+    stats = write_stats(tmp_path / "some", yes="float(df['choice'].mean())", boom="1 / 0")
+    run(cfg, backend=stub(cfg, **{"round_001/critic": stats}))
+    assert critic_record(cfg, 1)["status"] == "ok"
+    log = (cfg.run_dir / "run.log").read_text()
+    assert "round 001 critic ok stats=2 computed=1 failed=1 significant=" in log
+
+
+def test_a_critic_that_writes_no_statistics_fails_for_the_round(cfg):
+    proposals = {k: v for k, v in cfg.agent.options["proposals"].items() if k != "round_001/critic"}
+    run(cfg, backend=StubAgentBackend(proposals))
+    record = critic_record(cfg, 1)
+    assert record["status"] == "failed" and record["reason"] == "the critic wrote no statistics"
 
 
 class RemovesItsWorkspace:

@@ -21,6 +21,7 @@ from typing import Any
 import yaml
 
 from auto_psych_harness.contracts import CONTRACTS, get_contract
+from auto_psych_harness.critic.evaluator import DEFAULT_PER_STAT_TIMEOUT_S
 from auto_psych_harness.critic.scoring import validate_critic_params
 from auto_psych_harness.fitting import get_fitter
 from auto_psych_harness.gates import ACCEPTANCE_POLICIES, AcceptanceConfig
@@ -63,9 +64,11 @@ class CriticConfig:
     n_replicates: int = 200   # datasets simulated from the incumbent's fit to the visible data
     n_bootstrap: int = 200    # whole-group bootstrap resamples of the visible human data
     top_misfits: int = 5      # how many of the largest misfits go into the proposer prompts
+    # Wall-clock seconds each statistic gets for all its tables (visible, replicates, bootstraps).
+    per_stat_timeout_s: float = DEFAULT_PER_STAT_TIMEOUT_S
 
 
-CRITIC_KEYS = {"enabled", "n_replicates", "n_bootstrap", "top_misfits"}
+CRITIC_KEYS = {"enabled", "n_replicates", "n_bootstrap", "top_misfits", "per_stat_timeout_s"}
 
 
 @dataclass(frozen=True)
@@ -278,8 +281,8 @@ def _split(path: Path, raw: Any) -> SplitConfig:
 def _critic(path: Path, raw: Any, contract: str) -> CriticConfig:
     """Check the ``critic`` mapping: its keys, an ``enabled`` boolean, integer counts
     (``n_replicates`` small enough a p-value cannot reach ``CRITIC_ALPHA`` is refused), a
-    positive ``top_misfits``; an enabled critic needs the ``predictive`` or
-    ``torch_distribution`` contract."""
+    positive ``top_misfits``, a positive finite ``per_stat_timeout_s``; an enabled critic
+    needs the ``predictive`` or ``torch_distribution`` contract."""
     if raw is None:
         return CriticConfig()
     if not isinstance(raw, dict):
@@ -287,6 +290,9 @@ def _critic(path: Path, raw: Any, contract: str) -> CriticConfig:
     unknown = [k for k in raw if k not in CRITIC_KEYS]
     if unknown:
         raise ValueError(f"{path}: unknown critic keys {unknown}; known: {sorted(CRITIC_KEYS)}")
+    if "per_stat_timeout_s" in raw:
+        raw = {**raw, "per_stat_timeout_s": _finite_number(path, "critic.per_stat_timeout_s",
+                                                            raw["per_stat_timeout_s"])}
     critic = CriticConfig(**raw)
     if not isinstance(critic.enabled, bool):
         raise ValueError(f"{path}: critic.enabled must be a boolean")

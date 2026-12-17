@@ -314,6 +314,7 @@ def test_critic_prompt_documents_vector_column_handling():
         max_stats=12,
         per_stat_timeout_s=2.0,
         n_bootstrap=20,
+        n_replicates=40,
     )
     assert "np.stack(" in text
     assert "$" not in text

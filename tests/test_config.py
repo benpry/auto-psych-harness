@@ -481,12 +481,14 @@ def test_the_critic_is_off_by_default_and_an_existing_config_keeps_its_hash():
 
 def test_critic_config_defaults_and_overrides(tmp_path):
     default = load_config(write(tmp_path)).critic
-    assert (default.enabled, default.n_replicates, default.n_bootstrap, default.top_misfits) == (False, 200, 200, 5)
+    assert (default.enabled, default.n_replicates, default.n_bootstrap, default.top_misfits,
+            default.per_stat_timeout_s) == (False, 200, 200, 5, 2.0)
     cfg = load_config(write(tmp_path, critic={"enabled": True, "n_replicates": 60, "n_bootstrap": 30,
-                                              "top_misfits": 2}))
-    assert (cfg.critic.enabled, cfg.critic.n_replicates, cfg.critic.n_bootstrap, cfg.critic.top_misfits) == (
-        True, 60, 30, 2)
-    assert cfg.to_record()["critic"] == {"enabled": True, "n_replicates": 60, "n_bootstrap": 30, "top_misfits": 2}
+                                              "top_misfits": 2, "per_stat_timeout_s": 90}))
+    assert (cfg.critic.enabled, cfg.critic.n_replicates, cfg.critic.n_bootstrap, cfg.critic.top_misfits,
+            cfg.critic.per_stat_timeout_s) == (True, 60, 30, 2, 90.0)
+    assert cfg.to_record()["critic"] == {"enabled": True, "n_replicates": 60, "n_bootstrap": 30, "top_misfits": 2,
+                                         "per_stat_timeout_s": 90.0}
     assert cfg.config_hash != load_config(write(tmp_path)).config_hash
 
 
@@ -504,6 +506,11 @@ def test_critic_config_defaults_and_overrides(tmp_path):
         ({"top_misfits": 0}, "top_misfits"),
         ({"top_misfits": True}, "top_misfits"),
         ({"top_misfits": 2.5}, "top_misfits"),
+        ({"per_stat_timeout_s": 0}, "critic.per_stat_timeout_s must be a positive finite number"),
+        ({"per_stat_timeout_s": -1.0}, "critic.per_stat_timeout_s must be a positive finite number"),
+        ({"per_stat_timeout_s": float("inf")}, "critic.per_stat_timeout_s must be a positive finite number"),
+        ({"per_stat_timeout_s": "60"}, "critic.per_stat_timeout_s must be a positive finite number"),
+        ({"per_stat_timeout_s": True}, "critic.per_stat_timeout_s must be a positive finite number"),
         ({"alpha": 0.1}, "unknown critic keys"),
     ],
 )
