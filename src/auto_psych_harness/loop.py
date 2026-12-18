@@ -18,7 +18,9 @@
 3. **Rounds.** With ``critic.enabled``, the critic stage runs first
    (``critic_stage``): a critic agent writes test statistics, which the
    harness scores against replicates of the incumbent on the visible data
-   only, and the top misfits go into every proposer prompt of the round.
+   only (a critic none of whose statistics computed gets one repair call
+   with their errors), and the top misfits go into every proposer prompt of
+   the round.
    Each slot gets a role from ``cfg.roles`` or ``roles.default_roles``
    (``explore``, ``refine_best``, ``refine_other``, ``simplify``, or custom
    roles). Its agent is called with a fresh workspace (visible data only)
@@ -71,7 +73,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -101,7 +103,15 @@ from auto_psych_harness.gates import (
 )
 from auto_psych_harness.ledger import Ledger
 from auto_psych_harness.modelfile import ModelFile, read_model_file
-from auto_psych_harness.prompts import critic_prompt, ledger_digest, misfit_summary, proposer_prompt, role_brief, zoo_table
+from auto_psych_harness.prompts import (
+    critic_prompt,
+    critic_repair_prompt,
+    ledger_digest,
+    misfit_summary,
+    proposer_prompt,
+    role_brief,
+    zoo_table,
+)
 from auto_psych_harness.ranking import ComplexityPenaltyConfig, RankRow, rank, select_winner
 from auto_psych_harness.records import SCHEMA_VERSION, read_json, write_json, write_table, write_text_atomic
 from auto_psych_harness.roles import Role, default_roles
@@ -766,21 +776,28 @@ class Run:
            with the incumbent's hypothesis and fitted parameters. It writes ``stat_*.py``.
         3. The harness scores them in sandboxed workers against the visible data, the
            replicates and whole-group bootstraps of the visible data (``evaluate_statistics``).
+        4. If no statistic could be computed (none written, or every one errored), the critic
+           gets one repair call, ``round_RRR/critic/repair`` (prompt and ``agent.json`` in
+           ``critic/repair/``), in the same workspace, under the budget like any call: its
+           prompt gives each statistic's name and error and the rules a statistic must meet,
+           then the original prompt (``critic_repair_prompt``). Its statistics are then scored
+           as in step 3. The first scoring's outcome is kept in ``before_repair.json`` while
+           the repair runs, and in ``critic.json`` as ``before_repair``.
 
         No step reads hidden or lockbox data. ``critic.json`` ends the stage: ``ok`` (with the
         report; at least one statistic computed), ``failed`` (the incumbent could not predict,
-        the critic broke the statistic contract, or no statistic could be computed: none
-        written or every one errored, with the report kept) or ``unfinished``. Only ``ok``
-        reaches the proposer prompts. On resume the agent is not called again once
-        ``agent.json`` exists, so its cost is charged once; steps 1 and 3 run model or critic
-        code under attempt markers, so a step interrupted once runs again, and one interrupted
-        ``MAX_ATTEMPTS`` times gives up the critic for this round."""
+        the critic broke the statistic contract, or no statistic could be computed, even after
+        the repair: none written or every one errored, with the report kept) or ``unfinished``.
+        Only ``ok`` reaches the proposer prompts. On resume an agent call is not made again once
+        its ``agent.json`` exists, so its cost is charged once; steps 1, 3 and 4's scoring run
+        model or critic code under attempt markers, so a step interrupted once runs again, and
+        one interrupted ``MAX_ATTEMPTS`` times gives up the critic for this round."""
         cdir = self.dir / "rounds" / f"round_{r:03d}" / "critic"
         ran_critic = not (cdir / "critic.json").exists()
         if ran_critic:
             self.run_log.log(f"round {r:03d} critic started incumbent={incumbent}")
             write_json(cdir / "critic.json", {"round": r, "incumbent": incumbent, **self._critique(r, cdir, incumbent)})
-            for marker in ("replicating.json", "evaluating.json"):
+            for marker in ("replicating.json", "evaluating.json", "repair/evaluating.json", "before_repair.json"):
                 (cdir / marker).unlink(missing_ok=True)
         record = read_json(cdir / "critic.json")
         if ran_critic:
@@ -828,12 +845,35 @@ class Run:
         workspace = cdir / "workspace"
         if not (cdir / "agent.json").exists():
             self._call_critic(r, cdir, workspace, entry, human, frames)
+        before_repair = cdir / "before_repair.json"
+        if before_repair.exists():   # resumed during the repair: the first scoring is recorded
+            outcome = read_json(before_repair)
+        else:
+            outcome = self._score_critique(cdir / "evaluating.json", cdir, workspace, human, frames, r)
+        if not (outcome["status"] == "failed" and "report" in outcome):   # only "nothing computed" is repaired
+            return outcome
+        write_json(before_repair, outcome)
+        (cdir / "evaluating.json").unlink(missing_ok=True)
+        rdir = cdir / "repair"
+        if not (rdir / "agent.json").exists():
+            prompt = critic_repair_prompt(
+                report=CriticReport.from_record(outcome["report"]), per_stat_timeout_s=self.cfg.critic.per_stat_timeout_s,
+                n_bootstrap=self.cfg.critic.n_bootstrap, n_replicates=self.cfg.critic.n_replicates,
+                original=(cdir / "prompt.md").read_text(encoding="utf-8"))
+            agent = self._critic_agent(f"round_{r:03d}/critic/repair", rdir, workspace, prompt)
+            self.run_log.log(f"round {r:03d} critic repair agent_status={agent.status} reason={outcome['reason']}")
+        return {**self._score_critique(rdir / "evaluating.json", cdir, workspace, human, frames, r),
+                "before_repair": outcome}
+
+    def _score_critique(self, marker: Path, cdir: Path, workspace: Path, human: Any, frames: list, r: int) -> dict:
+        """Score the statistics in ``workspace`` under the attempt ``marker`` and write
+        ``critiques.md``; the outcome record of one scoring, the first or the repair's (see
+        ``critic_stage``). It is ``failed`` with the report only when no statistic was computed."""
         n_stats = len(list(workspace.glob("stat_*.py")))
         if n_stats > MAX_STATS:
             return {"status": "failed", "attempts": 0,
                     "reason": f"the critic wrote {n_stats} statistics; at most {MAX_STATS} are allowed"}
-        report, attempts = self._marked(cdir / "evaluating.json",
-                                        lambda: self._evaluate_critic(workspace, human, frames, r))
+        report, attempts = self._marked(marker, lambda: self._evaluate_critic(workspace, human, frames, r))
         if report is None:
             return {"status": "unfinished", "attempts": attempts,
                     "reason": f"scoring the critic's statistics did not finish in {attempts} attempts"}
@@ -898,8 +938,7 @@ class Run:
                                    seed=seed)
 
     def _call_critic(self, r: int, cdir: Path, workspace: Path, entry: ZooEntry, human: Any, frames: list) -> None:
-        """The critic agent's call, under the budget as a slot's call is; ``agent.json`` ends it."""
-        call_id = f"round_{r:03d}/critic"
+        """The critic agent's first call, in a freshly staged ``workspace``."""
         previous_dir, previous_report = self._previous_critique(r)
         params = ", ".join(f"{k}={v:.4g}" for k, v in entry.fit().params.items()) or "none"
         prompt = critic_prompt(
@@ -910,12 +949,24 @@ class Run:
             group_column=self.task.group_column, max_stats=MAX_STATS,
             per_stat_timeout_s=self.cfg.critic.per_stat_timeout_s, n_bootstrap=self.cfg.critic.n_bootstrap,
             n_replicates=self.cfg.critic.n_replicates)
-        self._acquire_budget_slot()
-        try:
+
+        def stage() -> None:
             shutil.rmtree(workspace, ignore_errors=True)
             prepare_critic_workspace(workspace, visible_df=human, replicate_dfs=frames,
                                      previous_stat_dir=previous_dir, previous_report=previous_report)
-            write_text_atomic(cdir / "prompt.md", prompt)
+
+        self._critic_agent(f"round_{r:03d}/critic", cdir, workspace, prompt, stage=stage)
+
+    def _critic_agent(self, call_id: str, adir: Path, workspace: Path, prompt: str,
+                      stage: Callable[[], None] | None = None) -> AgentOutcome:
+        """One critic agent call (the first or its repair) in ``workspace``, under the budget as
+        a slot's call is, with its prompt in ``adir/prompt.md``; ``stage`` (if given) prepares
+        the workspace once the budget allows the call. ``agent.json`` in ``adir`` ends it."""
+        self._acquire_budget_slot()
+        try:
+            if stage is not None:
+                stage()
+            write_text_atomic(adir / "prompt.md", prompt)
             outcome = self.backend.run(AgentCall(
                 call_id=call_id, prompt=prompt, workspace=workspace, model_filename="stat_critic.py",
                 model=self.cfg.agent.model, timeout_s=self.cfg.agent.timeout_s,
@@ -924,7 +975,8 @@ class Run:
         finally:
             self._release_budget_slot()
         self._check_outcome(call_id, outcome)
-        write_json(cdir / "agent.json", {"call_id": call_id, **outcome.to_record()})
+        write_json(adir / "agent.json", {"call_id": call_id, **outcome.to_record()})
+        return outcome
 
     def _previous_critique(self, r: int) -> tuple[Path | None, CriticReport | None]:
         """The workspace and report of the latest earlier round whose critique was scored,

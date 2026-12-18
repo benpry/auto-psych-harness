@@ -868,3 +868,36 @@ class TestCriticPrompts:
         assert "time.perf_counter()" in text and "[human] * (37 + 1) + [rep] * 62" in text
         assert "test_statistic(t.copy(deep=True))" in text
         assert "about 20 ms per table" in text   # 2 s over 100 tables
+
+    @pytest.mark.parametrize("timeout_s, n, expected", [(60.0, 200, "about 150 ms"), (600.0, 200, "about 1500 ms"),
+                                                         (0.3, 100, "about 1.5 ms")])
+    def test_the_critic_prompt_states_the_time_per_table_as_a_plain_number(self, timeout_s, n, expected):
+        """``.2g`` printed RefBank's 60 s over 401 tables as "1.5e+02 ms"."""
+        from auto_psych_harness.prompts import critic_prompt
+
+        text = critic_prompt(task_description="T", incumbent_summary="I", group_column="g", max_stats=12,
+                             per_stat_timeout_s=timeout_s, n_bootstrap=n, n_replicates=n)
+        assert f"{expected} per table" in text
+
+    def test_the_critic_repair_prompt_gives_each_statistics_error_the_rules_and_the_original_prompt(self):
+        """A critic none of whose statistics computed gets one repair call, as a proposer does."""
+        from auto_psych_harness.prompts import critic_repair_prompt
+
+        report = _report(StatisticResult("stat_slow", "d", error="statistic exceeded time limit of 2 s"),
+                         StatisticResult("stat_digits", "d", error="TypeError: not all arguments converted"))
+        text = critic_repair_prompt(report=report, per_stat_timeout_s=60.0, n_bootstrap=200, n_replicates=200,
+                                    original="ORIGINAL PROMPT\n")
+        assert "- `stat_slow`: statistic exceeded time limit of 2 s" in text
+        assert "- `stat_digits`: TypeError: not all arguments converted" in text
+        assert "none of" in text.lower() and "`stat_*.py` files are still in your workspace" in text
+        assert "one finite float" in text and "401 tables" in text and "60 s" in text
+        assert "about 150 ms per table" in text
+        assert text.index("stat_slow") < text.index("ORIGINAL PROMPT") and text.endswith("ORIGINAL PROMPT\n")
+        assert "$" not in text
+
+    def test_the_critic_repair_prompt_says_when_no_statistic_was_written(self):
+        from auto_psych_harness.prompts import critic_repair_prompt
+
+        text = critic_repair_prompt(report=_report(), per_stat_timeout_s=2.0, n_bootstrap=50, n_replicates=100,
+                                    original="ORIGINAL")
+        assert "You wrote no `stat_*.py` file" in text and "ORIGINAL" in text and "$" not in text

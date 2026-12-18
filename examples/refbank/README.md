@@ -282,6 +282,14 @@ vectors (a hashed bag of words plus a direction set by the target image) and 8-D
 (none for `img_12`, as if its file were missing). Every speaker config uses `torch_mle` and
 `min_scale: 0.01`.
 
+**A real search** on the speaker task uncomments the agent, budget and critic lines in
+`config_speaker.yaml` or `config_speaker_clip.yaml`, as for the listener (above). The critic line
+sets `per_stat_timeout_s: 60`. Each critic statistic runs on 401 tables (the visible table, 200
+replicates and 200 bootstrap resamples), and the 2 s default allows about 5 ms per table, but
+stacking one table's 768-D utterance embeddings into an array alone takes a few ms. In a real
+run at 2 s, the critic's first statistics timed out, and later critics cut their statistics down
+to a few dimensions and games to fit. With 60 s, each table gets about 150 ms.
+
 ### Seeds
 
 Speaker seeds (`task/seeds/speaker/torch_distribution/`, and `seeds/speaker_clip/` with CLIP):
