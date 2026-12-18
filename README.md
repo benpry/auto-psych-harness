@@ -1,105 +1,108 @@
 # auto-psych-harness
 
-A harness for agent-driven cognitive modeling on a fixed dataset. Coding agents propose candidate
-models as Python files. The harness fits each one, scores it on held-out groups, admits or rejects
-it through gates, and ranks the zoo, for a set number of rounds. At the end it scores a lockbox
-once.
+The harness lets coding agents search for cognitive models of a fixed behavioral dataset.
 
-The task, the model contract, the fitter and the agent backend are plug-ins chosen in each run's
-config. See `docs/design.md` for the interfaces.
+You give it a dataset and a few starting models. In each round, agents (Claude Code, Codex and
+others) read the data they are allowed to see and write new candidate models as Python files.
+The harness fits each candidate and scores it on data the agents never see. It admits or rejects
+the candidate through a series of checks ("gates") and ranks every admitted model. After the
+last round it picks a winner and scores every model, once, on a final held-back set of data
+(the "lockbox").
 
-**Status: steps 1 to 5 of the build plan are built.**
-What exists:
+The harness, not the agents, controls the data split, the fitting and the scoring. Agents are
+only given the data they may see, and agents and model code run in an OS sandbox that blocks
+the rest.
 
-- the `predictive` contract; the families `bernoulli`, `categorical_varying`, `poisson`,
-  `negative_binomial` and `sequential_action` (or a task's own, named `module:attribute`); the
-  fitters `mle`, `jax_mle` and `numpyro_nuts`;
-- the `torch_distribution` contract (allowlisted PyTorch distributions across a pickle-free JSON
-  schema + float64 binary wire protocol), its family `torch_distribution`, and its fitter
-  `torch_mle`;
-- the `sequential_step` contract (think-aloud's `step_prob`, with the harness's lapse, latent
-  filter and step-by-step held-out prediction), its family `sequential_step` and its fitter
-  `jax_mle_screened` (think-aloud's screened multistart);
-- `BaseTask` and `TabularTask` adapters in `task.py` (lazy CSV/Parquet/JSONL loading, `description_path`,
-  `seeds_dir`, `lenses_path`), plus optional `task: {path, ...options}` config mappings (`make_task`);
-- model workers that fit on visible data and predict held-out trials step by step, in the OS
-  sandbox (`bwrap` on Linux, Seatbelt on macOS); see `docs/sandbox.md`;
-- the agent backends `claude_code`, `codex`, `agy` and `opencode`, sandboxed, with usage limits,
-  token spend and an optional budget, and the `stub` backend for tests. Agents use subscription
-  logins only, never API billing, unless the config sets `agent: {allow_api_billing: true}`
-  (`opencode` needs it); on subscriptions, spend and budgets count API-equivalent usage, not
-  charges (`docs/sandbox.md`);
-- resume, a run manifest with the code commit, `run.log` (human-readable UTC progress log),
-  `config.yaml`/`task.md` provenance snapshots in `run_dir/`, and a lockbox scored once;
-- the selection rules `best` and `one_se`, active-code complexity, an optional no-hand-set-numbers
-  gate, a fit cache and parallel slots;
-- an optional critic stage before each round (`critic: {enabled: true}`): a critic agent writes
-  test statistics, the harness scores them against replicates of the best model on the visible
-  data, and the largest misfits go into the proposer prompts;
-- the commands `init` (deterministic scaffold + optional agent onboarding), `check`, `run` (with
-  interactive TTY confirmation and `--yes`), `check-model`, `status` and `report`.
+## Install
 
-The `pymc_full` contract is a design only (`docs/design.md`).
-
-## Try it
+You need Python 3.12 and [uv](https://docs.astral.sh/uv/). Clone this repository, then, from
+its top folder:
 
 ```sh
 uv sync
-uv run auto-psych-harness check --config examples/toy_binary/config.yaml    # sandbox, task, splits, seeds; writes nothing
-uv run auto-psych-harness run --config examples/toy_binary/config.yaml      # writes examples/toy_binary/runs/toy
-uv run auto-psych-harness status --config examples/toy_binary/config.yaml   # or report, for a Markdown summary
-uv run pytest -m "not slow"   # the fast suite: 742 tests in about 20 s
-uv run pytest                 # everything: 311 more tests, about 40 min (model workers, the sandbox, the CLI, the loop and MCMC)
 ```
 
-The toy task (`examples/toy_binary/`) has synthetic binary choices generated from a known model,
-two seed models, and stub proposals: the true model (admitted), a duplicate of a seed and a broken
-model (both rejected). `config_critic.yaml` runs it with the critic on and a stub critic
-(`critic_stats/`) whose statistics show that the seeds ignore the feature `z`.
+This installs the harness and everything the examples need (JAX, NumPyro and PyTorch included).
+Run every command below from the same folder.
 
-**Reference ports.** `examples/number_game/` ports auto-psych's number game: three literature
-seeds checked against the PyMC originals (pointwise likelihood and held-out score), fitted with
-`numpyro_nuts`. Its participant data are not in the repository; its README says where to get them
-and how to run it on its synthetic fixture.
+## Quickstart
 
-`examples/game_of_24/` ports think-aloud's Game-of-24 task (people's think-aloud search traces,
-one trial per action) and its seven seed models under the `sequential_step` contract.
-`config_synthetic.yaml` runs it on a synthetic fixture with stub agents; the real traces are not
-in the repository (its README says where they come from and how to check parity with
-think-aloud).
+The toy example (`examples/toy_binary/`) is a synthetic yes/no task: 25 people each judge 40
+stimuli, which differ on two features, `x` and `z`. It comes with two starting models and
+scripted "stub" agents, so it runs in under a minute with no AI account and no cost.
 
-**Real agents.** Replace a config's `agent: {backend: stub}` with a real backend and model, for
-example `agent: {backend: claude_code, model: claude-sonnet-5-5, timeout_s: 1800}`, and set
-`budget_usd` and `max_call_usd` (`MODEL_PRICES` in `runtime/spend.py` prices current Claude
-models and Claude Code's aliases such as `sonnet`). Run real agents on Linux (`docs/sandbox.md`).
-For `claude_code` runs that may last hours, set `CLAUDE_CODE_OAUTH_TOKEN` from
-`claude setup-token` (a subscription token): the stored login's access token lasts about 8 h and
-cannot be refreshed from inside the sandbox (`docs/sandbox.md`, "Long runs with `claude_code`").
+**1. Check the setup.** `check` tests the sandbox, loads the task, splits the data and fits the
+starting models. It writes nothing.
 
-**Calling `run()` from a script.** Model workers are fresh interpreters started as
-`python -m auto_psych_harness.worker`, not `multiprocessing` children, so they never re-import
-your script: it works without an `if __name__ == "__main__":` guard. Keep the guard anyway if
-your script starts processes of its own, or if it may be imported.
+```sh
+uv run auto-psych-harness check --config examples/toy_binary/config.yaml
+```
 
-## A new task
+```
+[PASS] sandbox (sandbox-exec on darwin): ok
+[PASS] task and splits: toy_binary, 600 visible trials, every response valid for bernoulli
+[PASS] seed__bias: hidden log-likelihood -101.80
+[PASS] seed__logistic_x: hidden log-likelihood -130.89
+PASS
+```
 
-Run `uv run auto-psych-harness init --target my_task --data data.csv` to scaffold `task.py`
-(subclassing `TabularTask` or `BaseTask`), `description.md`, `seeds/<contract>/baseline.py`, and
-`config.yaml` (pass `--agent <backend>` for agent-assisted setup), or copy `examples/toy_binary/`
-to start. See `src/auto_psych_harness/task.py` for the full `Task` protocol.
-`examples/refbank/` is a real-data example: a loader of a local RefBank export, listener-choice,
-message-length and speaker (utterance-embedding) tasks, and synthetic fixtures (see its README).
+**2. Run it.** In a terminal, `run` shows a summary of the config and asks `Proceed? [y/N]`
+(add `--yes` to skip the question).
 
-- Modules beside `task.py` (a family named `module:attribute`, helpers) import by name. Model
-  workers and agents never see the task directory; they get a copy of the task code: `task.py`,
-  the family's module if it sits beside it, and the modules beside it that these import with an
-  `import` statement. **Anything copied as task code is visible to agents**, so task code must not
-  encode the data or the true model; keep scripts such as a data generator out of the task
-  directory's top level (the toy keeps its generator in `data_gen/`), and do not read data when
-  `task.py` is imported.
-- Do not put `task.py` in a directory that holds the venv (or the harness): the task directory is
-  blocked in the sandbox, so the interpreter would become unreadable.
-- Contexts may hold instances of classes the task defines.
-- Every response must be valid for the task's family (a choice within its trial's option set, a
-  count ≥ 0); the run stops with a `TaskError` otherwise. Drop trials you do not model (timed-out
-  choices, say) in `load_data()`.
+```sh
+uv run auto-psych-harness run --config examples/toy_binary/config.yaml
+```
+
+The stub agents propose three models in round 1: the model that generated the data, a copy of
+a starting model, and a broken file. Only the first is admitted. In round 2 they write nothing.
+At the end, `run` prints the winner, the ranking and the lockbox scores as JSON.
+
+**3. Look at the result.** `status` gives a five-line summary, and `report` a Markdown report.
+
+```sh
+uv run auto-psych-harness status --config examples/toy_binary/config.yaml
+uv run auto-psych-harness report --config examples/toy_binary/config.yaml
+```
+
+```
+run: .../examples/toy_binary/runs/toy (exploratory; task toy_binary)
+rounds complete: 2/2
+zoo: 3 entries; leader: round_001__slot_0 (best rule)
+spend: $0.0000 over 11 calls (budget: None)
+lockbox scored: yes
+```
+
+**4. Read the output.** Everything is in the run directory, `examples/toy_binary/runs/toy/`:
+
+- `run.log`: a readable, timestamped log of what happened.
+- `zoo/`: every admitted model (`model.py`) with its fitted parameters and scores (`fit.json`).
+- `ledger.jsonl`: one line per attempt, admitted or rejected, with the reason.
+- `rounds/round_001/slot_0/`: what one agent call got (`prompt.md`, `workspace/`) and did.
+- `final/selection.json` and `final/lockbox.json`: the winner and the lockbox scores.
+
+Scores are log-likelihoods summed over trials, so higher (closer to 0) is better. Here the
+true model, `round_001__slot_0`, wins on the hidden data (-91.32) and on the lockbox (-94.89).
+Compare models within one split only: the hidden and lockbox splits hold different numbers of
+trials.
+
+Running the same command again resumes the run; a finished run just prints its result again.
+To start over, delete the run directory or set a new `run_dir` in the config.
+
+## Next steps
+
+- [docs/guide.md](docs/guide.md): the user guide. Key ideas, setting up your own task, writing
+  starting models, running real agents, all the config options and troubleshooting.
+- [examples/refbank/README.md](examples/refbank/README.md): RefBank reference games, a
+  real-data example with its own walkthrough.
+- [docs/design.md](docs/design.md): the full design and every interface.
+- [docs/sandbox.md](docs/sandbox.md): what the sandbox isolates on Linux and macOS.
+
+## For developers
+
+Read `AGENTS.md` first. Run the fast tests after every change and the whole suite (about 40
+minutes) before a merge:
+
+```sh
+uv run pytest -m "not slow"
+uv run pytest
+```
