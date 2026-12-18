@@ -249,14 +249,17 @@ def test_a_critic_whose_every_statistic_errors_fails_for_the_round_and_proposers
     # As in a real run: integer arithmetic on a column of strings raises in every statistic.
     stats = write_stats(tmp_path / "broken", digits="float((df['stimulus'].to_numpy() % 10).mean())",
                         boom="1 / 0")
-    run(cfg, backend=stub(cfg, **{"round_001/critic": stats}))
+    backend = Recording(stub(cfg, **{"round_001/critic": stats}))
+    run(cfg, backend=backend)   # its one repair call writes nothing, so the statistics still fail
+    assert backend.call_ids.count("round_001/critic/repair") == 1
     record = critic_record(cfg, 1)
-    assert record["status"] == "failed"
+    assert record["status"] == "failed" and record["before_repair"]["status"] == "failed"
     assert record["reason"].startswith("none of the critic's 2 statistics could be computed")
     assert "stat_boom: ZeroDivisionError" in record["reason"]
     errors = {name: res.error for name, res in results(record).items()}   # the report is kept
     assert "TypeError" in errors["stat_digits"] and "ZeroDivisionError" in errors["stat_boom"]
     log = (cfg.run_dir / "run.log").read_text()
+    assert "round 001 critic repair agent_status=completed reason=none of the critic's 2 statistics" in log
     assert "round 001 critic failed reason=none of the critic's 2 statistics" in log
     assert "round 001 critic ok" not in log
     assert "Failed statistics" in (cfg.run_dir / "rounds/round_001/critic/critiques.md").read_text()
@@ -286,17 +289,104 @@ def test_the_configured_per_statistic_time_limit_is_enforced_and_told_to_the_cri
 
 def test_a_critic_with_some_failed_statistics_is_ok_and_the_log_counts_the_failures(cfg, tmp_path):
     stats = write_stats(tmp_path / "some", yes="float(df['choice'].mean())", boom="1 / 0")
-    run(cfg, backend=stub(cfg, **{"round_001/critic": stats}))
-    assert critic_record(cfg, 1)["status"] == "ok"
+    backend = Recording(stub(cfg, **{"round_001/critic": stats}))
+    run(cfg, backend=backend)
+    assert critic_record(cfg, 1)["status"] == "ok" and "before_repair" not in critic_record(cfg, 1)
+    assert not [c for c in backend.call_ids if c.endswith("/repair") and "critic" in c]   # no repair call
     log = (cfg.run_dir / "run.log").read_text()
     assert "round 001 critic ok stats=2 computed=1 failed=1 significant=" in log
+    assert "critic repair" not in log
 
 
 def test_a_critic_that_writes_no_statistics_fails_for_the_round(cfg):
     proposals = {k: v for k, v in cfg.agent.options["proposals"].items() if k != "round_001/critic"}
-    run(cfg, backend=StubAgentBackend(proposals))
+    backend = Recording(StubAgentBackend(proposals))
+    run(cfg, backend=backend)
+    assert backend.call_ids.count("round_001/critic/repair") == 1   # which writes nothing either
     record = critic_record(cfg, 1)
     assert record["status"] == "failed" and record["reason"] == "the critic wrote no statistics"
+    assert "You wrote no `stat_*.py` file" in prompt(cfg, "round_001/critic/repair")
+
+
+def test_a_critic_none_of_whose_statistics_computed_is_repaired_once_and_then_ok(cfg, tmp_path):
+    broken = write_stats(tmp_path / "broken", boom="1 / 0", slow="__import__('time').sleep(0.05) or 0.0")
+    fixed = write_stats(tmp_path / "fixed", boom="float(df['choice'].mean())")
+    cfg = replace(cfg, critic=replace(cfg.critic, per_stat_timeout_s=0.5))
+    backend = Recording(stub(cfg, **{"round_001/critic": broken, "round_001/critic/repair": fixed}))
+    run(cfg, backend=backend)
+    calls = {c.call_id: c for c in backend.calls}
+    assert backend.call_ids.count("round_001/critic/repair") == 1
+    assert calls["round_001/critic/repair"].workspace == calls["round_001/critic"].workspace   # its files stay
+    # The repair prompt gives each statistic's error and the rule, then the original prompt.
+    repair_prompt = prompt(cfg, "round_001/critic/repair")
+    assert "- `stat_boom`: ZeroDivisionError: division by zero" in repair_prompt
+    assert "- `stat_slow`: statistic exceeded time limit of 0.5 s" in repair_prompt
+    assert repair_prompt.rstrip().endswith(prompt(cfg, "round_001/critic").rstrip())
+    record = critic_record(cfg, 1)
+    assert record["status"] == "ok" and record["attempts"] == 1
+    assert not results(record)["stat_boom"].error and results(record)["stat_slow"].error
+    before = record["before_repair"]
+    assert before["status"] == "failed" and before["attempts"] == 1
+    assert before["reason"].startswith("none of the critic's 2 statistics could be computed")
+    assert {r["name"]: r["error"].split(":")[0] for r in before["report"]["results"]} == {
+        "stat_boom": "ZeroDivisionError", "stat_slow": "statistic exceeded time limit of 0.5 s"}
+    log = (cfg.run_dir / "run.log").read_text()
+    assert log.index("round 001 critic repair agent_status=completed reason=none of the critic's 2") < log.index(
+        "round 001 critic ok stats=2 computed=1 failed=1")
+    assert "round 001 critic failed" not in log
+    assert "round_001/critic/repair" in [r["call_id"] for r in read_jsonl(cfg.run_dir / "token_usage.jsonl")]
+    assert "stat_boom" in (cfg.run_dir / "rounds/round_001/critic/critiques.md").read_text()
+    for call_id in ("round_001/slot_0", "round_001/slot_1", "round_001/slot_2"):
+        assert MISFITS in prompt(cfg, call_id)
+    cdir = cfg.run_dir / "rounds/round_001/critic"
+    assert not list(cdir.rglob("evaluating.json")) and not (cdir / "before_repair.json").exists()
+
+
+def test_a_critic_that_wrote_no_statistics_can_write_them_in_its_repair(cfg, tmp_path):
+    proposals = {k: v for k, v in cfg.agent.options["proposals"].items() if k != "round_001/critic"}
+    run(cfg, backend=StubAgentBackend({**proposals, "round_001/critic/repair": TOY / "critic_stats"}))
+    record = critic_record(cfg, 1)
+    assert record["status"] == "ok" and "stat_z_effect" in results(record)
+    assert record["before_repair"]["reason"] == "the critic wrote no statistics"
+
+
+def test_the_critic_repair_call_is_under_the_budget(cfg, tmp_path):
+    from test_spend import PricedStubBackend
+
+    stats = write_stats(tmp_path / "broken", boom="1 / 0")
+    cfg = replace(cfg, budget_usd=0.50)
+    backend = PricedStubBackend(stub(cfg, **{"round_001/critic": stats}), cost_per_call=0.30)
+    # The critic spent $0.30; its repair, estimated at $0.30, would bring the total over $0.50.
+    with pytest.raises(InfrastructureError, match="budget"):
+        run(cfg, backend=backend)
+    assert backend.calls == ["round_001/critic"]
+    cdir = cfg.run_dir / "rounds/round_001/critic"
+    assert not (cdir / "critic.json").exists() and not (cdir / "repair/agent.json").exists()
+
+
+def test_an_interrupted_repair_scoring_runs_again_without_rescoring_or_recalling_the_critic(cfg, tmp_path,
+                                                                                         monkeypatch):
+    broken = write_stats(tmp_path / "broken", boom="1 / 0")
+    fixed = write_stats(tmp_path / "fixed", boom="float(df['choice'].mean())")
+    original = loop.Run._evaluate_critic
+    calls = {"n": 0}
+
+    def second_call_interrupted(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:   # the repair's scoring
+            raise KeyboardInterrupt("interrupted while scoring the repair")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(loop.Run, "_evaluate_critic", second_call_interrupted)
+    backend = Recording(stub(cfg, **{"round_001/critic": broken, "round_001/critic/repair": fixed}))
+    run_until_done(cfg, backend, stops=1)
+    assert backend.call_ids.count("round_001/critic") == 1
+    assert backend.call_ids.count("round_001/critic/repair") == 1
+    record = critic_record(cfg, 1)
+    assert record["status"] == "ok" and record["attempts"] == 2
+    assert record["before_repair"]["attempts"] == 1   # the first scoring was not run again
+    assert "ZeroDivisionError" in record["before_repair"]["report"]["results"][0]["error"]
+    assert (cfg.run_dir / "run.log").read_text().count("round 001 critic repair") == 1
 
 
 class RemovesItsWorkspace:

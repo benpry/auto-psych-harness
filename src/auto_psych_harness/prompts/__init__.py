@@ -3,7 +3,8 @@
 ``proposer.md`` is the frame; ``roles.md`` holds one section per built-in role
 (``explore``, ``refine_best``, ``refine_other``, ``simplify``, ``repair``), and
 custom ``Role`` configs can supply ``prompt_template``; ``critic.md`` is the
-critic's prompt (``critic_prompt``), ``misfit_summary`` turns its scored report
+critic's prompt (``critic_prompt``), ``critic_repair.md`` its repair prompt
+(``critic_repair_prompt``), ``misfit_summary`` turns its scored report
 into the section proposers see, and ``init.md`` is the onboarding prompt
 (``init_prompt``). All use ``string.Template`` ($name) placeholders, so code in
 the contract fragment needs no escaping. The engine saves every assembled
@@ -110,14 +111,35 @@ def critic_prompt(*, task_description: str, incumbent_summary: str, group_column
     """The critic agent's full prompt (``critic.md``). Each statistic is scored on
     ``n_bootstrap + n_replicates + 1`` tables (the human bootstraps, the replicates and the
     visible table) within ``per_stat_timeout_s``: those counts set the tables in its timing
-    check and the time per table it states."""
-    n_tables = n_bootstrap + n_replicates + 1
+    check and the time per table it states (``_time_limit``)."""
     return Template(_template("critic.md")).substitute(
         task_description=task_description.strip(), incumbent_summary=incumbent_summary.strip(),
-        group_column=group_column, max_stats=max_stats, per_stat_timeout_s=f"{per_stat_timeout_s:g}",
-        n_bootstrap=n_bootstrap, n_replicates=n_replicates,
-        ms_per_table=f"{1000 * per_stat_timeout_s / n_tables:.2g}",
+        group_column=group_column, max_stats=max_stats,
+        **_time_limit(per_stat_timeout_s, n_bootstrap, n_replicates),
     ).rstrip() + "\n"
+
+
+def critic_repair_prompt(*, report: CriticReport, per_stat_timeout_s: float, n_bootstrap: int, n_replicates: int,
+                         original: str) -> str:
+    """The critic's repair prompt (``critic_repair.md``), for a critique none of whose
+    statistics could be computed: each statistic's name and error from ``report`` (or that
+    none was written), the rules a statistic must meet (``_time_limit``), then the critic's
+    ``original`` prompt. Every error was computed on visible data and its replicates only."""
+    errors = "\n".join(f"- `{res.name}`: {res.error}" for res in report.results) or (
+        "- You wrote no `stat_*.py` file in the workspace root.")
+    return Template(_template("critic_repair.md")).substitute(
+        errors=errors, original=original.strip(), **_time_limit(per_stat_timeout_s, n_bootstrap, n_replicates),
+    ).rstrip() + "\n"
+
+
+def _time_limit(per_stat_timeout_s: float, n_bootstrap: int, n_replicates: int) -> dict[str, str | int]:
+    """The critic prompts' time-limit placeholders. A statistic is scored on
+    ``n_bootstrap + n_replicates + 1`` tables within ``per_stat_timeout_s``; the time per table
+    is given to two significant figures as a plain number (150, not 1.5e+02)."""
+    n_tables = n_bootstrap + n_replicates + 1
+    return {"per_stat_timeout_s": f"{per_stat_timeout_s:g}", "n_bootstrap": n_bootstrap,
+            "n_replicates": n_replicates, "n_tables": n_tables,
+            "ms_per_table": f"{float(f'{1000 * per_stat_timeout_s / n_tables:.2g}'):g}"}
 
 
 def proposer_prompt(*, assignment: str, task_description: str, group_column: str, zoo: str, ledger: str,

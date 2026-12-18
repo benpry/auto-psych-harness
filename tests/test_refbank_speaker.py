@@ -620,6 +620,20 @@ def test_the_real_data_configs_raise_the_element_cap_for_the_default_subset(name
     assert cap >= 1.1 * visible * (2 * 768 + 2)
 
 
+@pytest.mark.parametrize("name", ["config_speaker.yaml", "config_speaker_clip.yaml"])
+def test_the_real_data_configs_suggest_a_critic_with_a_60_s_statistic_limit_for_a_real_search(name):
+    """The 2 s default allows ~5 ms per table over 401 tables, too little for 768-D statistics
+    (every statistic of the second Della run's critics timed out or was cut down to fit)."""
+    import yaml
+
+    from auto_psych_harness.config import DEFAULT_PER_STAT_TIMEOUT_S, load_config
+    lines = [line.removeprefix("# ") for line in (REFBANK / name).read_text().splitlines()
+             if line.startswith("# critic:")]
+    assert len(lines) == 1 and yaml.safe_load(lines[0]) == {"critic": {"enabled": True, "per_stat_timeout_s": 60}}
+    assert not load_config(REFBANK / name).critic.enabled   # as written, the seeds only
+    assert DEFAULT_PER_STAT_TIMEOUT_S == 2.0
+
+
 # --- review fixes: clear CLI errors, caches keyed by dataset subset -------------------------------
 
 

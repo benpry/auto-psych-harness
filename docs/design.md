@@ -411,7 +411,8 @@ class Fitter(Protocol):               # runs in the model worker
 
 `backend.run(AgentCall(call_id, prompt, workspace, model_filename, model, timeout_s))` returns an
 `AgentOutcome(status, limit, usage, detail)`; the engine has saved the prompt first. The call id
-(`round_002/slot_1`, `round_002/slot_1/repair`, `round_002/critic`) is also the call's directory.
+(`round_002/slot_1`, `round_002/slot_1/repair`, `round_002/critic`, `round_002/critic/repair`) is also
+the call's directory.
 
 - `completed` or `timeout`: the engine gates what the agent wrote. `limit` (an account limit, with
   `waitable` and `resets_at`) or `error`: `InfrastructureError`.
@@ -522,8 +523,10 @@ rotation by round.
                             data/visible.jsonl, data/replicates/, data/schema.json,
                             previous_results.json),
                             critiques.md, critic.json (ok | failed | unfinished; the report
-                            once scored, also when failed because no statistic was computed),
-                            and replicating.json / evaluating.json markers while code runs
+                            once scored, also when failed because no statistic was computed;
+                            before_repair after a repair), repair/ (prompt.md, agent.json),
+                            and replicating.json / evaluating.json / repair/evaluating.json /
+                            before_repair.json while code runs
     slot_1/prompt.md        the full prompt
     slot_1/agent.json       AgentOutcome (boundary: the agent is not rerun)
     slot_1/evaluating.json  written before the gates, with the attempt count
@@ -706,7 +709,19 @@ by hidden log-likelihood) and **uses the visible data only**:
 3. **Scoring.** `evaluate_statistics` (below) scores each statistic on the visible rows, the
    replicates and `n_bootstrap` whole-group bootstraps of the visible rows (BH at 0.05). Workers
    cannot read the task or run directory.
-4. **Prompts.** The `top_misfits` statistics by `|gap_human_sds|`, with name, description,
+4. **Repair.** If no statistic could be computed (none written, or every one errored), the
+   critic gets one repair call, as a rejected proposer does: call `round_RRR/critic/repair`
+   (`critic/repair/prompt.md`, `agent.json`), in the same workspace so its files stay, under the
+   budget and `max_call_usd` like any call and charged in `token_usage.jsonl`. Its prompt
+   (`prompts/critic_repair.md`) lists each statistic's name and error (the errors `critiques.md`
+   already records, all from visible data), states the rule (one finite float per table, for all
+   `n_bootstrap + n_replicates + 1` tables within `per_stat_timeout_s`), then repeats the original
+   prompt. The statistics are then scored again. `run.log` records `critic repair
+   agent_status=... reason=<the first scoring's reason>`; `critic.json` keeps the first scoring's
+   outcome as `before_repair` (`status`, `reason`, `attempts`, `report`), and its own `attempts`
+   counts the final scoring. Other failures (too many statistics, an unreadable file, a removed
+   workspace) and partial failures (some statistics computed) get no repair.
+5. **Prompts.** The `top_misfits` statistics by `|gap_human_sds|`, with name, description,
    direction, human value, model mean ± SD, gap and q (`prompts.misfit_summary`), follow the
    hypotheses tried in every proposer and repair prompt of the round.
 
@@ -714,15 +729,19 @@ by hidden log-likelihood) and **uses the visible data only**:
 (the incumbent failed or predicted invalid values on the visible trials, the critic wrote more
 than `MAX_STATS` statistics, a statistic file is unreadable, the agent removed its workspace, or
 it was scored but no statistic could be computed: none written, or every one errored, which keeps
-the report and names the first error), or `unfinished`. A failed or unfinished critique adds
+the report and names the first error; after the repair, the repaired statistics' outcome), or
+`unfinished`. A failed or unfinished critique adds
 nothing to the prompts (proposers are never told "no misfits" by a critic whose statistics all
 failed) and the round goes on. `run.log` records `critic ok stats=N computed=C failed=F
 significant=S` or `critic failed reason=...`; `status` counts the stages by outcome and names the
 rounds that were not ok, and `report` gives each round's outcome. The next critic's
 `previous_results.json` is the latest scored report, including a failed one, so it sees the
-errors; errored statistics are never carried over. The critic has no repair call within a round. **Resume:** a call whose
-`agent.json` exists is not made again (its cost is charged once). The replicate job and the scoring each run model or critic
-code under an attempt marker (`replicating.json`, `evaluating.json`): interrupted once, the step
+errors; errored statistics are never carried over. **Resume:** a call whose `agent.json` exists
+is not made again (its cost is charged once). The replicate job and each scoring run model or
+critic code under an attempt marker (`replicating.json`, `evaluating.json`,
+`repair/evaluating.json`); the first scoring's outcome is kept in `before_repair.json` once a
+repair is due, so a resumed repair never scores the first statistics again (the workspace may
+hold the repaired ones). Interrupted once, the step
 runs again; after `MAX_ATTEMPTS` (2) the critic is given up for that round and recorded as
 `unfinished`. An `InfrastructureError` (a worker that fails before `ready`, an agent `limit` or
 `error`) removes the marker and stops the run, as elsewhere. The critic supports the

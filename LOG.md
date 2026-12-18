@@ -987,3 +987,24 @@ when nothing computed), so they were not misled, but the failure was invisible.
   calls reproduce the harness's tables value by value and type by type.
 - **Open:** the critic has no repair call within a round; each statistic worker is sent the
   pickled visible table, replicates and bootstrap indices (~8 GB for RefBank at 200 replicates).
+
+## 2026-12-18: a critic repair call (branch critic-repair)
+
+- **Give the critic one repair call, as proposers get one, when none of its statistics
+  computed** (none written, or every one errored): call `round_RRR/critic/repair` in the same
+  workspace, prompted with each statistic's name and error (only what `critiques.md` already
+  records, from visible data), the rule (one finite float per table, N tables within the limit),
+  then the original prompt. Partial failures and contract breaks (too many files, an unreadable
+  file, a removed workspace) get none: a partial critique is already useful, and the others are
+  not an error in a statistic's code.
+- **Persist the first outcome before a repair edits the files it was computed from.** The
+  repair works in the scored workspace, so a resume that re-scored "the first attempt" would
+  score the repaired files. `before_repair.json` holds the first scoring's outcome until
+  `critic.json` (which keeps it as `before_repair`) is written; the repair's scoring has its own
+  marker (`repair/evaluating.json`).
+- **Print agent-facing numbers as plain rounded numbers.** `.2g` printed RefBank's 60 s over
+  401 tables as "1.5e+02 ms per table"; round to two significant figures, then format with `g`.
+- **RefBank 768-D critics need ~60 s per statistic**, not the 2 s default (~5 ms per table over
+  401 tables, while stacking one table's embeddings alone takes a few ms). The speaker configs'
+  real-search block now shows `critic: {enabled: true, per_stat_timeout_s: 60}`; the default
+  stays 2 s.
