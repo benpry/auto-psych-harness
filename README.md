@@ -54,7 +54,9 @@ uv run auto-psych-harness run --config examples/toy_binary/config.yaml
 ```
 
 The stub agents propose three models in round 1: the model that generated the data, a copy of
-a starting model, and a broken file. Only the first is admitted. In round 2 they write nothing.
+a starting model, and a broken file. Only the first is admitted. In round 2 they write nothing,
+so those slots are logged as rejections ("the agent wrote no model.py"). Each rejected slot also
+gets one repair call, so the report lists 10 rejections; that is expected.
 At the end, `run` prints the winner, the ranking and the lockbox scores as JSON.
 
 **3. Look at the result.** `status` gives a five-line summary, and `report` a Markdown report.
@@ -71,6 +73,8 @@ zoo: 3 entries; leader: round_001__slot_0 (best rule)
 spend: $0.0000 over 11 calls (budget: None)
 lockbox scored: yes
 ```
+
+`exploratory` is the run's `label` from its config: `exploratory` or `confirmatory`.
 
 **4. Read the output.** Everything is in the run directory, `examples/toy_binary/runs/toy/`:
 

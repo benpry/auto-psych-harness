@@ -48,11 +48,12 @@ likelihood, so a model cannot cheat on its own score.
 **Contract.** The contract is the format a model file must follow. The main one, `predictive`,
 asks for a `PARAMS` dict of parameter bounds and a `predict(params, context)` function. Two
 others exist for special cases: `torch_distribution` (the model returns a PyTorch distribution,
-for continuous or vector responses such as embeddings) and `sequential_step` (step-by-step
-action models, ported from the think-aloud project).
+for continuous or vector responses such as embeddings) and `sequential_step` (models that
+choose one action per step of a longer sequence, such as a search through a puzzle; ported from
+think-aloud, a project that models people's step-by-step problem solving).
 
 **Fitter.** The fitter estimates a model's parameters on the visible data. `mle` (maximum
-likelihood, the default) works with `predictive` models. Others are `jax_mle`, `numpyro_nuts`
+likelihood, the default) works with `predictive` models only. Others are `jax_mle`, `numpyro_nuts`
 (Bayesian), `torch_mle` and `jax_mle_screened`.
 
 **Seed model.** A model you write by hand, often one from the literature. Seeds go into the
@@ -155,6 +156,12 @@ for `predictive`). `--name` sets the task name (default: the folder name). `--no
 a bare `BaseTask` skeleton instead of the table adapter. `init` refuses a folder that is not
 empty unless you pass `--force`.
 
+For help from an agent, add `--agent claude_code` (or another backend; `--model` picks its
+model). The agent works on a staging copy of the scaffold, in the sandbox, to adapt `task.py` to
+your data and check the task and seeds, and the result is then copied into the target folder.
+The same rules on logins, billing and macOS apply as in a run (section 6). You can also copy
+`examples/toy_binary/` and edit it instead of using `init`.
+
 The families are `bernoulli`, `categorical_varying`, `poisson`, `negative_binomial`,
 `sequential_action`, `sequential_step` and `torch_distribution`. The table in
 [design.md](design.md#responsefamily) says what each expects.
@@ -175,7 +182,7 @@ class MyTaskTask(TabularTask):
     group_column = 'subject_id'
     response_column = 'response'
     family = 'bernoulli'
-    data_path = HERE / "data" / 'data.csv'
+    data_path = HERE / "data" / 'my_data.csv'
     description_path = HERE / "description.md"
     seeds_dir = HERE / "seeds"
 
@@ -200,8 +207,10 @@ and `filter_fn` to drop trials you do not want to model. Other optional attribut
 If the context needs real code (for example, features computed from a game's history),
 subclass `BaseTask` and write `load_data()` and `context(rows, history)` yourself. A context can
 be any object that can be pickled, including instances of classes your task defines. Helper
-modules that sit beside `task.py` can be imported by name.
-`examples/toy_binary/task.py` and `examples/refbank/task/` are worked examples.
+modules that sit beside `task.py` can be imported by name. The `--no-tabular` scaffold shows
+the shape of a `BaseTask` subclass. A task does not have to subclass anything: any object with
+the right attributes and methods works, as `examples/toy_binary/task.py` (a plain class) shows.
+`src/auto_psych_harness/task.py` documents the full `Task` protocol.
 
 **`description.md`** is what agents read about the experiment. Write it as you would for a
 colleague: what participants saw, what they did, and what each column means. Do not describe
@@ -211,7 +220,9 @@ results or the models you expect.
 becomes the zoo entry `seed__<name>`. See the next section.
 
 **`config.yaml`** describes one run. The generated one uses stub agents, which propose nothing,
-so a run only fits the seeds and scores the lockbox. Section 6 shows how to switch to real
+so a run only fits the seeds and scores the lockbox. Each slot where a stub had nothing to
+propose is still logged as a rejection, "the agent wrote no model.py" (and again for its repair
+call); that is expected. Section 6 shows how to switch to real
 agents, and section 7 lists every option.
 
 ### Rules about what agents can see
@@ -309,8 +320,9 @@ such as `sonnet`) are built in (`MODEL_PRICES` in `runtime/spend.py`); add other
 in the config.
 
 **Long runs with Claude Code.** The stored Claude Code login expires after about 8 hours and
-cannot be refreshed from inside the sandbox. For runs that may take longer, create a long-lived
-subscription token once and export it before you start the run:
+cannot be refreshed from inside the sandbox (details in [sandbox.md](sandbox.md#long-runs-with-claude_code)).
+For runs that may take longer, create a long-lived subscription token once and export it before
+you start the run:
 
 ```sh
 claude setup-token                       # prints a token for your subscription
@@ -333,11 +345,11 @@ Paths in a config are relative to the config file's folder. Required keys: `sche
 
 | Key | Default | What it does |
 |---|---|---|
-| `label` | (required) | `exploratory` or `confirmatory`. Recorded with the run. |
+| `label` | (required) | `exploratory` or `confirmatory`. Recorded with the run and shown by `status` and `report`. |
 | `run_dir` | (required) | Where the run's output goes. |
 | `task` | (required) | The task file, or `{path: task.py, ...}`; the other keys are passed to the file's `make_task(**options)`. |
 | `contract` | (required) | `predictive`, `torch_distribution` or `sequential_step`, or `{name: ..., ...options}`. |
-| `fitter` | `{name: mle}` | The fitter; other keys are its options, e.g. `{name: mle, n_starts: 4, maxiter: 500}` (those are `mle`'s defaults). |
+| `fitter` | `{name: mle}` | The fitter; other keys are its options, e.g. `{name: mle, n_starts: 4, maxiter: 500}` (those are `mle`'s defaults). The default `mle` works only for `predictive`; set `torch_mle` for `torch_distribution` and `jax_mle_screened` for `sequential_step` (`init` picks these for you). |
 | `agent.backend` | (required) | `stub`, `claude_code`, `codex`, `agy` or `opencode`. |
 | `agent.model` | `null` | The model name; `null` uses the tool's default. |
 | `agent.timeout_s` | `1800` | Time limit per agent call, in seconds. |
@@ -351,7 +363,7 @@ Paths in a config are relative to the config file's folder. Required keys: `sche
 | `duplicate_tolerance` | `0.001` | A candidate whose held-out log-probabilities differ from a zoo model's by less than this (nats per trial, on average) is a duplicate. |
 | `budget_usd` | `null` | Spending cap across agent calls (section 6). |
 | `max_call_usd` | `null` | The most one call may cost; required with a budget and a real agent. |
-| `prices` | `{}` | Prices for models not built in, in USD per million tokens: `{model: {input_per_m: ..., output_per_m: ...}}`. |
+| `prices` | `{}` | Prices for models not built in, in USD per million tokens: `{model: {input_per_m: ..., output_per_m: ...}}`, plus optional `cache_read_per_m` and `cache_write_per_m`. |
 | `sandbox` | `true` | Run model code and agents in the OS sandbox. |
 | `allow_agent_network_on_macos` | `false` | Allow real agents on macOS. |
 | `selection_rule` | `best` | How the winner is picked: `best` (highest hidden score), `one_se` (the simplest model within `parsimony_k` standard errors of the best) or `penalized` (highest score after `complexity_penalty`). |
@@ -376,12 +388,19 @@ is a mapping: `{name: contrast, prompt: "Propose a model that ...", target: best
 
 **Splits.** The default `hash` strategy assigns each group by a hash of its id, so the fractions
 hold on average, not exactly (the toy gets 24/6/10 of 40 stimuli). Adding groups later never
-moves an existing one. Two other strategies let you choose:
+moves an existing one. `stratify_by: <column>` checks that the column is constant within every
+group, but does not change any group's split; to guarantee each stratum appears in every split,
+use one of the two other strategies, which let you choose:
 
 ```yaml
 split: {strategy: column, column: split}   # a column holding visible, hidden or lockbox
 split: {strategy: values, by: session, hidden_values: [3], lockbox_values: [4]}   # the rest is visible
 ```
+
+With `values`, you can also list `visible_values`; then every value of the column must be listed
+somewhere, and an unlisted one is an error. Every listed value must occur in the data (values
+are compared as text, so `1` does not match `1.0`). Any column a split reads must be constant
+within each group.
 
 **Seeds and the lockbox.** `split.seed` changes the visible/hidden split. `lockbox_seed`
 changes the lockbox. Runs that differ only in `seed` share one lockbox.
@@ -443,8 +462,10 @@ Model code runs in separate processes started fresh, so the script needs no
 **`[FAIL] task and splits: ... group column 'participant' not found in data`.** The task's
 `group_column` (or `response_column`) does not match a column in your data. Fix `task.py`.
 
-**`... 1 of 600 trials have a response that the bernoulli family cannot score ...`.** Some
-responses are invalid for the family (here, a 2 in a 0/1 column). Drop or fix those trials in
+**`my_task: 1 of 600 trials have a response that the bernoulli family cannot score for their
+context (for example np.int64(2) in subject_id s00) ...`.** Some responses are invalid for the
+family (here, a 2 in a 0/1 column). The count covers all three splits, and the message names your
+response column (here `response`). Drop or fix those trials in
 `load_data()`, or pick another family.
 
 **`[FAIL] seed__...: KeyError raised in ...`.** The seed reads a context key that does not
@@ -458,6 +479,11 @@ task = load_task('../my_task/task.py')
 data = task.load_data()
 print(task.context(data.head(3), data.head(0)))"
 ```
+
+**`[FAIL] task and splits: 3 groups at fractions (0.6, 0.2, 0.2) leave ['hidden', 'lockbox']
+empty`.** There are too few groups for every split to get one. Use more groups (a finer
+`group_column`, if that makes sense for your design), change the fractions under `split`, or
+choose each group's split yourself with the `column` or `values` strategy (section 7).
 
 **`was started under a different config; use a new run_dir`** (or "different code commit").
 You changed the config or the code after the run started. Use a new `run_dir`, or undo the
@@ -486,23 +512,29 @@ within `duplicate_tolerance`. This is the gate working: the model adds nothing n
 - `examples/refbank/`: RefBank reference games. Three tasks: the listener's choice, the
   message's length, and the speaker's message (as a sentence embedding). Synthetic fixtures run
   without the real data; its [README](../examples/refbank/README.md) is written for new users.
-- `examples/number_game/`: a port of auto-psych's number game with three literature seeds,
-  fitted with `numpyro_nuts`. The real data are not included; a synthetic dataset is.
-- `examples/game_of_24/`: think-aloud's Game of 24, one trial per search step, under the
-  `sequential_step` contract. `config_synthetic.yaml` runs it on synthetic data.
+- `examples/number_game/`: the number game (people see example numbers, such as 16 and 8, and
+  judge which other numbers fit the same concept), ported from the auto-psych project. Its
+  three literature seeds were checked against the original PyMC models; it is fitted with
+  `numpyro_nuts`. The real data are not included; a synthetic dataset is.
+- `examples/game_of_24/`: the Game of 24 (combine four numbers to make 24), from think-aloud
+  recordings of people solving it, one trial per search step, under the `sequential_step`
+  contract. `config_synthetic.yaml` runs it on synthetic data. Its
+  [README](../examples/game_of_24/README.md) says where the real data come from and how to check
+  that the port matches the original think-aloud code.
 
 ## 12. What is built
 
 - Contracts: `predictive`; `torch_distribution` (allowlisted PyTorch distributions, sent between
-  processes as JSON plus a binary buffer, never pickled); `sequential_step` (think-aloud's
-  `step_prob`, with the harness's lapse, latent filter and step-by-step held-out prediction).
+  processes as JSON plus a binary buffer, never pickled); `sequential_step` (step-by-step
+  action models; the harness adds a small chance of a random action and tracks any hidden state
+  the model assumes, and predicts held-out steps one at a time).
   A `pymc_full` contract is designed but not built.
 - Families: `bernoulli`, `categorical_varying`, `poisson`, `negative_binomial`,
   `sequential_action`, `sequential_step`, `torch_distribution`, or a task's own (named
   `module:attribute`).
 - Fitters: `mle`, `jax_mle`, `numpyro_nuts` (for `predictive`), `torch_mle`
-  (for `torch_distribution`), `jax_mle_screened` (think-aloud's screened multistart, for
-  `sequential_step`).
+  (for `torch_distribution`), `jax_mle_screened` (many short starts on a subset of the data,
+  then the best ones run to the end; for `sequential_step`).
 - Task adapters `BaseTask` and `TabularTask` (CSV, Parquet, JSONL), and task options passed to
   `make_task`.
 - Model workers that fit on visible data and predict held-out trials step by step, in the OS
