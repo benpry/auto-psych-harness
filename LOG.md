@@ -1008,3 +1008,14 @@ when nothing computed), so they were not misled, but the failure was invisible.
   401 tables, while stacking one table's embeddings alone takes a few ms). The speaker configs'
   real-search block now shows `critic: {enabled: true, per_stat_timeout_s: 60}`; the default
   stays 2 s.
+
+## 2026-12-18: user docs (branch docs)
+
+- **Check user docs against the code by running every command they show**, not from memory or
+  older docs: `init`'s fitter default comes from the contract while a config without `fitter`
+  gets `mle`; `hash` splits meet their fractions only on average (the toy gets 24/6/10 of 40).
+- **Any file change in the harness checkout blocks resume** (`code_commit` hashes uncommitted
+  and untracked files), so editing docs between runs refuses to resume them. Users need to know
+  this; it is in the guide's troubleshooting.
+- README holds the quickstart; `docs/guide.md` is the user guide. Change them with the CLI or
+  config they describe.
